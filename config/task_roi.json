@@ -25,51 +25,14 @@
     ]
   },
   "basket": {
+    "about": "只是大致位置：每张照片都会现场量篮口的圆心、半径和高度，圆心偏离这里超过 8 cm 就当没看见篮子。",
     "center_xy_m": [
-      0.1805,
-      -0.3332
+      0.184,
+      -0.358
     ],
-    "radius_m": 0.155,
-    "roi_x_range_m": [
-      0.0255,
-      0.3455
-    ],
-    "roi_y_range_m": [
-      -0.4982,
-      -0.1782
-    ],
-    "rim_z_fallback_m": 0.1263,
-    "handle_z_fallback_m": 0.2663,
-    "drop_candidates_xy_m": [
-      [
-        0.1605,
-        -0.3032
-      ],
-      [
-        0.1405,
-        -0.3232
-      ],
-      [
-        0.1805,
-        -0.2832
-      ],
-      [
-        0.1305,
-        -0.2932
-      ],
-      [
-        0.2055,
-        -0.3232
-      ],
-      [
-        0.2405,
-        -0.3232
-      ]
-    ],
-    "drop_clearance_above_handle_m": 0.035,
-    "transit_clearance_above_handle_m": 0.075,
-    "max_drop_z_m": 0.3413,
-    "min_drop_z_m": 0.1863
+    "radius_m": 0.145,
+    "rim_z_m": 0.124,
+    "handle_z_m": 0.26
   },
   "safety": {
     "table_z_m": -0.027,

@@ -175,6 +175,46 @@ class PiperKinematics:
                     sols.append(q)
         return sols
 
+    def ik_batch(self, T: np.ndarray, q_ref: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """一次解很多个 link6 位姿 (N, 4, 4)，公式同 analytic_ik_link6。返回 (离 q_ref 最近的解 (N, 6), 有没有解 (N,))。"""
+        R, wc = T[:, :3, :3], T[:, :3, 3] - 0.091 * T[:, :3, 2]
+        r, z = np.hypot(wc[:, 0], wc[:, 1]), wc[:, 2] - 0.123
+        a, b = 0.28503, float(np.hypot(0.021984, 0.25075))
+        cb = (r * r + z * z - a * a - b * b) / (2.0 * a * b)
+        beta = np.arccos(np.clip(cb, -1.0, 1.0))
+        q1 = np.arctan2(wc[:, 1], wc[:, 0])
+        q3 = beta - (2.0 * np.pi - 1.79389999999 + np.arctan2(-0.25075, -0.021984))
+        q2 = np.mod(np.arctan2(z, -r) - np.arctan2(b * np.sin(beta), a + b * cb) - 0.1358999999 + np.pi / 2.0, 2.0 * np.pi) - np.pi / 2.0
+        phi = q2 + 0.1358999999 + q3 - 1.79389999999
+        c, s, u, v, o = np.cos(q1), np.sin(q1), np.cos(phi), np.sin(phi), np.zeros_like(q1)
+        R3 = np.stack([-u * c, -s, -v * c, -u * s, c, -v * s, v, o, -u], axis=1).reshape(-1, 3, 3)
+        M = np.einsum("nji,njk->nik", R3, R)
+        best, cost = np.zeros((len(T), 6)), np.full(len(T), np.inf)
+        weight = np.array([1.2, 1.0, 1.0, 1.2, 0.8, 0.5])
+        for sf in (1.0, -1.0):
+            q4, q5 = np.arctan2(sf * M[:, 1, 2], sf * M[:, 0, 2]), sf * np.arctan2(np.hypot(M[:, 0, 2], M[:, 1, 2]), M[:, 2, 2])
+            q6 = np.arctan2(sf * M[:, 2, 1], -sf * M[:, 2, 0])
+            for turn in (0.0, 2.0 * np.pi, -2.0 * np.pi):
+                q = np.stack([q1, q2, q3, q4, q5, q6 + turn], axis=1)
+                room = np.minimum(q - self.lower, self.upper - q).min(1)
+                far = np.linalg.norm((q - q_ref) * weight, axis=1) + 6.0 * np.maximum(0.0, 0.08 - room)
+                far[(room < 0.0) | (np.abs(cb) > 1.0)] = np.inf
+                better = far < cost
+                best[better], cost[better] = q[better], far[better]
+        return best, np.isfinite(cost)
+
+    def fk_batch(self, q: np.ndarray) -> dict[str, np.ndarray]:
+        """(N, 6) -> link1..link6 在 left_base 下的位姿 (N, 4, 4)。"""
+        T, out = np.tile(np.eye(4), (len(q), 1, 1)), {}
+        for i, (name, T_fix) in enumerate(zip(_LINK_NAMES, _JOINT_FIXED_T)):
+            Rz = np.tile(np.eye(4), (len(q), 1, 1))
+            Rz[:, 0, 0] = Rz[:, 1, 1] = np.cos(q[:, i])
+            Rz[:, 1, 0] = np.sin(q[:, i])
+            Rz[:, 0, 1] = -Rz[:, 1, 0]
+            T = T @ T_fix @ Rz
+            out[name] = T
+        return out
+
     def jacobian_link6(self, q: np.ndarray) -> np.ndarray:
         """计算 link6 原点在基座坐标系下的 6x6 几何雅可比 [Jv; Jw]。"""
         poses = self.link_poses(q)

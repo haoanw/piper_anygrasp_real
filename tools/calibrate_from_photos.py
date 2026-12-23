@@ -314,17 +314,8 @@ def write_config(F: Fit, x: np.ndarray) -> None:
     b["surface_z_m"], b["slope_xy"] = round(float(centre[2]), 4), np.round([-n[0] / n[2], -n[1] / n[2]], 5).tolist()
     b["x_range_m"], b["y_range_m"] = (np.round(np.array(bo[k]) + centre[i] - mid[i], 4).tolist() for i, k in enumerate(("x_range_m", "y_range_m")))
     task["safety"]["table_below_board_m"] = round(bo["surface_z_m"] - old["table_z_m"], 4)
-    k, ko = task["basket"], old["basket"]
-    at = np.array([*ko["center_xy_m"], ko["rim_z_fallback_m"]])
-    d = move(at) - at
-    k["center_xy_m"] = np.round(np.array(ko["center_xy_m"]) + d[:2], 4).tolist()
-    for i, r in enumerate(("roi_x_range_m", "roi_y_range_m")):
-        k[r] = np.round(np.array(ko[r]) + d[i], 4).tolist()
-    for r in ("rim_z_fallback_m", "handle_z_fallback_m", "max_drop_z_m", "min_drop_z_m"):
-        k[r] = round(ko[r] + d[2], 4)
-    k["drop_candidates_xy_m"] = np.round(np.array(ko["drop_candidates_xy_m"]) + d[:2], 4).tolist()
     (CONFIG_DIR / "task_roi.json").write_text(json.dumps(task, indent=2, ensure_ascii=False) + "\n")
-    print(f"已写入 config/：木板中心 z={b['surface_z_m'] * 1000:.1f} mm，竹篮移动 {np.round(d * 1000, 1).tolist()} mm；接着跑 --board 用深度实测板面")
+    print(f"已写入 config/：木板中心 z={b['surface_z_m'] * 1000:.1f} mm；接着跑 --board 用深度实测板面")
 
 
 def measure_board(snapshots: list[Path], write: bool) -> None:

@@ -16,6 +16,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from .cameras import CameraView
@@ -41,7 +42,7 @@ from .segment import (
 )
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(eq=False)
 class DetectedObject:
     """木板区域内检测到的一个待抓物体。几何量存在木板坐标系里（z = 高出板面多少），*_left 是换算到 left_base 的。"""
 
@@ -93,16 +94,14 @@ class DetectedObject:
 
 @dataclasses.dataclass
 class BasketAnalysis:
-    """右边竹篮及拱形提手的实测 3D 几何与最优投放点。"""
+    """右边竹篮：每张照片现场量出来的篮口圆和提手（left_base）。"""
 
-    basket_points_left: np.ndarray
-    handle_points_left: np.ndarray
+    found: bool                     # 看清了篮口；没看清就不能往里放
+    center_xy_m: np.ndarray         # (2,) 篮口圆心
+    radius_m: float
     rim_z_m: float
     handle_max_z_m: float
-    drop_xy_m: np.ndarray          # (2,) 推荐投放点 XY
-    drop_z_m: float                # 推荐投放时 TCP 高度
-    transit_z_m: float             # 飞越篮子提手的巡航高度
-    candidate_scores: list[dict[str, Any]]
+    handle_points_left: np.ndarray
 
 
 @dataclasses.dataclass
@@ -118,6 +117,8 @@ class ScenePerception:
     skipped: list[DetectedObject] = dataclasses.field(default_factory=list)  # 看得到但不能抓的（太薄/没有深度）
     board_fits: dict[str, BoardFit] = dataclasses.field(default_factory=dict)
     space: SeenSpace | None = None  # 哪些空间被相机确认是空的（抓取打分用，木板坐标系）
+    views_board: dict[str, CameraView] = dataclasses.field(default_factory=dict)  # 相机位姿换到木板坐标系的观测
+    prompt_found: bool = True       # 指定了要抓什么时，有没有找到它（没找到就不选目标，不拿别的凑数）
 
     @property
     def graspable_objects(self) -> list[DetectedObject]:
@@ -194,94 +195,43 @@ def _detect_prompt_owlv2(rgb: np.ndarray, prompt: str, roi_bbox: tuple[int, int,
 
 
 def analyze_basket(cfg: BenchConfig, scene_pts_left: np.ndarray) -> BasketAnalysis:
-    """从实时 RGB-D 点云中分析右边竹篮的篮沿高度、拱形提手最高点与最空旷投放点。"""
-    bcfg = cfg.basket
-    rx0, rx1 = bcfg["roi_x_range_m"]
-    ry0, ry1 = bcfg["roi_y_range_m"]
-    in_roi = (
-        (scene_pts_left[:, 0] >= rx0)
-        & (scene_pts_left[:, 0] <= rx1)
-        & (scene_pts_left[:, 1] >= ry0)
-        & (scene_pts_left[:, 1] <= ry1)
-        & (scene_pts_left[:, 2] >= -0.025)
-        & (scene_pts_left[:, 2] <= 0.40)
-    )
-    b_pts = scene_pts_left[in_roi]
+    """从点云里量竹篮：篮沿高度、篮口的圆心和半径、提手。篮子被挪动几厘米也没关系；挪走了或看不清时 found=False。"""
+    b = cfg.basket
+    centre, radius, rim = np.asarray(b["center_xy_m"], dtype=np.float64), float(b["radius_m"]), float(b["rim_z_m"])
+    pts = scene_pts_left[np.all(np.abs(scene_pts_left[:, :2] - centre) < radius + 0.09, axis=1) & (scene_pts_left[:, 2] > -0.025)]
+    unknown = BasketAnalysis(False, centre, radius, rim, float(b["handle_z_m"]), np.zeros((0, 3)))
+    if len(pts) < 500:
+        return unknown
+    lip = pts[np.abs(pts[:, 2] - rim) < 0.025]
+    lip = lip[:: max(1, len(lip) // 4000)]
+    if len(lip) < 200:
+        return unknown
 
-    if len(b_pts) < 100 or float(np.percentile(b_pts[:, 2], 99.0)) < 0.07:
-        rim_z = float(bcfg["rim_z_fallback_m"])
-        handle_z = float(bcfg["handle_z_fallback_m"])
-        handle_pts = np.zeros((0, 3), dtype=np.float64)
-    else:
-        # 提手是篮子上方最高的一段拱形结构（显著高于篮沿）
-        z_vals = b_pts[:, 2]
-        handle_z = float(np.percentile(z_vals, 99.5))
-        # 篮沿大约在 0.06~0.18m 区间（显著低于拱形提手）
-        rim_candidates = z_vals[(z_vals >= 0.06) & (z_vals <= min(0.18, handle_z - 0.03))]
-        rim_z = float(np.percentile(rim_candidates, 90)) if len(rim_candidates) > 50 else float(bcfg["rim_z_fallback_m"])
-        handle_pts = b_pts[b_pts[:, 2] >= rim_z + 0.035]
-
-    # 对候选投放 XY 评分：选在篮子内部、且 2D 上离拱形提手最远、离左臂最舒适的点！
-    handle_xy_tree = cKDTree(handle_pts[:, :2]) if len(handle_pts) >= 20 else None
-    center_xy = np.asarray(bcfg["center_xy_m"], dtype=np.float64)
-    radius = float(bcfg["radius_m"])
-    other_arm_y = float(cfg.safety.get("other_arm_y_limit_m", -0.42))
-
-    scored: list[dict[str, Any]] = []
-    for xy in bcfg["drop_candidates_xy_m"]:
-        p = np.asarray(xy, dtype=np.float64)
-        # 距篮心的距离（越小越稳，不易砸在篮沿上）
-        d_center = float(np.linalg.norm(p - center_xy))
-        if d_center > radius - 0.035:
-            continue
-        if p[1] < other_arm_y + 0.05:
-            continue
-        # 距提手 2D 投影的最小距离（越大说明该象限上方没有提手遮挡！）
-        d_handle = float(handle_xy_tree.query(p)[0]) if handle_xy_tree is not None else 0.12
-        # 该点上方 6cm 圆柱内实测点云最高 Z
-        if len(b_pts) > 0:
-            col = np.linalg.norm(b_pts[:, :2] - p[None, :], axis=1) < 0.055
-            col_max_z = float(np.percentile(b_pts[col, 2], 98)) if col.sum() >= 10 else rim_z
-        else:
-            col_max_z = rim_z
-        # 综合打分：优先上方无提手（col_max_z 低且 d_handle 大），其次靠近篮心
-        score = 2.0 * min(d_handle, 0.12) - 1.5 * max(0.0, col_max_z - rim_z) - 0.6 * d_center
-        scored.append(
-            {
-                "xy": [float(p[0]), float(p[1])],
-                "d_center_m": round(d_center, 4),
-                "d_handle_xy_m": round(d_handle, 4),
-                "local_max_z_m": round(col_max_z, 4),
-                "score": round(score, 4),
-            }
-        )
-
-    if not scored:
-        best_xy = center_xy.copy()
-        local_z = handle_z
-    else:
-        scored.sort(key=lambda d: -d["score"])
-        best_xy = np.asarray(scored[0]["xy"], dtype=np.float64)
-        local_z = float(scored[0]["local_max_z_m"])
-
-    # 投放高度：如果选中的象限完全避开了提手（d_handle >= 5.5cm 且 local_max_z 接近篮沿），
-    # 仍保证至少在篮沿上方 +4cm（避免夹爪碰到篮沿），若在提手附近则直接在提手上方安全释放！
-    transit_z = float(np.clip(handle_z + float(bcfg["transit_clearance_above_handle_m"]), 0.28, 0.36))
-    if scored and scored[0]["d_handle_xy_m"] >= 0.055 and local_z < handle_z - 0.04:
-        drop_z = float(np.clip(max(rim_z + 0.055, local_z + 0.050), float(bcfg["min_drop_z_m"]), float(bcfg["max_drop_z_m"])))
-    else:
-        drop_z = float(np.clip(handle_z + float(bcfg["drop_clearance_above_handle_m"]), float(bcfg["min_drop_z_m"]), float(bcfg["max_drop_z_m"])))
-
-    return BasketAnalysis(
-        basket_points_left=b_pts,
-        handle_points_left=handle_pts,
-        rim_z_m=rim_z,
-        handle_max_z_m=handle_z,
-        drop_xy_m=best_xy,
-        drop_z_m=drop_z,
-        transit_z_m=transit_z,
-        candidate_scores=scored,
-    )
+    # 粗找圆心：哪个位置能让最多方向上都有篮沿的点（篮子里已经放着的东西凑不出一整圈）
+    g = np.arange(-0.08, 0.081, 0.016)
+    tries = centre + np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
+    away = lip[None, :, :2] - tries[:, None]
+    on = np.abs(np.linalg.norm(away, axis=2) - radius) < 0.010
+    bins = ((np.arctan2(away[..., 1], away[..., 0]) + np.pi) / (2 * np.pi) * 36).astype(int) % 36
+    seen = np.stack([(on & (bins == k)).sum(1) >= 3 for k in range(36)], axis=1).sum(1) + on.mean(1) - 20.0 * np.linalg.norm(tries - centre, axis=1)
+    fit = np.array([*tries[int(np.argmax(seen))], radius])
+    for reach in (0.018, 0.012):
+        ring = lip[np.abs(np.linalg.norm(lip[:, :2] - fit[:2], axis=1) - fit[2]) < reach]
+        if len(ring) < 100:
+            return unknown
+        fit = least_squares(lambda v: np.linalg.norm(ring[:, :2] - v[:2], axis=1) - v[2], fit, loss="soft_l1", f_scale=0.004).x
+    around = ring[:, :2] - fit[:2]
+    sectors = len(np.unique(((np.arctan2(around[:, 1], around[:, 0]) + np.pi) / (2 * np.pi) * 36).astype(int) % 36))
+    if sectors < 24 or abs(fit[2] - radius) > 0.02 or np.linalg.norm(fit[:2] - centre) > 0.09:
+        return unknown
+    mine = pts[np.linalg.norm(pts[:, :2] - fit[:2], axis=1) < fit[2] + 0.01]
+    top = float(np.percentile(mine[:, 2], 99.5))
+    if top > rim + 0.05:        # 有提手：量篮沿高度时去掉提手的两只脚
+        arch = mine[mine[:, 2] > top - 0.06, :2]
+        across = np.linalg.svd(arch - arch.mean(0), full_matrices=False)[2][1]
+        ring = ring[np.abs((ring[:, :2] - arch.mean(0)) @ across) > 0.025]
+    rim = float(np.percentile(ring[:, 2], 92))
+    return BasketAnalysis(True, fit[:2], float(fit[2]), rim, top, mine[mine[:, 2] > rim + 0.035])
 
 
 # ---- 以下到 _obstacle_points 为止，点和相机位姿都在木板坐标系里 ----
@@ -452,7 +402,22 @@ def _find_objects(
     return objects
 
 
-def _obstacle_points(cfg: BenchConfig, scene_pts_left: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
+def _beside_outline(view: CameraView, target: np.ndarray, pts: np.ndarray, reach_px: int = 14) -> np.ndarray:
+    """哪些点在这台相机的画面里紧贴着目标的轮廓：D435 会在物体边缘拉出一串悬空的假点，它们不是障碍。"""
+    H, W = view.depth_m.shape
+    m = np.zeros((H, W), dtype=np.uint8)
+    uv = np.round(view.project(target)).astype(np.int32)
+    ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+    m[uv[ok, 1], uv[ok, 0]] = 1
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach_px + 1, 2 * reach_px + 1)))
+    uv = np.round(view.project(pts)).astype(np.int32)
+    ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+    ok[ok] = m[uv[ok, 1], uv[ok, 0]] > 0
+    return ok
+
+
+def _obstacle_points(cfg: BenchConfig, views: dict[str, CameraView], scene_pts_left: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
     """避障点云（left_base）：全场景减去要抓的目标、板面和桌面本身；木板上的其他物体始终保留。"""
     pts = apply(cfg.T_board_left, scene_pts_left)
     keep = pts[:, 2] > 0.012 - float(cfg.safety["table_below_board_m"])
@@ -460,6 +425,10 @@ def _obstacle_points(cfg: BenchConfig, scene_pts_left: np.ndarray, objects: list
     if selected is not None:
         pad = np.array([0.026, 0.026, 0.018])
         target = np.all((pts >= selected.low - pad) & (pts <= selected.high + pad), axis=1)
+        body = selected.surface if selected.surface is not None and len(selected.surface) else selected.points
+        around = np.flatnonzero(~target & np.all((pts >= selected.low - 0.12) & (pts <= selected.high + 0.12), axis=1))
+        for v in views.values():
+            target[around[_beside_outline(v, body, pts[around])]] = True
         others = [o.points for o in objects if o is not selected]
         if others and target.any():
             idx = np.flatnonzero(target)
@@ -477,7 +446,7 @@ def _obstacle_points(cfg: BenchConfig, scene_pts_left: np.ndarray, objects: list
 def retarget(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
     """换一个目标物体：只重算避障点云，不重新拍照。"""
     return dataclasses.replace(
-        scene, selected=obj, obstacle_points_left=_obstacle_points(cfg, scene.scene_points_left, scene.objects + scene.skipped, obj)
+        scene, selected=obj, obstacle_points_left=_obstacle_points(cfg, scene.views_board, scene.scene_points_left, scene.objects + scene.skipped, obj)
     )
 
 
@@ -539,7 +508,7 @@ def perceive_scene(
     lo, hi = np.array([-0.05, -0.60, -0.04]), np.array([0.75, 0.25, 0.47])
     scene_pts = scene_pts[np.all((scene_pts > lo) & (scene_pts < hi), axis=1)]
     basket = analyze_basket(cfg, scene_pts)
-    limit = float(cfg.basket["handle_z_fallback_m"]) + 0.06
+    limit = float(cfg.basket["handle_z_m"]) + 0.06
     if basket.handle_max_z_m > limit:
         raise SensingError(
             f"竹篮上方 {basket.handle_max_z_m * 100:.0f}cm 处有东西（提手平时约 25cm），可能是人手或手臂。请离开后重拍。"
@@ -557,22 +526,23 @@ def perceive_scene(
     # 6. 选目标：给了 --prompt 用 OWLv2 对应，否则选点云最多/最清晰的
     selected: DetectedObject | None = objects[0] if objects else None
     if objects and prompt.strip():
-        hit = _match_prompt(cfg, v_high, objects, prompt.strip())
-        if hit is not None:
-            objects.remove(hit)
-            objects.insert(0, hit)
-            selected = hit
+        selected = _match_prompt(cfg, v_high, objects, prompt.strip())
+        if selected is not None:
+            objects.remove(selected)
+            objects.insert(0, selected)
 
     return ScenePerception(
         objects=objects,
         selected=selected,
         basket=basket,
         scene_points_left=scene_pts,
-        obstacle_points_left=_obstacle_points(cfg, scene_pts, objects + skipped, selected),
+        obstacle_points_left=_obstacle_points(cfg, views, scene_pts, objects + skipped, selected),
         robot_mask_high=blocked,
         skipped=skipped,
         board_fits=fits,
         space=space,
+        views_board=views,
+        prompt_found=selected is not None or not prompt.strip(),
     )
 
 

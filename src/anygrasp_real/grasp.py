@@ -1,4 +1,4 @@
-"""真机 6-DoF 任意物体抓取位姿推理：Contact-GraspNet PyTorch（默认）+ 几何多角度切片兜底 + AnyGrasp 插件口。"""
+"""任意物体的抓取候选：枚举采样 + 物理仿真拟合出来的打分（sampler.py），可选再加 Contact-GraspNet 的候选一起打分。"""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import numpy as np
 
 from . import THIRD_PARTY_DIR
 from .cameras import CameraView
-from .config import BenchConfig
-from .perception import DetectedObject
+from .config import BenchConfig, apply
+from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
+from .perception import DetectedObject, ScenePerception
+from .sampler import MAX_WIDTH_M, GraspSampler, ObjectSolid
 
 
 @dataclasses.dataclass
@@ -30,8 +32,84 @@ class GraspCandidate:
     T_left_grasp: np.ndarray
     center_left: np.ndarray
     width_m: float
-    score: float
+    score: float                       # sampler 给出的是预计成功率 0~1
     source: str
+    open_width_m: float | None = None  # 伸下去之前该张多大；None 时由规划器定
+    flips: tuple[int, ...] = (1, -1)   # 腕部相机在哪一侧时不会碰到物体
+
+    @property
+    def closing(self) -> np.ndarray:
+        return self.T_left_grasp[:3, 0]
+
+    @property
+    def approach(self) -> np.ndarray:
+        return self.T_left_grasp[:3, 2]
+
+    @property
+    def tip_left(self) -> np.ndarray:
+        """两指尖的中点。"""
+        return self.center_left + (TIP_Z_M - TCP_Z_M) * self.approach
+
+    def link6_pose(self, flip: int) -> np.ndarray:
+        """link6 位姿（Y=开合轴，Z=接近轴，-X=腕部相机一侧）。"""
+        T = np.eye(4)
+        y = float(flip) * self.closing
+        T[:3, :3] = np.column_stack([np.cross(y, self.approach), y, self.approach])
+        T[:3, 3] = self.tip_left - TIP_Z_M * self.approach
+        return T
+
+
+def _narrowest_m(solid: ObjectSolid) -> float:
+    """从上往下看，物体最窄方向的宽度。"""
+    occ = np.argwhere(solid.height_map > 0) * solid.cell
+    if len(occ) < 2:
+        return 0.0
+    a = np.radians(np.arange(0, 180, 5))
+    proj = occ @ np.stack([np.cos(a), np.sin(a)])
+    return float((proj.max(0) - proj.min(0)).min() + solid.cell)
+
+
+@dataclasses.dataclass
+class Proposals:
+    """一个物体的抓取候选（从好到坏），以及填实后的物体外形（搬运避障用，left_base）。"""
+
+    candidates: list[GraspCandidate]
+    body_left: np.ndarray
+    reason: str = ""               # 一个候选都没有时的原因
+
+
+def propose_grasps(
+    cfg: BenchConfig, kin: PiperKinematics, scene: ScenePerception, obj: DetectedObject,
+    *, keep: int = 60, extra: list[GraspCandidate] | None = None,
+) -> Proposals:
+    """为一个物体生成并排好序的抓取候选。extra: 其他模型给的候选，用同一套标准打分。"""
+    pts = obj.surface if obj.surface is not None and len(obj.surface) >= 30 else obj.points
+    solid = ObjectSolid(pts, hidden=obj.hidden, space=scene.space)
+    sampler = GraspSampler(cfg, kin)
+    R, tip = sampler.sample(solid)
+    if extra:
+        A = cfg.T_board_left
+        R = np.concatenate([R, [A[:3, :3] @ np.column_stack([np.cross(g.closing, g.approach), g.closing, g.approach]) for g in extra]])
+        tip = np.concatenate([tip, apply(A, np.array([g.tip_left for g in extra]))])
+    T = cfg.T_left_board
+    body = apply(T, solid.V)
+    if len(R):
+        Rk, ev, score = sampler.rank(solid, R, tip, keep)
+    if not len(R) or not len(Rk):
+        narrow = _narrowest_m(solid)
+        if narrow > MAX_WIDTH_M:
+            return Proposals([], body, f"每个方向都比夹爪宽（最窄 {narrow * 1000:.0f}mm，夹爪最多夹 {MAX_WIDTH_M * 1000:.0f}mm），也没有能夹的边")
+        return Proposals([], body, "没有找到夹得稳的位置")
+    out = []
+    for i in range(len(Rk)):
+        r = T[:3, :3] @ Rk[i]
+        G = np.eye(4)
+        G[:3, :3] = np.column_stack([r[:, 1], np.cross(r[:, 2], r[:, 1]), r[:, 2]])
+        centre = apply(T, ev.tip[i]) - (TIP_Z_M - TCP_Z_M) * r[:, 2]
+        G[:3, 3] = centre - ContactGraspNetEstimator.PANDA_TCP_OFFSET_M * r[:, 2]
+        flips = tuple(f for f, ok in zip((1, -1), ev.camera_ok[i]) if ok)
+        out.append(GraspCandidate(G, centre, float(ev.width[i]), float(score[i]), "sampler", float(ev.opening[i]), flips))
+    return Proposals(out, body)
 
 
 class ContactGraspNetEstimator:
@@ -158,92 +236,3 @@ class ContactGraspNetEstimator:
 
         candidates.sort(key=lambda g: -g.score)
         return candidates
-
-
-class GeometricGraspEstimator:
-    """多角度 3D 几何反极抓取兜底（当深度缺失或 CGN 候选被 IK/避障全部过滤时自动补位）。"""
-
-    def propose(self, cfg: BenchConfig, obj: DetectedObject, max_width_m: float = 0.092) -> list[GraspCandidate]:
-        pts = obj.points_left
-        if len(pts) < 40:
-            return []
-        board_z = float(cfg.board["surface_z_m"])
-        xy = pts[:, :2]
-        c_xy = np.median(xy, axis=0)
-        cov = np.cov((xy - c_xy).T)
-        if cov.ndim < 2 or not np.isfinite(cov).all():
-            return []
-        _, eigvecs = np.linalg.eigh(cov)
-        minor, major = eigvecs[:, 0], eigvecs[:, 1]
-
-        z_top = float(np.percentile(pts[:, 2], 97))
-        height = max(0.01, z_top - board_z)
-        # 左臂基座在 left_base 原点 (0, 0)
-        to_obj = c_xy / max(float(np.linalg.norm(c_xy)), 1e-6)
-        side_xy = np.array([-to_obj[1], to_obj[0]], dtype=np.float64)
-
-        out: list[GraspCandidate] = []
-        # 1. 高物体（如饮料盒、水瓶）：前倾/水平侧抓（PiPER 手腕最舒适）
-        if height > 0.095:
-            for frac in (0.55, 0.42, 0.68):
-                z_sl = board_z + frac * height
-                sel = np.abs(pts[:, 2] - z_sl) < 0.022
-                if sel.sum() < 15:
-                    continue
-                s_xy = pts[sel, :2]
-                proj = (s_xy - s_xy.mean(0)) @ side_xy
-                w = float(np.percentile(proj, 97) - np.percentile(proj, 3))
-                if not (0.010 <= w <= max_width_m):
-                    continue
-                c_xy_sl = np.array([float(s_xy[:, 0].mean()), float(s_xy[:, 1].mean())], dtype=np.float64)
-                # 单侧深度可见（如白色包装盒仅右侧有深度）时，沿物体内部（+Y远离相机）补 1.2cm 中心偏置
-                if w < 0.038:
-                    c_xy_sl[1] += 0.012
-                center = np.array([c_xy_sl[0], c_xy_sl[1], z_sl], dtype=np.float64)
-                for pitch_deg in (25.0, 40.0, 12.0):
-                    rad = np.deg2rad(pitch_deg)
-                    app = np.array([to_obj[0] * np.cos(rad), to_obj[1] * np.cos(rad), -np.sin(rad)], dtype=np.float64)
-                    app /= np.linalg.norm(app)
-                    close = np.array([side_xy[0], side_xy[1], 0.0], dtype=np.float64)
-                    close -= np.dot(close, app) * app
-                    close /= np.linalg.norm(close)
-                    orth = np.cross(app, close)
-                    orth /= np.linalg.norm(orth)
-                    T = np.eye(4, dtype=np.float64)
-                    T[:3, 0] = close
-                    T[:3, 1] = orth
-                    T[:3, 2] = app
-                    T[:3, 3] = center - 0.1034 * app
-                    out.append(GraspCandidate(T, center, min(w + 0.012, max_width_m), 0.25 - 0.3 * abs(frac - 0.55), "geometric_side"))
-
-        # 2. 通用斜俯抓（适配低矮/扁平/任意形状物体，倾斜 25°~55° 避免 J5 撞限位）
-        for axis_close in (minor, major):
-            proj_c = (xy - c_xy) @ axis_close
-            w = float(np.percentile(proj_c, 96) - np.percentile(proj_c, 4))
-            if not (0.008 <= w <= max_width_m):
-                continue
-            z_mid = board_z + max(0.012, min(0.55 * height, max(0.012, height - 0.006)))
-            center = np.array([float(c_xy[0]), float(c_xy[1]), z_mid], dtype=np.float64)
-            for tilt_deg in (0.0, 10.0, 18.0, 28.0):
-                rad = np.deg2rad(tilt_deg)
-                app = np.array([to_obj[0] * np.sin(rad), to_obj[1] * np.sin(rad), -np.cos(rad)], dtype=np.float64)
-                app /= np.linalg.norm(app)
-                close = np.array([axis_close[0], axis_close[1], 0.0], dtype=np.float64)
-                close -= np.dot(close, app) * app
-                nc = np.linalg.norm(close)
-                if nc < 1e-4:
-                    continue
-                close /= nc
-                orth = np.cross(app, close)
-                orth /= np.linalg.norm(orth)
-                T = np.eye(4, dtype=np.float64)
-                T[:3, 0] = close
-                T[:3, 1] = orth
-                T[:3, 2] = app
-                T[:3, 3] = center - 0.1034 * app
-                # 越接近垂直顶抓（tilt_deg 越小）得分越高，避免平铲木板
-                vertical_bonus = 0.08 * np.cos(rad)
-                out.append(GraspCandidate(T, center, min(w + 0.012, max_width_m), 0.20 + vertical_bonus - 0.25 * w, "geometric_top"))
-
-        out.sort(key=lambda g: -g.score)
-        return out

@@ -33,6 +33,15 @@ class ArmRig:
     speed_percent: int
     grip_force_n: float
     ik_seeds_rad: list[list[float]]
+    look_joint1_deg: float | None = None    # 拍照时关节 1 转到哪（其余关节同停靠位），让手臂不挡木板；None = 就在停靠位拍
+
+    @property
+    def look(self) -> np.ndarray:
+        """拍照位。"""
+        q = self.park.copy()
+        if self.look_joint1_deg is not None:
+            q[0] = np.radians(self.look_joint1_deg)
+        return q
 
     @property
     def park(self) -> np.ndarray:

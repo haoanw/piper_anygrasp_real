@@ -1,10 +1,11 @@
-"""离线仿真基准：真实空木板背景 + 按标定渲染的物体（带 D435 式边缘模糊与噪声）+ MuJoCo 用真实夹爪网格判定抓取。
+"""离线仿真：真实空木板背景 + 按标定渲染的物体（带 D435 式边缘模糊与噪声）+ MuJoCo 用真实夹爪网格做抓取。
 
-只用于离线评测，不碰相机和机械臂。
+只用于离线评测，不碰相机和机械臂。物体位姿、夹爪位姿、相机位姿都用木板坐标系（z=0 是木板上表面）。
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -16,7 +17,19 @@ import trimesh
 from anygrasp_real import MODELS_DIR
 from anygrasp_real.cameras import CameraView, load_snapshot
 from anygrasp_real.collision import FINGER_ORIGIN_Z
+from anygrasp_real.config import BenchConfig, apply
+from anygrasp_real.kinematics import PiperKinematics
+from anygrasp_real.perception import BasketAnalysis, analyze_basket
+from anygrasp_real.robot_left import Gripping
 from anygrasp_real.segment import fit_board_plane, in_board
+
+LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
+BASE_PHOTO = "web_20261223_025257/snapshot"
+NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018_microphone 019_coaster 020_hammer 021_cup 023_tissue-box 024_scanner 030_drill
+032_screwdriver 033_fork 035_apple 039_mug 041_shoe 043_book 045_sand-clock 046_alarm-clock 047_mouse 048_stapler 049_shampoo 050_bell 052_dumbbell 055_small-speaker 057_toycar
+058_markpen 059_pencup 068_boxdrink 070_paymentsign 071_can 072_electronicscale 073_rubikscube 074_displaystand 075_bread 077_phone 078_phonestand 079_remotecontrol 080_pillbottle
+081_playingcards 082_smallshovel 085_gong 086_woodenblock 092_notebook 093_brush-pen 094_rest 095_glue 099_fan 100_seal 101_milk-tea 105_sauce-can 107_soap 109_hydrating-oil
+111_callbell 112_tea-box 113_coffee-box 114_bottle 115_perfume 116_keyboard 117_whiteboard-eraser 118_tooth-paste 119_mini-chalkboard 120_plant""".split()
 
 OBJ_DIR = Path("/home/phl/workspace/RoboTwin/assets/objects")
 CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
@@ -25,9 +38,14 @@ MU_FINGER, MU_BOARD = 0.5, 0.4
 
 
 # ---------------------------------------------------------------- 背景
-def build_background(cfg, live_runs: Path) -> dict:
+def load_board_views(cfg: BenchConfig, snapshot: Path) -> dict[str, CameraView]:
+    """读一份真实快照，相机位姿换到木板坐标系。"""
+    return {n: dataclasses.replace(v, T_left_cam=cfg.T_board_left @ v.T_left_cam) for n, v in load_snapshot(cfg, snapshot).items()}
+
+
+def build_background(cfg: BenchConfig, live_runs: Path = LIVE) -> dict:
     """用多张真实快照拼出没有物体的木板（每个像素取没被物体占据的那些快照）。"""
-    out = CACHE / "background.npz"
+    out = CACHE / "background_v2.npz"
     if out.exists():
         z = np.load(out)
         return {k: z[k] for k in z.files}
@@ -36,7 +54,7 @@ def build_background(cfg, live_runs: Path) -> dict:
     for d in sorted(live_runs.glob("web_*/snapshot")):
         if d.parent.name[-6:] in ("024000", "024004"):   # 手臂伸在画面里
             continue
-        views = load_snapshot(cfg, d)
+        views = load_board_views(cfg, d)
         hv = views["cam_high"]
         p, _ = hv.unproject(z_min=0.14, z_max=1.5)
         if len(p) < 200000 or fit_board_plane(p, cfg) is None:
@@ -122,11 +140,15 @@ def _gripper_assets() -> tuple[dict[str, bytes], dict[str, list[str]]]:
 _GRIP = None
 
 
-def _model(parts: list[trimesh.Trimesh], mass: float, board_z: float, with_gripper: bool) -> mujoco.MjModel:
+def _gripper() -> tuple[dict[str, bytes], dict[str, list[str]]]:
     global _GRIP
     if _GRIP is None:
         _GRIP = _gripper_assets()
-    ga, gn = _GRIP
+    return _GRIP
+
+
+def _model(parts: list[trimesh.Trimesh], mass: float, with_gripper: bool) -> mujoco.MjModel:
+    ga, gn = _gripper()
     assets = {f"o{i}.stl": _stl(m) for i, m in enumerate(parts)}
     meshes = "".join(f'<mesh name="o{i}" file="o{i}.stl"/>' for i in range(len(parts)))
     ogeoms = "".join(f'<geom type="mesh" mesh="o{i}" mass="{mass / len(parts):.6f}" friction="{MU_FINGER} 0.01 0.0005" condim="4" group="1"/>' for i in range(len(parts)))
@@ -142,7 +164,7 @@ def _model(parts: list[trimesh.Trimesh], mass: float, board_z: float, with_gripp
         act = f'<actuator><position name="g" joint="jl" kp="900" dampratio="1" forcerange="-{2 * GRIP_N} {2 * GRIP_N}"/></actuator>'
     xml = f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="5" gravity="0 0 -9.81"/>
     <asset>{meshes}</asset><worldbody>
-    <geom name="board" type="box" size="0.6 0.6 0.05" pos="0.3 0 {board_z - 0.05}" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>
+    <geom name="board" type="box" size="0.6 0.6 0.05" pos="0.3 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>
     <body name="obj" pos="0.3 0 0.3"><freejoint name="oj"/>{ogeoms}</body>{grip}</worldbody>{eq}{act}
     <size memory="60M"/></mujoco>'''
     return mujoco.MjModel.from_xml_string(xml, assets)
@@ -159,14 +181,14 @@ def object_mass(parts: list[trimesh.Trimesh]) -> float:
     return float(np.clip(vol * 350.0, 0.02, 0.20))
 
 
-def settle(parts: list[trimesh.Trimesh], rng: np.random.Generator, xy: np.ndarray, board_z: float, lay: bool) -> np.ndarray | None:
+def settle(parts: list[trimesh.Trimesh], rng: np.random.Generator, xy: np.ndarray, lay: bool) -> np.ndarray | None:
     """物体自然放稳后的位姿（4x4），平移到木板上的 xy。lay=True 时先放倒再松手。"""
-    m = _model(parts, object_mass(parts), board_z, False)
+    m = _model(parts, object_mass(parts), False)
     d = mujoco.MjData(m)
     R = trimesh.transformations.euler_matrix(np.pi / 2 if lay else 0.0, 0.0, rng.uniform(0, 2 * np.pi), "sxyz")[:3, :3]
     R = trimesh.transformations.rotation_matrix(rng.uniform(0, 2 * np.pi), [0, 0, 1])[:3, :3] @ R
     v = np.concatenate([p.vertices for p in parts]) @ R.T
-    d.qpos[:3] = [0.3, 0.0, board_z - v[:, 2].min() + 0.004]
+    d.qpos[:3] = [0.3, 0.0, 0.004 - v[:, 2].min()]
     d.qpos[3:7] = _quat(R)
     for _ in range(1500):
         mujoco.mj_step(m, d)
@@ -176,7 +198,7 @@ def settle(parts: list[trimesh.Trimesh], rng: np.random.Generator, xy: np.ndarra
     T = np.eye(4)
     T[:3, :3] = d.xmat[1 + 0].reshape(3, 3) if m.body("obj").id == 1 else d.xmat[m.body("obj").id].reshape(3, 3)
     T[:3, 3] = d.xpos[m.body("obj").id]
-    if not np.isfinite(T).all() or T[2, 3] < board_z - 0.01:
+    if not np.isfinite(T).all() or T[2, 3] < -0.01:
         return None
     w = np.concatenate([p.vertices for p in parts]) @ T[:3, :3].T
     c = (w.min(0) + w.max(0)) / 2.0
@@ -213,7 +235,8 @@ def without_arm(cfg, bg: dict, base_views: dict[str, CameraView]) -> dict:
 def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.ndarray]], base_views: dict[str, CameraView], rng: np.random.Generator,
                  blur_px: float = 5.0, noise_m: float = 0.0011, xy_err_m: float = 0.0015) -> tuple[dict[str, CameraView], list[np.ndarray]]:
     """返回带物体的两台相机画面，以及 cam_high 里每个物体的真实轮廓。"""
-    bz = float(cfg.board["surface_z_m"])
+    if not parts_T:
+        return {n: dataclasses.replace(v, depth_m=bg[f"{n}_depth"].copy(), rgb_bgr=bg[f"{n}_bgr"].copy()) for n, v in base_views.items()}, []
     out, masks = {}, []
     for n, v in base_views.items():
         depth, bgr = bg[f"{n}_depth"].copy(), bg[f"{n}_bgr"].copy()
@@ -233,7 +256,7 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
             nrm = mesh.face_normals[fi] @ T[:3, :3].T
             w = s @ T[:3, :3].T + T[:3, 3]
             w = w + off
-            w[:, 2] += fit.a * w[:, 0] + fit.b * w[:, 1] + fit.c - bz   # 放在这台相机"看到的"板面上
+            w[:, 2] += fit.a * w[:, 0] + fit.b * w[:, 1] + fit.c   # 放在这台相机"看到的"板面上
             c = (w - v.T_left_cam[:3, 3]) @ v.T_left_cam[:3, :3]
             keep = c[:, 2] > 0.1
             c, nrm = c[keep], nrm[keep]
@@ -293,8 +316,8 @@ def true_top_points(parts: list[trimesh.Trimesh], T: np.ndarray, cell: float = 0
 class Judge:
     """在 MuJoCo 里真做一遍：直线接近 → 合爪 → 抬起 10 cm，看物体有没有跟着起来。"""
 
-    def __init__(self, parts: list[trimesh.Trimesh], T_obj: np.ndarray, board_z: float) -> None:
-        self.m = _model(parts, object_mass(parts), board_z, True)
+    def __init__(self, parts: list[trimesh.Trimesh], T_obj: np.ndarray) -> None:
+        self.m = _model(parts, object_mass(parts), True)
         self.T = T_obj
         self.obj = self.m.body("obj").id
         self.board = self.m.geom("board").id
@@ -367,3 +390,197 @@ class Judge:
         rise = float(d.xpos[self.obj][2] - z0)
         touch = any((c.geom1 in self.finger and c.geom2 in self.objg) or (c.geom2 in self.finger and c.geom1 in self.objg) for c in (d.contact[k] for k in range(d.ncon)))
         return {"ok": bool(rise > 0.05 and touch), "rise_mm": rise * 1000, "held_mm": held * 1000, "press_n": press, "pushed_mm": pushed * 1000}
+
+
+# ---------------------------------------------------------------- 闭环仿真
+def measure_basket(cfg: BenchConfig, base_views: dict[str, CameraView]) -> BasketAnalysis:
+    """背景照片里那个竹篮的篮口和提手（left_base）。"""
+    pts = np.vstack([v.unproject(z_min=0.14, z_max=1.5, in_left_base=True)[0] for v in base_views.values()])
+    return analyze_basket(cfg, apply(cfg.T_left_board, pts))
+
+
+def _basket_geoms(cfg: BenchConfig, b: BasketAnalysis, n: int = 28) -> str:
+    """竹篮的碰撞形状：一圈直壁加拱形提手（木板坐标系）。篮底就是木板所在的平面，比真的浅几厘米。"""
+    hit, out = 'contype="1" conaffinity="3"', ""
+    at = lambda xy, z: apply(cfg.T_board_left, np.array([[*xy, z]]))[0]        # noqa: E731
+    for a in np.arange(n) * 2.0 * np.pi / n:
+        x, y, h = at(b.center_xy_m + (b.radius_m + 0.005) * np.array([np.cos(a), np.sin(a)]), b.rim_z_m)
+        out += f'<geom type="box" size="0.004 {np.pi * b.radius_m / n * 1.1:.4f} {h / 2:.4f}" pos="{x:.4f} {y:.4f} {h / 2:.4f}" euler="0 0 {a:.4f}" {hit}/>'
+    if len(b.handle_points_left) >= 20:
+        top = b.handle_points_left[b.handle_points_left[:, 2] > b.handle_max_z_m - 0.06, :2]
+        along = np.linalg.svd(top - top.mean(0), full_matrices=False)[2][0]
+        mid = top.mean(0) + along * float((b.center_xy_m - top.mean(0)) @ along)
+        half = float(np.sqrt(max(1e-4, b.radius_m**2 - np.sum((mid - b.center_xy_m) ** 2))))
+        arch = [at(mid + along * half * np.cos(t), b.rim_z_m + (b.handle_max_z_m - 0.008 - b.rim_z_m) * np.sin(t)) for t in np.linspace(0.0, np.pi, 15)]
+        for p, q in zip(arch[:-1], arch[1:]):
+            out += f'<geom type="capsule" size="0.008" fromto="{" ".join(f"{v:.4f}" for v in (*p, *q))}" {hit}/>'
+    return out
+
+
+class World:
+    """木板上的几个物体和一只夹爪，一直存在：抓、搬、松手都真的发生，被碰歪的物体下一次就从歪的位置开始。"""
+
+    def __init__(self, cfg: BenchConfig, items: list[tuple[list[trimesh.Trimesh], np.ndarray]], *, mu: float = MU_FINGER, grip_n: float = GRIP_N, density: float = 1.0,
+                 basket: BasketAnalysis | None = None) -> None:
+        self.cfg, self.parts, self.basket, n = cfg, [p for p, _ in items], basket, len(items)
+        ga, gn = _gripper()
+        assets, meshes, bodies = dict(ga), "".join(f'<mesh name="{k}" file="{k}.stl"/>' for v in gn.values() for k in v), ""
+        for j, parts in enumerate(self.parts):
+            mass = object_mass(parts) * density
+            assets.update({f"o{j}_{i}.stl": _stl(p) for i, p in enumerate(parts)})
+            meshes += "".join(f'<mesh name="o{j}_{i}" file="o{j}_{i}.stl"/>' for i in range(len(parts)))
+            geoms = "".join(f'<geom type="mesh" mesh="o{j}_{i}" mass="{mass / len(parts):.6f}" friction="{mu} 0.01 0.0005" condim="4"/>' for i in range(len(parts)))
+            bodies += f'<body name="obj{j}" pos="{j} 3 1"><freejoint name="oj{j}"/>{geoms}</body>'
+        geo = lambda key: "".join(f'<geom type="mesh" mesh="{k}" mass="0.02" friction="{mu} 0.01 0.0005" condim="4" contype="2" conaffinity="1"/>' for k in gn[key])  # noqa: E731
+        self.m = m = mujoco.MjModel.from_xml_string(f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="20" noslip_iterations="10" integrator="implicitfast"><flag multiccd="enable"/></option>
+        <asset>{meshes}</asset><worldbody>
+        <geom name="board" type="box" size="4 4 0.05" pos="0 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>{bodies}{_basket_geoms(cfg, basket) if basket is not None else ""}
+        <body name="hand" pos="0 0 1" gravcomp="1"><freejoint name="hj"/>{geo("palm")}
+          <body name="fl" gravcomp="1"><joint name="jl" type="slide" axis="0 1 0" range="0 0.05" limited="true" damping="20"/>{geo("fl")}</body>
+          <body name="fr" gravcomp="1"><joint name="jr" type="slide" axis="0 -1 0" range="0 0.05" limited="true" damping="20"/>{geo("fr")}</body></body></worldbody>
+        <equality><joint joint1="jl" joint2="jr" solref="0.004 1"/></equality>
+        <actuator><position name="g" joint="jl" kp="6000" dampratio="1" forcerange="-{2 * grip_n} {2 * grip_n}"/></actuator>
+        <size memory="120M"/></mujoco>''', assets)
+        self.d = d = mujoco.MjData(m)
+        self.adr = [int(m.joint(f"oj{j}").qposadr[0]) for j in range(n)]
+        self.dof = [int(m.joint(f"oj{j}").dofadr[0]) for j in range(n)]
+        self.h, self.hv, self.f = int(m.joint("hj").qposadr[0]), int(m.joint("hj").dofadr[0]), int(m.joint("jl").qposadr[0])
+        self.hand = m.body("hand").id
+        fingers = {m.body("fl").id, m.body("fr").id}
+        self.finger_geom = np.isin(m.geom_bodyid, list(fingers))
+        self.owner = np.full(m.ngeom, -1)
+        for j in range(n):
+            self.owner[m.geom_bodyid == m.body(f"obj{j}").id] = j
+        self.where = ["board"] * n        # board | basket | lost
+        for j, (_, T) in enumerate(items):
+            d.qpos[self.adr[j] : self.adr[j] + 3], d.qpos[self.adr[j] + 3 : self.adr[j] + 7] = T[:3, 3], _quat(T[:3, :3])
+        d.qpos[self.f : self.f + 2] = d.ctrl[0] = 0.0475
+        mujoco.mj_forward(m, d)
+
+    def pose(self, j: int) -> np.ndarray:
+        T, b = np.eye(4), self.m.body(f"obj{j}").id
+        T[:3, :3], T[:3, 3] = self.d.xmat[b].reshape(3, 3), self.d.xpos[b]
+        return T
+
+    def on_board(self) -> list[tuple[list[trimesh.Trimesh], np.ndarray]]:
+        return [(self.parts[j], self.pose(j)) for j, w in enumerate(self.where) if w == "board"]
+
+    def touching(self) -> set[int]:
+        """正被手指碰着的物体。"""
+        c = self.d.contact
+        g = np.asarray(c.geom).reshape(-1, 2)[: self.d.ncon]
+        hit = np.concatenate([g[self.finger_geom[g[:, 0]], 1], g[self.finger_geom[g[:, 1]], 0]]) if len(g) else np.zeros(0, int)
+        return {int(j) for j in self.owner[hit] if j >= 0}
+
+    def place_hand(self, T: np.ndarray) -> None:
+        d = self.d
+        d.qpos[self.h : self.h + 3], d.qpos[self.h + 3 : self.h + 7] = T[:3, 3], _quat(T[:3, :3])
+        d.qvel[self.hv : self.hv + 6] = 0.0
+        mujoco.mj_forward(self.m, d)
+
+    def advance(self, T0: np.ndarray, T1: np.ndarray, seconds: float) -> None:
+        """手从 T0 匀速走到 T1（差别很小，位置线性插值）。手臂的柔度：平移约 4 N/mm、最大 60 N，转动约 80 N·m/rad。"""
+        m, d = self.m, self.d
+        n = max(1, int(round(seconds / m.opt.timestep)))
+        q1, vel, dq = _quat(T1[:3, :3]), (T1[:3, 3] - T0[:3, 3]) / (n * m.opt.timestep), np.zeros(3)
+        for i in range(n):
+            a = (i + 1) / n
+            f = 4000.0 * ((1 - a) * T0[:3, 3] + a * T1[:3, 3] - d.qpos[self.h : self.h + 3]) - 110.0 * (d.qvel[self.hv : self.hv + 3] - vel)
+            d.xfrc_applied[self.hand, :3] = f * min(1.0, 60.0 / max(float(np.linalg.norm(f)), 1e-9))
+            mujoco.mju_subQuat(dq, q1, d.qpos[self.h + 3 : self.h + 7])
+            d.xfrc_applied[self.hand, 3:] = d.xmat[self.hand].reshape(3, 3) @ np.clip(80.0 * dq - 1.2 * d.qvel[self.hv + 3 : self.hv + 6], -6.0, 6.0)
+            mujoco.mj_step(m, d)
+
+    def sort_out(self) -> None:
+        """物体停下后看它在哪：竹篮口里、木板上，还是掉到外面了。进了竹篮或掉在外面的都移走。"""
+        for j, w in enumerate(self.where):
+            if w != "board":
+                continue
+            centre = np.concatenate([p.vertices for p in self.parts[j]]).mean(0)
+            xy = (self.pose(j) @ np.append(centre, 1.0))[:3]
+            left = apply(self.cfg.T_left_board, xy[None])[0]
+            (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
+            if x0 < xy[0] < x1 and y0 < xy[1] < y1:
+                continue
+            self.where[j] = "basket" if self.basket is not None and np.linalg.norm(left[:2] - self.basket.center_xy_m) < self.basket.radius_m else "lost"
+            self.d.qpos[self.adr[j] : self.adr[j] + 3] = [2.0 + j * 0.5, 3.0, 0.3]
+            self.d.qvel[self.dof[j] : self.dof[j] + 6] = 0.0
+
+
+class SimArm(Gripping):
+    """和 SafeLeftArm 接口一样的假手臂，夹爪在 World 里动。err: 整个场景固定的标定误差（木板坐标系 4x4）。"""
+
+    TICK_S = 0.02
+
+    def __init__(self, cfg: BenchConfig, kin: PiperKinematics, world: World, err: np.ndarray, reading_offset_m: float = 0.0) -> None:
+        self.cfg, self.kin, self.world, self.err, self.err0, self.offset = cfg, kin, world, err, err, reading_offset_m
+        self.q = cfg.left_arm.park.copy()
+        self._grip_target_m = 0.095
+        self.active = False           # 手附近没有物体时不跑物理，直接跳过去
+        self.pressed_n = 0.0
+
+    def __enter__(self) -> "SimArm":
+        return self
+
+    def __exit__(self, *_) -> None:
+        pass
+
+    def _pose(self, q: np.ndarray) -> np.ndarray:
+        return self.err @ self.cfg.T_board_left @ self.kin.fk_link6(q)
+
+    def read(self) -> tuple[np.ndarray, float]:
+        f = self.world.f
+        return self.q.copy(), float(self.world.d.qpos[f] + self.world.d.qpos[f + 1]) - self.offset
+
+    def _pause(self, seconds: float) -> None:
+        T = self._pose(self.q)
+        self.world.advance(T, T, seconds)
+
+    def _send_gripper(self, width_m: float, force_n: float | None = None) -> None:
+        self._grip_target_m = float(np.clip(width_m, 0.0, 0.098))
+        self.world.d.ctrl[0] = (self._grip_target_m + self.offset) / 2.0
+        self._pause(0.1)
+
+    def set_gripper(self, width_m: float, *, wait_s: float = 0.8) -> float:
+        self._holding = False
+        self._send_gripper(width_m)
+        self._pause(wait_s)
+        return self.read()[1]
+
+    def _walk(self, points: list[np.ndarray], speed: float) -> None:
+        for q in points:
+            n = max(1, int(np.ceil(float(np.abs(q - self.q).max()) / max(speed, 0.05) / self.TICK_S)))
+            q0 = self.q
+            for k in range(1, n + 1):
+                nxt = q0 + (q - q0) * k / n
+                self.world.advance(self._pose(self.q), self._pose(nxt), self.TICK_S)
+                self.q = nxt
+                self._keep_squeezing(self.read()[1])
+                self.world.d.ctrl[0] = (self._grip_target_m + self.offset) / 2.0
+
+    def move_to(self, q_target: np.ndarray, *, max_joint_speed_rad_s: float, label: str = "") -> None:
+        if self.active and not self.world.touching():
+            self._pause(0.6)
+            self.world.sort_out()
+            self.active = False
+        if self.active:
+            self._walk([np.asarray(q_target)], max_joint_speed_rad_s * 0.7)     # 真机按余弦加减速，平均比最高速慢
+        else:
+            self.q, self.err = np.asarray(q_target).copy(), self.err0
+            self.world.place_hand(self._pose(self.q))
+
+    def move_path(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float, label: str = "") -> None:
+        self._walk(waypoints, max_joint_speed_rad_s)
+        self._pause(0.1)
+
+    def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float:
+        self.active = True
+        self.move_path(waypoints, max_joint_speed_rad_s=max_joint_speed_rad_s)
+        w, T = self.world, self._pose(self.q)
+        gap = float(np.linalg.norm(w.d.qpos[w.h : w.h + 3] - T[:3, 3]))
+        if gap < 0.004:
+            return 0.0
+        # 手指顶在东西上：卸掉压力，把目标改成手现在的位置（相当于真机的 hold_here）
+        self.err = self.err.copy()
+        self.err[:3, 3] += w.d.qpos[w.h : w.h + 3] - T[:3, 3]
+        return gap / 0.45

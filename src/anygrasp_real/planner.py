@@ -1,23 +1,60 @@
-"""PiPER 左臂 6-DoF 任意抓取 + 避开竹篮提手投放的完整碰撞感知运动规划器。"""
+"""抓起木板上的物体、越过竹篮提手放进右边竹篮：按打分从高到低逐个试抓法，返回第一个全程走得通的。
+
+全程 = 从当前姿态到物体上方 → 直线伸下去 → 直线抬起 → 带着物体到篮子上方 → 下降松手 → 撤离回到出发的位置。
+全程从 q_start 出发、最后回到 q_start（拍照位或停靠位）。每一段都按手臂真实外形、夹着的物体的真实形状，对照固定障碍和实时点云检查。
+"""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
+import time
 from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .collision import CollisionChecker
-from .config import BenchConfig
-from .grasp import GraspCandidate
-from .kinematics import PAD_Z_M, TCP_Z_M, TIP_Z_M, PiperKinematics
+from .collision import CollisionChecker, DistanceField
+from .config import BenchConfig, apply
+from .grasp import GraspCandidate, Proposals
+from .kinematics import PAD_Z_M, PiperKinematics
 from .perception import BasketAnalysis, DetectedObject, ScenePerception
+
+LINE_STEP_M = 0.010          # 直线段每隔多远解一次 IK
+RETREAT_M, MIN_RETREAT_M = 0.080, 0.045
+LIFT_M, MIN_LIFT_M = 0.120, 0.060
+JOINT_JUMP_RAD = 0.25        # 相邻两步关节变化超过它说明手腕翻转，直线走不了
+CARRY_TOP_M = 0.38           # 带着物体时 TCP 最高到哪（再高会靠近俯视相机）
+NEAR_TARGET_M = 0.006        # 移动到物体上方时，离物体本身最少留多少
+
+
+@dataclasses.dataclass
+class FailedGrasp:
+    """试过但没抓住的抓法。物体被碰动过时，按物体移动量换算后再比较。"""
+
+    tip_left: np.ndarray
+    closing: np.ndarray
+    approach: np.ndarray
+    object_left: np.ndarray
+
+    @classmethod
+    def of(cls, plan: "PlannedPickAndPlace") -> "FailedGrasp":
+        c = plan.candidate
+        return cls(c.tip_left, c.closing.copy(), c.approach.copy(), plan.obj.centroid_left.copy())
+
+    def like(self, c: GraspCandidate, obj: DetectedObject) -> bool:
+        moved = obj.centroid_left - self.object_left
+        moved[2] = 0.0
+        return (
+            float(np.linalg.norm(c.tip_left - self.tip_left - moved)) < 0.015
+            and abs(float(c.closing @ self.closing)) > 0.94
+            and float(c.approach @ self.approach) > 0.94
+        )
 
 
 @dataclasses.dataclass
 class PlannedPickAndPlace:
-    """经过运动学 + 全链路碰撞检测验证的完整抓放计划（全部关节角为模型弧度）。"""
+    """全程检查通过的抓放计划（关节角都是模型弧度）。"""
 
     obj: DetectedObject
     candidate: GraspCandidate
@@ -25,457 +62,376 @@ class PlannedPickAndPlace:
     flip_sign: int
     T_left_link6_grasp: np.ndarray
     open_width_m: float
-    close_target_m: float
     drop_xyz_m: np.ndarray
     ik_pos_err_mm: float
     ik_rot_err_deg: float
     min_obs_clearance_mm: float
-    waypoints: dict[str, np.ndarray]  # 关键节点：start, transit_pick, pregrasp, grasp, lift, above_basket, drop, retreat_basket, park
-    segments: list[tuple[str, str, str, float]]  # (phase_name, from_key, to_key, opening_m)
-    approach_path: list[np.ndarray] = dataclasses.field(default_factory=list)  # 笛卡尔直线接近路径 pregrasp -> grasp
-    lift_path: list[np.ndarray] = dataclasses.field(default_factory=list)      # 笛卡尔直线抬升路径 grasp -> lift
+    waypoints: dict[str, np.ndarray]    # start, transit_pick, pregrasp, grasp, lift, above_basket, drop, retreat_basket, home
+    approach_path: list[np.ndarray]     # 直线：pregrasp → grasp（不含起点）
+    lift_path: list[np.ndarray]         # 直线：grasp → lift（不含起点）
+    carry_via: list[np.ndarray]         # lift → above_basket 之间的中转点（可以为空）
+    inside_basket: float                # 松手时物体有多少比例在篮口范围内
+
+    @property
+    def segments(self) -> list[tuple[str, str, str, float]]:
+        w = float(self.candidate.width_m)
+        return [
+            ("1_transit_to_board", "start", "transit_pick", self.open_width_m),
+            ("2_move_to_pregrasp", "transit_pick", "pregrasp", self.open_width_m),
+            ("3_approach_grasp", "pregrasp", "grasp", self.open_width_m),
+            ("4_lift_object", "grasp", "lift", w),
+            ("5_carry_above_basket", "lift", "above_basket", w),
+            ("6_lower_to_drop", "above_basket", "drop", w),
+            ("7_retreat_from_basket", "drop", "retreat_basket", 0.095),
+            ("8_return_home", "retreat_basket", "home", 0.095),
+        ]
 
     def to_summary(self) -> dict[str, Any]:
+        c = self.candidate
         return {
             "object_label": self.obj.label,
             "object_centroid_left_m": [round(float(x), 4) for x in self.obj.centroid_left],
             "object_height_mm": round(self.obj.height_m * 1000.0, 1),
-            "grasp_source": self.candidate.source,
-            "grasp_score": round(float(self.candidate.score), 4),
-            "grasp_center_left_m": [round(float(x), 4) for x in self.candidate.center_left],
-            "grasp_width_mm": round(float(self.candidate.width_m) * 1000.0, 1),
+            "grasp_source": c.source,
+            "grasp_score": round(float(c.score), 4),
+            "grasp_rank": self.candidate_index + 1,
+            "grasp_tip_left_m": [round(float(x), 4) for x in c.tip_left],
+            "grasp_approach": [round(float(x), 3) for x in c.approach],
+            "grasp_closing": [round(float(x), 3) for x in c.closing],
+            "grasp_width_mm": round(float(c.width_m) * 1000.0, 1),
             "open_width_mm": round(self.open_width_m * 1000.0, 1),
-            "close_target_mm": round(self.close_target_m * 1000.0, 1),
             "drop_xyz_left_m": [round(float(x), 4) for x in self.drop_xyz_m],
+            "inside_basket": round(self.inside_basket, 2),
             "ik_pos_err_mm": round(self.ik_pos_err_mm, 3),
             "ik_rot_err_deg": round(self.ik_rot_err_deg, 3),
             "min_obs_clearance_mm": round(self.min_obs_clearance_mm, 1),
-            "waypoints_deg": {
-                k: [round(float(np.rad2deg(v)), 2) for v in q] for k, q in self.waypoints.items()
-            },
+            "waypoints_deg": {k: [round(float(np.rad2deg(v)), 2) for v in q] for k, q in self.waypoints.items()},
         }
 
 
-def grasp_to_link6(
-    candidate: GraspCandidate,
-    board_z: float,
-    flip_sign: int = 1,
-    pitch_about_close_rad: float = 0.0,
-) -> np.ndarray | None:
-    """将统一抓取候选（X=开合轴, Z=接近轴）映射到 PiPER link6 坐标系（Y=开合轴, Z=接近轴, -X=腕部相机）。
-    支持绕开合轴微调接近仰角（保持完全相同的双指接触点与抓宽，解决 PiPER J5 ±70° 腕部限位）。
-    """
-    z_app = np.asarray(candidate.T_left_grasp[:3, 2], dtype=np.float64)
-    nz = np.linalg.norm(z_app)
-    if nz < 1e-6:
-        return None
-    z_app /= nz
-
-    x_close = np.asarray(candidate.T_left_grasp[:3, 0], dtype=np.float64)
-    x_close = x_close - np.dot(x_close, z_app) * z_app
-    nc = np.linalg.norm(x_close)
-    if nc < 1e-6:
-        return None
-    x_close /= nc
-
-    if abs(pitch_about_close_rad) > 1e-6:
-        # 绕 x_close 轴旋转 z_app（罗德里格斯公式）：不改变接触中心与开合方向
-        ca, sa = np.cos(pitch_about_close_rad), np.sin(pitch_about_close_rad)
-        z_app = z_app * ca + np.cross(x_close, z_app) * sa
-        z_app /= np.linalg.norm(z_app)
-        if z_app[2] > 0.15:
-            return None
-
-    y_l6 = float(flip_sign) * x_close
-    z_l6 = z_app
-    x_l6 = np.cross(y_l6, z_l6)
-    x_l6 /= np.linalg.norm(x_l6)
-    R_l6 = np.column_stack([x_l6, y_l6, z_l6])
-
-    center = np.asarray(candidate.center_left, dtype=np.float64).copy()
-    p_l6 = center - TCP_Z_M * z_l6
-
-    # 保护木板表面：确保指尖不戳进木板（留 >= 3mm 余量）
-    p_tip = p_l6 + TIP_Z_M * z_l6
-    min_tip_z = board_z + 0.003
-    if p_tip[2] < min_tip_z:
-        dz = min_tip_z - p_tip[2]
-        if dz > 0.022:
-            return None
-        p_l6[2] += dz
-
-    T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = R_l6
-    T[:3, 3] = p_l6
-    return T
-
-
 def _camera_up_link6(tcp_xyz: np.ndarray, yaw_rad: float, down_pitch_rad: float, tcp_z: float = PAD_Z_M) -> np.ndarray:
-    """构造腕部相机朝上（link6 -X 朝上）的 link6 位姿，适用于中转点与篮子投放点。"""
+    """腕部相机朝上（link6 -X 朝上）的 link6 位姿，用于中转点和篮子上方。"""
     c, s = np.cos(yaw_rad), np.sin(yaw_rad)
     u, v = np.cos(down_pitch_rad), np.sin(down_pitch_rad)
-    # 与 cup_service/arm.py grasp_rotation 同构：z 朝前下，-x 朝上
-    R = np.array(
-        [
-            [-v * c, -s, u * c],
-            [-v * s, c, u * s],
-            [-u, 0.0, -v],
-        ],
-        dtype=np.float64,
-    )
-    T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = R
-    T[:3, 3] = np.asarray(tcp_xyz, dtype=np.float64) - tcp_z * R[:, 2]
+    T = np.eye(4)
+    T[:3, :3] = np.array([[-v * c, -s, u * c], [-v * s, c, u * s], [-u, 0.0, -v]])
+    T[:3, 3] = np.asarray(tcp_xyz, dtype=np.float64) - tcp_z * T[:3, 2]
     return T
+
+
+def _thin(pts: np.ndarray, cell: float, limit: int) -> np.ndarray:
+    _, first = np.unique(np.floor(pts / cell).astype(np.int32), axis=0, return_index=True)
+    out = pts[np.sort(first)]
+    return out if len(out) <= limit else out[np.linspace(0, len(out) - 1, limit).astype(int)]
+
+
+def _turn_z(rad: np.ndarray) -> np.ndarray:
+    """绕竖直方向转 rad（任意形状的数组）的旋转矩阵 (..., 3, 3)。"""
+    c, s, o, i = np.cos(rad), np.sin(rad), np.zeros_like(rad), np.ones_like(rad)
+    return np.stack([c, -s, o, s, c, o, o, o, i], axis=-1).reshape(*np.shape(rad), 3, 3)
+
+
+def _turn_y(rad: np.ndarray) -> np.ndarray:
+    c, s, o, i = np.cos(rad), np.sin(rad), np.zeros_like(rad), np.ones_like(rad)
+    return np.stack([c, o, s, o, i, o, -s, o, c], axis=-1).reshape(*np.shape(rad), 3, 3)
+
+
+def _near_mask(xy: np.ndarray, reach_m: float, cell: float = 0.004):
+    """返回一个函数：给定 (..., 2) 的点，判断离 xy 点集是否不到 reach_m（查表，比逐点求距离快得多）。"""
+    lo = xy.min(0) - reach_m - cell
+    shape = np.ceil((xy.max(0) - lo + reach_m) / cell).astype(int) + 2
+    grid = np.stack(np.meshgrid(*(np.arange(n) for n in shape), indexing="ij"), -1) * cell + lo
+    near = cKDTree(xy).query(grid.reshape(-1, 2), distance_upper_bound=reach_m)[0].reshape(shape) < reach_m
+
+    def look(p: np.ndarray) -> np.ndarray:
+        ij = np.round((p - lo) / cell).astype(int)
+        ok = np.all((ij >= 0) & (ij < shape), axis=-1)
+        ij = np.where(ok[..., None], ij, 0)
+        return ok & near[ij[..., 0], ij[..., 1]]
+
+    return look
 
 
 class PickToBasketPlanner:
-    """规划从黄色木板抓起任意物体并避开提手投放到右边竹篮的完整无碰撞轨迹。"""
-
     def __init__(self, cfg: BenchConfig, kin: PiperKinematics, checker: CollisionChecker) -> None:
         self.cfg = cfg
         self.kin = kin
         self.checker = checker
 
-    def _plan_basket_drop(
-        self,
-        basket: BasketAnalysis,
-        q_from: np.ndarray,
-        opening_carry: float,
-        carried_r: float,
-        obs_tree: cKDTree | None,
-        hanging_below_m: float = 0.0,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None:
-        """规划 (q_above_basket, q_drop, q_retreat, drop_xyz, min_obs_gap)。"""
-        # 优先使用感知推荐的投放 XY，其次遍历其余候选点
-        xy_list = [basket.drop_xy_m] + [
-            np.asarray(item["xy"], dtype=np.float64) for item in basket.candidate_scores[1:]
-        ]
-        if not xy_list:
-            xy_list = [np.asarray(self.cfg.basket["center_xy_m"], dtype=np.float64)]
-
-        best: tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
-        for xy in xy_list[:4]:
-            base_yaw = float(np.arctan2(xy[1], xy[0]))
-            # 按从低到高的投放高度搜索（既尽量靠近篮内，又绝对不碰提手/篮沿）
-            z_trials = np.arange(basket.drop_z_m, max(basket.drop_z_m, basket.transit_z_m) + 0.01, 0.025)
-            z_high = min(0.37, max(basket.transit_z_m, basket.handle_max_z_m + 0.055 + hanging_below_m, float(z_trials[-1]) + 0.04))
-
-            for z_drop in z_trials:
-                for dyaw_deg in (0.0, 20.0, -20.0, 40.0, -40.0):
-                    for pitch_deg in (55.0, 42.0, 68.0, 30.0):
-                        yaw = base_yaw + np.deg2rad(dyaw_deg)
-                        pitch = np.deg2rad(pitch_deg)
-                        T_high = _camera_up_link6(np.array([xy[0], xy[1], z_high]), yaw, pitch)
-                        T_drop = _camera_up_link6(np.array([xy[0], xy[1], z_drop]), yaw, pitch)
-
-                        r_high = self.kin.solve_link6(T_high, q_ref=q_from, pos_tol_m=0.005, rot_tol_rad=0.12)
-                        if r_high is None:
-                            continue
-                        q_high = r_high[0]
-                        ok_h, _, _ = self.checker.check_state(
-                            q_high, opening_carry, obs_tree=obs_tree, carried_radius_m=carried_r
-                        )
-                        if not ok_h:
-                            continue
-
-                        r_drop = self.kin.solve_link6(T_drop, q_ref=q_high, pos_tol_m=0.005, rot_tol_rad=0.12)
-                        if r_drop is None:
-                            continue
-                        q_drop = r_drop[0]
-                        ok_d, _, _ = self.checker.check_state(
-                            q_drop, opening_carry, obs_tree=obs_tree, carried_radius_m=carried_r
-                        )
-                        if not ok_d:
-                            continue
-
-                        # 检查整段 q_from -> q_high -> q_drop -> q_high(张开夹爪撤回)
-                        ok1, _, g1 = self.checker.check_segment(
-                            q_from, q_high, opening_carry, step_rad=0.055, obs_tree=obs_tree, carried_radius_m=carried_r
-                        )
-                        if not ok1:
-                            continue
-                        ok2, _, g2 = self.checker.check_segment(
-                            q_high, q_drop, opening_carry, obs_tree=obs_tree, carried_radius_m=carried_r
-                        )
-                        if not ok2:
-                            continue
-                        open_m = float(self.cfg.safety["gripper_open_m"])
-                        ok3, _, g3 = self.checker.check_segment(
-                            q_drop, q_high, open_m, obs_tree=obs_tree, carried_radius_m=0.0
-                        )
-                        if not ok3:
-                            continue
-
-                        min_g = min(g1, g2, g3)
-                        # 评分：安全间隙大 + 投放高度低（落差小）+ 关节余量大
-                        score = min(min_g, 0.08) * 10.0 - z_drop * 1.5 + self.kin.clearance(q_drop)
-                        if best is None or score > best[0]:
-                            best = (score, q_high, q_drop, q_high.copy(), np.array([xy[0], xy[1], z_drop]), min_g)
-                        if min_g >= 0.035 and self.kin.clearance(q_drop) >= 0.10:
-                            break
-                    if best is not None and best[5] >= 0.035:
-                        break
-                if best is not None:
-                    break
-            if best is not None:
+    # ------------------------------------------------------------------ 小工具
+    def _line(self, T: np.ndarray, q0: np.ndarray, direction: np.ndarray, dist: float) -> list[np.ndarray]:
+        """从位姿 T（关节角 q0）沿直线平移，逐点解 IK；手腕要翻转或够不到时停在那里。返回走到的各点（不含起点）。"""
+        path, q = [], q0
+        n = int(np.ceil(dist / LINE_STEP_M))
+        for k in range(1, n + 1):
+            Tk = T.copy()
+            Tk[:3, 3] += direction * (dist * k / n)
+            r = self.kin.solve_link6(Tk, q_ref=q, pos_tol_m=0.002, rot_tol_rad=0.02)
+            if r is None or float(np.abs(r[0] - q).max()) > JOINT_JUMP_RAD:
                 break
+            q = r[0]
+            path.append(q)
+        return path
 
-        if best is None:
+    def _clear_prefix(self, q0: np.ndarray, path: list[np.ndarray], opening: float, tree, *, carried=None, free_until: int = 0) -> tuple[int, float, str]:
+        """沿路径逐点检查，返回 (能走到第几个点, 最小间隙, 停下的原因)。free_until 之前的点不检查夹着的物体（刚离开板面）。"""
+        worst, why = 999.0, ""
+        for i, q in enumerate(path):
+            ok, gaps, why = self.checker.check_state(q, opening, obs_tree=tree, carried=carried if i + 1 > free_until else None)
+            if not ok:
+                return i, worst, why.split("(")[0]
+            worst = min(worst, gaps.get("obs_gap", 999.0))
+        return len(path), worst, ""
+
+    def _transit_poses(self, obj: DetectedObject, q_ref: np.ndarray) -> list[np.ndarray]:
+        """木板上方的中转姿态：先到物体上空，再往下走。"""
+        xy = obj.centroid_left[:2]
+        yaw = float(np.arctan2(xy[1], xy[0]))
+        z = max(0.29, float(obj.bbox_max_left[2]) + 0.14)
+        out = []
+        for pitch, dz in ((48.0, 0.0), (70.0, 0.0), (48.0, 0.05), (30.0, 0.03)):
+            r = self.kin.solve_link6(_camera_up_link6(np.array([*xy, z + dz]), yaw, np.radians(pitch)), q_ref=q_ref, pos_tol_m=0.01, rot_tol_rad=0.25)
+            if r is not None:
+                out.append(r[0])
+        return out
+
+    # ------------------------------------------------------------------ 放进篮子
+    def _drop_poses(self, basket: BasketAnalysis, q_lift: np.ndarray, hull: np.ndarray) -> tuple[np.ndarray, ...] | None:
+        """在整个篮口里搜投放姿态，返回按代价从小到大排好的 (篮子上方的关节角, 松手的关节角, 物体在篮口里的比例, 松手时 TCP 的位置, 代价)。
+
+        hull: 夹着的物体（link6 坐标系）。首选保持抓取时的姿态、只绕竖直方向转过去：重力方向在手里不变，物体不容易转动、滑脱。
+        手腕够不到时让夹爪往外斜一些；再不行才用手腕相机朝上、斜着伸进篮子的姿态。
+        """
+        centre, radius = basket.center_xy_m, basket.radius_m
+        T_lift = self.kin.fk_link6(q_lift)
+        R0, com, tcp = T_lift[:3, :3], hull.mean(0), np.array([0.0, 0.0, PAD_Z_M])
+        here = R0 @ com + T_lift[:3, 3]
+
+        # 落点：篮口里 2.5 cm 一格，物体重心离篮口边至少 4.5 cm
+        g = np.arange(-radius, radius, 0.025)
+        spots = np.stack(np.meshgrid(g, g, indexing="ij"), -1).reshape(-1, 2)
+        spots = centre + spots[np.linalg.norm(spots, axis=1) < radius - 0.045]
+        az = np.arctan2(spots[:, 1], spots[:, 0])
+        yaw, lean = np.radians([0, 20, -20, 45, -45, 75, -75, 110, -110]), np.radians([0, 15, 30, 45, 60, -15])
+        tilt = _turn_z(az)[:, None] @ _turn_y(-lean)[None] @ _turn_z(-np.arctan2(here[1], here[0]))      # (S, 倾斜, 3, 3)
+        kept = (tilt[:, None] @ _turn_z(yaw)[None, :, None]) @ R0
+        up = np.array([[[_camera_up_link6(np.zeros(3), a + w, p)[:3, :3] for p in np.radians([55, 42, 68, 80, 30])] for w in np.radians([0, 20, -20, 40, -40])] for a in az])
+        S = len(spots)
+        R = np.concatenate([kept.reshape(S, -1, 3, 3), up.reshape(S, -1, 3, 3)], axis=1)
+        n_kept = len(yaw) * len(lean)
+        swing = np.degrees(np.arccos(np.clip(np.einsum("sko,o->sk", R[:, :, 2], R0[2]), -1.0, 1.0)))        # 重力方向在手里转过的角度
+        cost = swing / 60.0 + np.where(np.arange(R.shape[1]) >= n_kept, 0.1, 0.0)
+
+        body = np.einsum("skij,mj->skmi", R, hull - com)
+        xy = body[..., :2] + spots[:, None, None]
+        inside = (np.linalg.norm(xy - centre, axis=-1) < radius - 0.01).mean(-1)
+        cost = cost + 3.0 * (1.0 - inside) + 2.0 * np.maximum(0.0, np.linalg.norm(spots - centre, axis=1) - (radius - 0.07))[:, None]
+        handle = basket.handle_points_left
+        if len(handle) >= 20:
+            cost = cost + 1.5 * _near_mask(handle[:, :2], 0.010)(xy).mean(-1)
+        bottom = body[..., 2].min(-1)                      # 物体最低点相对重心的高度
+
+        poses = []
+        for level, extra in ((0.02, 0.0), (-0.05, 0.05), (0.06, 0.08), (0.10, 0.16)):       # 松手时物体最低点比篮沿高多少
+            pair = []
+            for z in (max(level + 0.025, 0.040), level):
+                T = np.tile(np.eye(4), (*R.shape[:2], 1, 1))
+                T[..., :3, :3] = R
+                T[..., :3, 3] = np.concatenate([np.broadcast_to(spots[:, None], (*R.shape[:2], 2)), (basket.rim_z_m + z - bottom)[..., None]], axis=-1) - np.einsum("skij,j->ski", R, com)
+                pair.append(T.reshape(-1, 4, 4))
+            poses.append((*pair, (cost + extra).reshape(-1), inside.reshape(-1)))
+        T_high, T_drop, cost, inside = (np.concatenate(v) for v in zip(*poses))
+        at = np.einsum("nij,j->ni", T_drop[:, :3, :3], tcp) + T_drop[:, :3, 3]
+        ok = np.einsum("nj,j->n", T_high[:, 2, :3], tcp) + T_high[:, 2, 3] < CARRY_TOP_M
+        T_high, T_drop, cost, inside, at = T_high[ok], T_drop[ok], cost[ok], inside[ok], at[ok]
+
+        ref = np.tile(q_lift, (len(T_high), 1))
+        ref[:, 0] += np.arctan2(T_high[:, 1, 3], T_high[:, 0, 3]) - np.arctan2(T_lift[1, 3], T_lift[0, 3])
+        hi, ok1 = self.kin.ik_batch(T_high, ref)
+        lo, ok2 = self.kin.ik_batch(T_drop, hi)
+        ok = ok1 & ok2 & (np.abs(lo - hi).max(1) < 0.6)
+        if not ok.any():
             return None
-        _, q_high, q_drop, q_retreat, drop_xyz, min_g = best
-        return q_high, q_drop, q_retreat, drop_xyz, min_g
+        cost = cost[ok] + 0.10 * np.abs(hi[ok] - q_lift).max(1)
+        k = np.argsort(cost, kind="stable")
+        return hi[ok][k], lo[ok][k], inside[ok][k], at[ok][k], cost[k]
 
+    def _basket_route(self, scene: ScenePerception, q_home: np.ndarray, q_lift: np.ndarray, vias: list[np.ndarray], opening: float,
+                      carried: np.ndarray, tree, field: DistanceField, stats: collections.Counter, limit: int = 8) -> dict[str, Any] | None:
+        """从抬起的位置到篮子：先成批粗筛，再按代价从小到大细查全程，返回第一个走得通的。"""
+        hull = _thin(carried, 0.018, 90)
+        found = self._drop_poses(scene.basket, q_lift, hull)
+        if found is None:
+            stats["basket_ik"] += 1
+            return None
+        hi, lo, inside, at, cost = found
+        open_m, quick = float(self.cfg.safety["gripper_open_m"]), self.checker.quick_batch
+        keep, spare = [], []
+        for i in range(0, min(len(hi), 6000), 500):
+            idx = np.arange(i, min(i + 500, len(hi)))
+            room = np.full(len(idx), np.inf)
+            for q, width, body in ((lo, opening, hull), (hi, opening, hull), (lo, open_m, None)):
+                on = room >= 0.0
+                room[on] = np.minimum(room[on], quick(q[idx[on]], width, field, carried=body))
+            keep += idx[room >= 0.0].tolist()
+            spare += room[room >= 0.0].tolist()
+            if len(keep) >= 80:
+                break
+        if not keep:
+            stats["basket_blocked"] += 1
+            return None
+
+        def room_on_way(q0: np.ndarray, targets: np.ndarray, n: int = 24) -> np.ndarray:
+            a = np.linspace(0.0, 1.0, n + 1)[1:-1, None]
+            Q = q0 + (targets - q0)[:, None] * a
+            return quick(Q.reshape(-1, 6), opening, field, carried=hull).reshape(len(targets), -1).min(1)
+
+        idx, near = np.array(keep), np.array(spare)
+        for via in ([], *[[v] for v in vias]):
+            if via and room_on_way(q_lift, np.array(via))[0] < 0.0:
+                continue
+            room = np.minimum(near, room_on_way(via[-1] if via else q_lift, hi[idx]))
+            order = np.argsort(cost[idx] + 10.0 * np.maximum(0.0, 0.015 - room))        # 宽裕的路优先
+            for j in order[room[order] >= 0.0]:
+                if limit <= 0:
+                    return None
+                limit -= 1
+                k = idx[j]
+                q_hi, q_lo, worst, ok = hi[k], lo[k], 999.0, True
+                for q0, q1, w, step, body in (
+                    *((a, b, opening, 0.05, carried) for a, b in zip([q_lift, *via], [*via, q_hi])),
+                    (q_hi, q_lo, opening, 0.035, carried), (q_lo, q_hi, open_m, 0.035, None), (q_hi, q_home, open_m, 0.05, None),
+                ):
+                    ok, why, gap = self.checker.check_segment(q0, q1, w, step_rad=step, obs_tree=tree, carried=body)
+                    worst = min(worst, gap)
+                    if not ok:
+                        break
+                if ok:
+                    return {"high": q_hi, "drop": q_lo, "via": via, "xyz": at[k], "gap": worst, "inside": float(inside[k])}
+                stats["basket_detail"] += 1
+        stats["basket_way"] += 1
+        return None
+
+    # ------------------------------------------------------------------ 主流程
     def plan(
         self,
         scene: ScenePerception,
-        candidates: list[GraspCandidate],
+        proposals: Proposals,
         q_start: np.ndarray,
         opening_start: float,
+        *,
+        avoid: list[FailedGrasp] | None = None,
+        time_limit_s: float = 12.0,
     ) -> tuple[PlannedPickAndPlace | None, dict[str, int]]:
-        """遍历排序后的抓取候选，返回首个通过全链路 IK 与碰撞验证的完整抓放计划。"""
+        """返回 (计划, 各种原因被淘汰的次数)。avoid: 已经试过没抓住的抓法，类似的排到后面。"""
         obj = scene.selected
+        stats: collections.Counter = collections.Counter()
         if obj is None:
             return None, {"no_object": 1}
-
-        board_z = float(self.cfg.board["surface_z_m"])
+        if not scene.basket.found:
+            return None, {"no_basket": 1}
+        t_end = time.monotonic() + time_limit_s
+        candidates, body = proposals.candidates, proposals.body_left
+        obstacles = scene.obstacle_points_left
+        tree = cKDTree(obstacles) if len(obstacles) >= 10 else None
+        with_target = cKDTree(np.vstack([obstacles, body]))
         open_max = float(self.cfg.safety["gripper_open_m"])
-        pregrasp_retreat = float(self.cfg.safety["pregrasp_retreat_m"])
-        lift_dz = float(self.cfg.safety["lift_dz_m"])
-        close_margin = float(self.cfg.safety["gripper_close_margin_m"])
-        q_park = self.cfg.left_arm.park.copy()
+        up = self.cfg.T_left_board[:3, 2]
+        hull = _thin(body, 0.010, 260)
+        field = DistanceField(obstacles, [-0.15, -0.62, -0.06], [0.55, 0.36, 0.56])
+        vias = self._transit_poses(obj, q_start)
 
-        obs_tree = cKDTree(scene.obstacle_points_left) if len(scene.obstacle_points_left) >= 10 else None
-        carried_r = float(np.clip(obj.radius_xy_m * 0.65, 0.015, 0.045))
+        def order(i: int) -> float:
+            c = candidates[i]
+            return c.score * (0.35 if any(f.like(c, obj) for f in avoid or ()) else 1.0)
 
-        stats: dict[str, int] = {
-            "tested": 0,
-            "pose_reject": 0,
-            "ik_grasp_fail": 0,
-            "col_grasp_fail": 0,
-            "ik_pregrasp_fail": 0,
-            "col_pregrasp_fail": 0,
-            "ik_lift_fail": 0,
-            "basket_plan_fail": 0,
-            "transit_fail": 0,
-        }
-
-        # 高抬安全中转点（位于木板正上方，确保从 park 进出或回 park 不蹭物体/立柱）
-        obj_xy = obj.centroid_left[:2]
-        yaw_obj = float(np.arctan2(obj_xy[1], obj_xy[0]))
-        T_above_board = _camera_up_link6(
-            np.array([obj_xy[0], obj_xy[1], max(0.28, obj.bbox_max_left[2] + 0.14)]),
-            yaw_obj,
-            np.deg2rad(48.0),
-        )
-        r_tb = self.kin.solve_link6(T_above_board, q_ref=q_start, pos_tol_m=0.010, rot_tol_rad=0.25)
-        q_transit_pick_default = r_tb[0] if r_tb is not None else q_park.copy()
-
-        # 优先测试 Contact-GraspNet 中接近方向顺手（从左臂指向物体、不过度反向倒仰）的高分候选，再测试几何兜底
-        to_obj = obj.centroid_left[:2] / max(float(np.linalg.norm(obj.centroid_left[:2])), 1e-6)
-        is_tall = obj.height_m >= 0.095
-        def _cand_key(c: GraspCandidate) -> tuple[int, float]:
-            is_cgn = 0 if c.source.startswith("contact_graspnet") else 1
-            z_app = c.T_left_grasp[:3, 2]
-            fwd = float(z_app[0] * to_obj[0] + z_app[1] * to_obj[1])
-            vert = float(-z_app[2])  # 1.0 = 纯垂直从上往下抓，0.0 = 水平铲
-            w_bonus = 0.06 if c.width_m >= 0.020 else -0.08
-            if is_tall:
-                # 高物体（水瓶/饮料盒）：允许自然前倾侧抓
-                dir_score = 0.22 * max(-0.3, fwd) + 0.12 * vert
-            else:
-                # 中低矮/扁平物体：强烈优先垂直顶抓，惩罚斜着平铲！
-                back_pen = -0.25 if fwd < -0.35 else 0.0
-                dir_score = 0.35 * vert + back_pen
-            return (is_cgn, -(float(c.score) + dir_score + w_bonus))
-
-        ordered = sorted(candidates, key=_cand_key)
-        for idx, cand in enumerate(ordered):
-            # 对 Contact-GraspNet 候选优先试原始姿态（0°），若 J5 超限则绕同一开合轴微调接近仰角（保持完全相同夹持点！）
-            pitch_list = (0.0, 20.0, -20.0, 38.0, -38.0) if cand.source.startswith("contact_graspnet") else (0.0,)
-            flips = []
-            for p_deg in pitch_list:
-                p_rad = float(np.deg2rad(p_deg))
-                for s in (1, -1):
-                    T = grasp_to_link6(cand, board_z=board_z, flip_sign=s, pitch_about_close_rad=p_rad)
-                    if T is not None:
-                        # 优先小偏角 + 腕部相机朝上（x_l6[2] < 0）
-                        flips.append((abs(p_deg) * 0.02 + float(T[2, 0]), s, T))
-            if not flips:
-                stats["pose_reject"] += 1
-                continue
-            flips.sort(key=lambda t: t[0])
-
-            open_pick = float(np.clip(max(cand.width_m + 0.038, 0.088 if len(scene.objects) <= 1 else cand.width_m + 0.035), 0.055, open_max))
-            close_target = float(np.clip(cand.width_m - close_margin, 0.002, max(0.002, open_pick - 0.012)))
-            opening_carry = float(np.clip(cand.width_m, 0.012, open_max))
-
-            for _, flip_sign, T_grasp in flips:
+        for i in sorted(range(len(candidates)), key=order, reverse=True):
+            cand = candidates[i]
+            opening = min(open_max, cand.open_width_m if cand.open_width_m else cand.width_m + 0.030)
+            for flip in cand.flips:
+                if time.monotonic() > t_end:
+                    stats["time_out"] += 1
+                    return None, dict(stats)
                 stats["tested"] += 1
-
-                # 1. 抓取姿态 IK（严格位置 < 2mm、姿态 < 2°）
-                res_g = self.kin.solve_link6(T_grasp, q_ref=q_transit_pick_default, pos_tol_m=0.002, rot_tol_rad=0.035)
-                if res_g is None:
-                    stats["ik_grasp_fail"] += 1
+                T = cand.link6_pose(flip)
+                g = self.kin.solve_link6(T, q_ref=vias[0] if vias else q_start, pos_tol_m=0.001, rot_tol_rad=0.01)
+                if g is None:
+                    stats["out_of_reach"] += 1
                     continue
-                q_grasp, pe_g, re_g = res_g
-                ok_g, _, _ = self.checker.check_state(
-                    q_grasp, open_pick, obs_tree=obs_tree, check_fingers_against_obs=True
-                )
-                if not ok_g:
-                    stats["col_grasp_fail"] += 1
+                q_grasp, pe, re = g
+                ok, gaps, why = self.checker.check_state(q_grasp, opening, obs_tree=tree)
+                if not ok:
+                    stats["grasp_" + why.split("(")[0]] += 1
                     continue
 
-                # 2. 笛卡尔直线预抓路径（从抓取点沿 -Z 逐步后退 8cm，严格禁止手腕 J4/J5/J6 跨奇异翻转！）
-                back_steps = 6
-                q_prev = q_grasp.copy()
-                rev_path = [q_grasp.copy()]
-                pre_ok = True
-                for k in range(1, back_steps + 1):
-                    dist_k = pregrasp_retreat * (k / back_steps)
-                    T_k = T_grasp.copy()
-                    T_k[:3, 3] = T_grasp[:3, 3] - dist_k * T_grasp[:3, 2]
-                    res_k = self.kin.solve_link6(T_k, q_ref=q_prev, pos_tol_m=0.003, rot_tol_rad=0.05)
-                    if res_k is None:
-                        pre_ok = False
-                        break
-                    q_k = res_k[0]
-                    # 严禁相邻步出现手腕翻转或大关节跳变（防止侧扫撞飞物体！）
-                    if float(np.max(np.abs(q_k - q_prev))) > 0.28 or abs(q_k[3] - q_prev[3]) > 0.22 or abs(q_k[5] - q_prev[5]) > 0.22:
-                        pre_ok = False
-                        break
-                    rev_path.append(q_k)
-                    q_prev = q_k
-                if not pre_ok:
-                    stats["ik_pregrasp_fail"] += 1
+                # 直线退出（反过来就是伸下去的路）
+                back = self._line(T, q_grasp, -T[:3, 2], RETREAT_M)
+                n, gap_a, why = self._clear_prefix(q_grasp, back, opening, tree)
+                back = back[:n]
+                if len(back) * LINE_STEP_M < MIN_RETREAT_M - 1e-6:
+                    stats["approach_" + (why or "out_of_reach")] += 1
                     continue
-                approach_path = list(reversed(rev_path))  # pregrasp -> ... -> grasp
-                q_pregrasp = approach_path[0]
-                # 再次校验整段总手腕变化，绝不允许 J4/J6 大角度翻转
-                if abs(q_pregrasp[3] - q_grasp[3]) > 0.55 or abs(q_pregrasp[5] - q_grasp[5]) > 0.55:
-                    stats["ik_pregrasp_fail"] += 1
-                    continue
-                g_pre = 999.0
-                for qa, qb in zip(approach_path[:-1], approach_path[1:]):
-                    ok_seg, _, g_seg = self.checker.check_segment(qa, qb, open_pick, step_rad=0.03, obs_tree=obs_tree)
-                    g_pre = min(g_pre, g_seg)
-                    if not ok_seg:
-                        pre_ok = False
-                        break
-                if not pre_ok:
-                    stats["col_pregrasp_fail"] += 1
+                q_pre = back[-1]
+
+                # 直线抬起：前 2 cm 物体刚离开板面，不拿它和周围比
+                carried = (hull - T[:3, 3]) @ T[:3, :3]
+                lift = self._line(T, q_grasp, up, LIFT_M)
+                n, gap_l, why = self._clear_prefix(q_grasp, lift, cand.width_m, tree, carried=carried, free_until=2)
+                lift = lift[:n]
+                if len(lift) * LINE_STEP_M < MIN_LIFT_M - 1e-6:
+                    stats["lift_" + (why or "out_of_reach")] += 1
                     continue
 
-                # 3. 抓起竖直笛卡尔直线抬升（同样严禁 J4/J6 手腕翻转甩飞物体！）
-                target_lift_z = max(T_grasp[2, 3] + lift_dz, scene.basket.transit_z_m - 0.04)
-                lift_steps = 5
-                q_prev = q_grasp.copy()
-                lift_path = []
-                lift_ok = True
-                for k in range(1, lift_steps + 1):
-                    T_lk = T_grasp.copy()
-                    T_lk[2, 3] = T_grasp[2, 3] + (target_lift_z - T_grasp[2, 3]) * (k / lift_steps)
-                    res_lk = self.kin.solve_link6(T_lk, q_ref=q_prev, pos_tol_m=0.005, rot_tol_rad=0.10)
-                    if res_lk is None:
-                        res_lk = self.kin.solve_link6(T_lk, q_ref=q_prev, pos_tol_m=0.010, allow_relaxed_rot=True)
-                    if res_lk is None:
-                        lift_ok = False
+                # 起点 → 物体上方 → 预抓：一路不碰障碍，也不碰要抓的物体
+                route = None
+                above = self._line(T, q_grasp, up, LIFT_M + 0.06)
+                for via in ([v] for v in (*vias, *above[-1:])):
+                    ok, _, g1 = self.checker.check_segment(q_start, via[0], opening, step_rad=0.05, obs_tree=with_target, min_obs_gap=NEAR_TARGET_M + 0.004)
+                    if ok:
+                        ok, _, g2 = self.checker.check_segment(via[0], q_pre, opening, step_rad=0.05, obs_tree=with_target, min_obs_gap=NEAR_TARGET_M)
+                    if ok:
+                        route = (via[0], min(g1, g2))
                         break
-                    q_lk = res_lk[0]
-                    if float(np.max(np.abs(q_lk - q_prev))) > 0.35 or abs(q_lk[3] - q_prev[3]) > 0.30 or abs(q_lk[5] - q_prev[5]) > 0.30:
-                        lift_ok = False
-                        break
-                    lift_path.append(q_lk)
-                    q_prev = q_lk
-                if not lift_ok:
-                    stats["ik_lift_fail"] += 1
-                    continue
-                q_lift = lift_path[-1]
-                g_lift = 999.0
-                for qa, qb in zip([q_grasp] + lift_path[:-1], lift_path):
-                    ok_seg, _, g_seg = self.checker.check_segment(
-                        qa, qb, opening_carry, step_rad=0.035, obs_tree=obs_tree, carried_radius_m=0.0
-                    )
-                    g_lift = min(g_lift, g_seg)
-                    if not ok_seg:
-                        lift_ok = False
-                        break
-                if not lift_ok:
-                    stats["ik_lift_fail"] += 1
-                    continue
-
-                # 4. 起点 -> 中转 -> 预抓 检查
-                q_transit_pick = q_transit_pick_default
-                ok_t0, _, g_t0 = self.checker.check_segment(q_start, q_transit_pick, opening_start, obs_tree=obs_tree)
-                ok_t1, _, g_t1 = self.checker.check_segment(q_transit_pick, q_pregrasp, open_pick, obs_tree=obs_tree)
-                if not (ok_t0 and ok_t1):
-                    # 若中转点不通，尝试直连 q_start -> q_pregrasp
-                    ok_direct, _, g_dir = self.checker.check_segment(q_start, q_pregrasp, open_pick, obs_tree=obs_tree)
-                    if not ok_direct:
-                        stats["transit_fail"] += 1
+                if route is None:
+                    ok, _, g1 = self.checker.check_segment(q_start, q_pre, opening, step_rad=0.05, obs_tree=with_target, min_obs_gap=NEAR_TARGET_M)
+                    if not ok:
+                        stats["transit_blocked"] += 1
                         continue
-                    q_transit_pick = q_pregrasp.copy()
-                    g_t0 = g_t1 = g_dir
+                    route = (q_pre.copy(), g1)
 
-                # 5. 规划飞越竹篮提手并投放到篮内的安全路径
-                hanging_below = float(np.clip(cand.center_left[2] - obj.bbox_min_left[2], 0.0, 0.08))
-                drop_plan = self._plan_basket_drop(
-                    scene.basket, q_lift, opening_carry, carried_r, obs_tree=obs_tree, hanging_below_m=hanging_below
-                )
-                if drop_plan is None:
-                    stats["basket_plan_fail"] += 1
-                    continue
-                q_above_basket, q_drop, q_retreat_basket, drop_xyz, g_drop = drop_plan
-
-                # 6. 检查撤回 -> 停靠位
-                ok_home, _, g_home = self.checker.check_segment(
-                    q_retreat_basket, q_park, open_max, obs_tree=obs_tree
-                )
-                if not ok_home:
-                    stats["transit_fail"] += 1
+                drop = self._basket_route(scene, q_start, lift[-1], vias, cand.width_m, carried, tree, field, stats)
+                if drop is None:
+                    stats["basket_fail"] += 1
                     continue
 
-                min_obs_m = min(g_pre, g_lift, g_t0, g_t1, g_drop, g_home)
-                waypoints = {
-                    "start": q_start.copy(),
-                    "transit_pick": q_transit_pick,
-                    "pregrasp": q_pregrasp,
-                    "grasp": q_grasp,
-                    "lift": q_lift,
-                    "above_basket": q_above_basket,
-                    "drop": q_drop,
-                    "retreat_basket": q_retreat_basket,
-                    "park": q_park,
+                worst = min(gap_a, gap_l, route[1], drop["gap"], gaps.get("obs_gap", 999.0))
+                points = {
+                    "start": q_start.copy(), "transit_pick": route[0], "pregrasp": q_pre, "grasp": q_grasp, "lift": lift[-1],
+                    "above_basket": drop["high"], "drop": drop["drop"], "retreat_basket": drop["high"].copy(), "home": q_start.copy(),
                 }
-                segments = [
-                    ("1_transit_to_board", "start", "transit_pick", open_pick),
-                    ("2_move_to_pregrasp", "transit_pick", "pregrasp", open_pick),
-                    ("3_approach_grasp", "pregrasp", "grasp", open_pick),
-                    ("4_lift_object", "grasp", "lift", close_target),
-                    ("5_carry_above_basket", "lift", "above_basket", close_target),
-                    ("6_lower_to_drop", "above_basket", "drop", close_target),
-                    ("7_retreat_from_basket", "drop", "retreat_basket", open_max),
-                    ("8_return_park", "retreat_basket", "park", open_max),
-                ]
                 return (
                     PlannedPickAndPlace(
-                        obj=obj,
-                        candidate=cand,
-                        candidate_index=idx,
-                        flip_sign=flip_sign,
-                        T_left_link6_grasp=T_grasp,
-                        open_width_m=open_pick,
-                        close_target_m=close_target,
-                        drop_xyz_m=drop_xyz,
-                        ik_pos_err_mm=pe_g * 1000.0,
-                        ik_rot_err_deg=float(np.rad2deg(re_g)),
-                        min_obs_clearance_mm=(min_obs_m * 1000.0 if min_obs_m < 900.0 else 999.0),
-                        waypoints=waypoints,
-                        segments=segments,
-                        approach_path=approach_path[1:],
-                        lift_path=lift_path,
+                        obj=obj, candidate=cand, candidate_index=i, flip_sign=flip, T_left_link6_grasp=T, open_width_m=opening,
+                        drop_xyz_m=drop["xyz"], ik_pos_err_mm=pe * 1000.0, ik_rot_err_deg=float(np.degrees(re)),
+                        min_obs_clearance_mm=worst * 1000.0 if worst < 900 else 999.0, waypoints=points,
+                        approach_path=[*reversed(back[:-1]), q_grasp], lift_path=lift, carry_via=drop["via"], inside_basket=drop["inside"],
                     ),
-                    stats,
+                    dict(stats),
                 )
+        return None, dict(stats)
 
-        return None, stats
+
+def explain_failure(stats: dict[str, int]) -> str:
+    """规划失败时给人看的一句话原因：看哪一关淘汰得最多。"""
+    if stats.get("no_basket"):
+        return "照片里没看清竹篮的篮口，不知道往哪放"
+    groups = {
+        "手臂够不到这个位置": ("out_of_reach", "approach_out_of_reach", "lift_out_of_reach", "approach_joint_limit", "lift_joint_limit", "grasp_joint_limit"),
+        "物体周围太挤，手指或手腕会碰到旁边的东西": ("grasp_finger_obs_collision", "grasp_obs_collision", "approach_finger_obs_collision", "approach_obs_collision", "transit_blocked"),
+        "手会碰到木板": ("grasp_finger_board", "grasp_body_board", "grasp_table_collision"),
+        "抬起来会碰到旁边的东西": ("lift_obs_collision", "lift_finger_obs_collision", "lift_carry_obs_gap", "lift_carry_floor_gap", "lift_carry_self_gap", "lift_carry_box_gap"),
+        "放不进竹篮（会碰到提手或篮沿）": ("basket_fail",),
+    }
+    count = {text: sum(stats.get(k, 0) for k in keys) for text, keys in groups.items()}
+    text = max(count, key=count.get)
+    return text if count[text] else "没有走得通的路线"

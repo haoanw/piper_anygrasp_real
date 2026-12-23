@@ -28,7 +28,12 @@ HZ = 50.0
 MAX_STEP_RAD = 0.035        # 单步发送最大关节变化（50Hz 下最大 1.75 rad/s）
 TRACK_TOL_RAD = 0.25        # 实测与指令偏差超过此值立即停机
 SETTLE_TOL_RAD = 0.012      # 到位判据
+FINE_TOL_RAD = 0.003        # 抓取点的到位判据：手臂停稳后误差不到 0.1°，差得更多说明还在走，或者被顶住了
 SETTLE_TIMEOUT_S = 3.0
+APPROACH_TOL_RAD = 0.15     # 伸下去的途中落后指令这么多，说明手指撞到了东西
+PRESSED_RAD = 0.008         # 到了终点还差这么多，说明手指顶在了东西上
+GRIP_LAG_M = 0.0015         # 合爪时读数比目标大这么多，说明手指碰到了东西（咖啡程序在这只夹爪上验证过）
+SQUEEZE_M = 0.005           # 碰到以后再收这么多，把东西夹紧
 
 
 class RobotError(RuntimeError):
@@ -37,6 +42,64 @@ class RobotError(RuntimeError):
 
 class OperatorStopped(SystemExit):
     """操作员触发停止/Ctrl-C，手臂已锁定当前位置。"""
+
+
+class Gripping:
+    """合爪和"还夹着没有"的判断。只看读数跟不跟得上目标，不依赖读数的绝对零点。真机和仿真共用。
+
+    使用者要提供 read()、_send_gripper() 和 _pause()。
+    """
+
+    _grip_target_m: float
+    _holding = False
+
+    def _keep_squeezing(self, w: float) -> None:
+        """搬运时每个控制周期调用：物体在手里转动、变窄几毫米时，目标跟着往里收，否则手指停在旧目标上，夹紧力就没了。"""
+        if self._holding and w - self._grip_target_m < SQUEEZE_M - GRIP_LAG_M:
+            self._grip_target_m = max(0.0, w - SQUEEZE_M)
+
+    def _wait_fingers(self) -> tuple[float, bool]:
+        """等手指停下。返回 (读数, 是否没到目标就停了)，后者说明有东西挡着。"""
+        w = self.read()[1]
+        while w - self._grip_target_m >= GRIP_LAG_M:
+            self._pause(0.2)
+            before, w = w, self.read()[1]
+            if before - w < 0.0004:
+                return w, w - self._grip_target_m >= GRIP_LAG_M
+        return w, False
+
+    def _squeeze(self, touched_m: float) -> None:
+        self._send_gripper(max(0.0, touched_m - SQUEEZE_M))
+        self._pause(0.30)
+        self._holding = True
+
+    def close_on_object(self, width_m: float) -> float | None:
+        """先快速收到比物体略宽，再一点点收，直到手指被挡住，然后夹紧。返回碰到时的读数；收到底都没碰到返回 None。"""
+        if self._grip_target_m > width_m + 0.012:
+            self._send_gripper(width_m + 0.012)
+        while True:
+            w, blocked = self._wait_fingers()
+            if blocked:
+                self._squeeze(w)
+                return w
+            if self._grip_target_m <= 0.0:
+                return None
+            self._send_gripper(max(0.0, self._grip_target_m - 0.002))
+
+    def still_holding(self) -> bool:
+        """物体还在不在手里。手指已经收到目标时再往里收：一直收到底都没被挡住，说明手里空了。"""
+        moved = False
+        while True:
+            w, blocked = self._wait_fingers()
+            if blocked:
+                if moved:
+                    self._squeeze(w)
+                return True
+            if self._grip_target_m <= 0.0:
+                self._holding = False
+                return False
+            self._send_gripper(max(0.0, self._grip_target_m - 0.003))
+            moved = True
 
 
 def _lock_channel(channel: str) -> int:
@@ -64,7 +127,7 @@ def _raw_joints(robot, max_age_s: float | None = 0.5) -> list[float] | None:
     return joints
 
 
-class SafeLeftArm:
+class SafeLeftArm(Gripping):
     """左臂接口。moves=False 时严格只读，绝不发送任何使能或运动帧。"""
 
     def __init__(
@@ -216,14 +279,13 @@ class SafeLeftArm:
         t_start = time.monotonic()
 
         for i in range(1, steps + 1):
-            if self._is_stopped():
-                self.hold_here()
-                raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+            self._check_stop()
             s = 0.5 * (1.0 - np.cos(np.pi * i / steps))
             q_cmd = (1.0 - s) * q_cur + s * q_target
             self._send_joints(q_cmd)
 
-            q_meas, _ = self.read()
+            q_meas, w = self.read()
+            self._keep_squeezing(w)
             track_err = float(np.max(np.abs(q_meas - q_cmd)))
             if track_err > TRACK_TOL_RAD:
                 self.hold_here()
@@ -234,17 +296,30 @@ class SafeLeftArm:
             if sleep_s > 0:
                 time.sleep(sleep_s)
 
-        deadline = time.monotonic() + SETTLE_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._is_stopped():
-                self.hold_here()
-                raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+        return self._settle(q_target, SETTLE_TOL_RAD, SETTLE_TIMEOUT_S)
+
+    def _settle(self, q_target: np.ndarray, tol_rad: float, timeout_s: float) -> np.ndarray:
+        """停在目标上，直到误差小于 tol_rad 或超时。返回实测关节角。"""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            self._check_stop()
             self._send_joints(q_target)
-            q_meas, _ = self.read()
-            if float(np.max(np.abs(q_meas - q_target))) < SETTLE_TOL_RAD:
+            q_meas, w = self.read()
+            self._keep_squeezing(w)
+            if float(np.max(np.abs(q_meas - q_target))) < tol_rad or time.monotonic() > deadline:
                 return q_meas
             time.sleep(1.0 / HZ)
-        return self.read()[0]
+
+    def _check_stop(self) -> None:
+        if self._is_stopped():
+            self.hold_here()
+            raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+
+    def _pause(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self._check_stop()
+            time.sleep(min(0.05, max(0.0, end - time.monotonic())))
 
     def move_path(
         self,
@@ -254,11 +329,29 @@ class SafeLeftArm:
         label: str = "",
     ) -> np.ndarray:
         """沿笛卡尔插值得到的多个关节路径点 50Hz 连续平滑运动（无中途停顿，保证直线接近物体不扫偏）。"""
+        q_end, lag = self._follow(waypoints, max_joint_speed_rad_s, TRACK_TOL_RAD)
+        if lag:
+            raise RobotError(f"直线段 [{label}] 追踪误差过大（{lag:.3f} rad），可能遇阻，已停机保护")
+        return self._settle(q_end, SETTLE_TOL_RAD, SETTLE_TIMEOUT_S)
+
+    def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float:
+        """直线伸到抓取点。手指被顶住时不硬推：停在原地、卸掉压力。返回离抓取点还差多少（rad），走到了返回 0。"""
+        q_end, lag = self._follow(waypoints, max_joint_speed_rad_s, APPROACH_TOL_RAD)
+        if not lag:
+            q_meas = self._settle(q_end, FINE_TOL_RAD, 1.2)
+            lag = float(np.max(np.abs(q_meas - q_end)))
+            if lag < PRESSED_RAD:
+                return 0.0
+            self.hold_here()
+        return lag
+
+    def _follow(self, waypoints: list[np.ndarray], speed_rad_s: float, tol_rad: float) -> tuple[np.ndarray, float]:
+        """50Hz 匀速走过各路径点。落后超过 tol_rad 时停在当前位置。返回 (终点, 落后量；一路正常为 0)。"""
         if not self.moves:
             raise RobotError("只读模式禁止运动")
-        if not waypoints:
-            return self.read()[0]
         q_cur, _ = self.read()
+        if not waypoints:
+            return q_cur, 0.0
         pts = [q_cur] + [np.asarray(w, dtype=np.float64) for w in waypoints]
         # 按各段最大关节变化量拼接 50Hz 连续采样序列
         dense: list[np.ndarray] = []
@@ -266,47 +359,32 @@ class SafeLeftArm:
             dist = float(np.max(np.abs(b - a)))
             if dist < 1e-4:
                 continue
-            seg_t = max(0.08, dist / max(0.08, float(max_joint_speed_rad_s)))
+            seg_t = max(0.08, dist / max(0.08, float(speed_rad_s)))
             n = max(4, int(np.ceil(seg_t * HZ)), int(np.ceil(dist / 0.020)))
             for k in range(1, n + 1):
                 u = k / n
                 dense.append((1.0 - u) * a + u * b)
-        if not dense:
-            return q_cur
-
         self._last_cmd = q_cur.copy()
         t_start = time.monotonic()
         for i, q_cmd in enumerate(dense, start=1):
-            if self._is_stopped():
-                self.hold_here()
-                raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+            self._check_stop()
             self._send_joints(q_cmd)
-            q_meas, _ = self.read()
-            track_err = float(np.max(np.abs(q_meas - q_cmd)))
-            if track_err > TRACK_TOL_RAD:
+            q_meas, w = self.read()
+            self._keep_squeezing(w)
+            lag = float(np.max(np.abs(q_meas - q_cmd)))
+            if lag > tol_rad:
                 self.hold_here()
-                raise RobotError(f"直线段 [{label}] 追踪误差过大（{track_err:.3f} rad），可能遇阻，已停机保护")
+                return q_meas, lag
             sleep_s = (t_start + i / HZ) - time.monotonic()
             if sleep_s > 0:
                 time.sleep(sleep_s)
-
-        q_end = dense[-1]
-        deadline = time.monotonic() + SETTLE_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._is_stopped():
-                self.hold_here()
-                raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
-            self._send_joints(q_end)
-            q_meas, _ = self.read()
-            if float(np.max(np.abs(q_meas - q_end))) < SETTLE_TOL_RAD:
-                return q_meas
-            time.sleep(1.0 / HZ)
-        return self.read()[0]
+        return pts[-1], 0.0
 
     def set_gripper(self, width_m: float, *, wait_s: float = 0.8, force_n: float | None = None) -> float:
         """设置夹爪目标开度并等待稳定，返回实测夹爪开度（米）。"""
         if not self.moves:
             raise RobotError("只读模式禁止操作夹爪")
+        self._holding = False
         self._send_gripper(width_m, force_n)
         end = time.monotonic() + wait_s
         last_w = self._grip_target_m
@@ -316,36 +394,6 @@ class SafeLeftArm:
                 raise OperatorStopped("收到停止指令，已停止夹爪动作")
             _, last_w = self.read()
             time.sleep(0.05)
-        return last_w
-
-    def adaptive_pinch(self, start_open_m: float, *, min_width_m: float = 0.001, force_n: float | None = None) -> float:
-        """自适应力控分步合爪：平稳收紧直至检测到物体接触阻力，再轻压 5mm 锁定（适配薄/软/硬任意物体）。"""
-        if not self.moves:
-            raise RobotError("只读模式禁止操作夹爪")
-        force = self.grip_force_n if force_n is None else float(np.clip(force_n, 0.5, 3.0))
-        cur_target = float(np.clip(start_open_m, min_width_m, 0.095))
-        last_w = cur_target
-        contact_hits = 0
-        while cur_target > min_width_m:
-            if self._is_stopped():
-                self.hold_here()
-                raise OperatorStopped("收到停止指令，已中止合爪")
-            cur_target = max(min_width_m, cur_target - 0.007)
-            self._send_gripper(cur_target, force)
-            time.sleep(0.10)
-            _, last_w = self.read()
-            if last_w - cur_target >= 0.0035:
-                contact_hits += 1
-                if contact_hits >= 2:
-                    hold_target = max(min_width_m, last_w - 0.005)
-                    self._send_gripper(hold_target, force)
-                    time.sleep(0.30)
-                    _, last_w = self.read()
-                    return last_w
-            else:
-                contact_hits = 0
-        time.sleep(0.30)
-        _, last_w = self.read()
         return last_w
 
     def close(self) -> None:
