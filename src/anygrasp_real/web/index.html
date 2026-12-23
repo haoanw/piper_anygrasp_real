@@ -176,7 +176,7 @@
         <span id="b-arm" class="badge">左臂 CAN 检测中</span>
         <span id="b-cam-h" class="badge">cam_high</span>
         <span id="b-cam-l" class="badge">cam_low</span>
-        <span id="b-cycles" class="badge">已完成 0 次</span>
+        <span id="b-cycles" class="badge">已放进竹篮 0 个</span>
       </div>
     </div>
     <button class="btn-estop" onclick="emergencyStop()">🛑 急停 / 立即停止</button>
@@ -218,13 +218,13 @@
       <section class="card">
         <div class="card-head">
           <h2>操作控制（黄色木板任意物体 → 右边竹篮）</h2>
-          <span style="font-size:12px;color:var(--muted);">模型：Contact-GraspNet + SAM</span>
+          <span style="font-size:12px;color:var(--muted);">SAM 找物体 · 逐个试算抓法 · 抓完拍照核对，没抓到换抓法再试</span>
         </div>
 
         <div id="err-banner" class="err-banner"></div>
 
         <div class="controls-row">
-          <input type="text" id="inp-prompt" placeholder="留空 = 自动抓取黄色木板上任意物体（也可输入英文如 milk carton / cup）" />
+          <input type="text" id="inp-prompt" placeholder="留空 = 木板上的东西都抓（也可以用英文指定一个，如 milk carton / cup）" />
           <div class="slider-wrap">
             <span>速度</span>
             <input type="range" id="inp-speed" min="15" max="50" step="5" value="25" oninput="document.getElementById('lbl-speed').textContent=this.value+'%'" />
@@ -237,7 +237,7 @@
 
         <div class="btn-grid">
           <button id="btn-plan" class="act btn-plan" onclick="doPlan()">🔍 1. 观测并规划（只读不动臂）</button>
-          <button id="btn-exec" class="act btn-exec" onclick="doExecute()">▶️ 2. 真机执行本次抓取</button>
+          <button id="btn-exec" class="act btn-exec" onclick="doExecute()">▶️ 2. 真机抓走一个</button>
           <button id="btn-loop" class="act btn-loop" onclick="doLoop()">🔁 连续清空黄色木板</button>
           <button id="btn-park" class="act btn-park" onclick="doPark()">🏠 左臂回停靠位</button>
         </div>
@@ -264,14 +264,14 @@
         </div>
         <div class="metrics">
           <div class="m-card"><div class="k">木板检测物体</div><div class="v" id="m-obj">--</div></div>
-          <div class="m-card"><div class="k">抓取来源 / 得分</div><div class="v" id="m-src">--</div></div>
-          <div class="m-card"><div class="k">抓取宽度 / IK 误差</div><div class="v" id="m-ik">--</div></div>
+          <div class="m-card"><div class="k">这个抓法的预计成功率</div><div class="v" id="m-src">--</div></div>
+          <div class="m-card"><div class="k">夹的宽度 / 手指张开</div><div class="v" id="m-ik">--</div></div>
           <div class="m-card"><div class="k">竹篮篮沿 / 提手高度</div><div class="v" id="m-basket">--</div></div>
-          <div class="m-card"><div class="k">推荐投放坐标 (m)</div><div class="v" id="m-drop">--</div></div>
+          <div class="m-card"><div class="k">松手的位置 (m)</div><div class="v" id="m-drop">--</div></div>
           <div class="m-card"><div class="k">全程最小障碍间隙</div><div class="v" id="m-clr">--</div></div>
         </div>
         <div class="overview-box" id="overview-box">
-          <div class="overview-empty">点击左侧「🔍 1. 观测并规划（只读不动臂）」后，这里会显示木板分割、6-DoF 夹爪位姿与竹篮拱形提手 3D 避障剖面图。</div>
+          <div class="overview-empty">点击左侧「🔍 1. 观测并规划（只读不动臂）」后，这里会显示找到的物体、选中的抓法和放进竹篮的路线。</div>
         </div>
       </section>
     </div>
@@ -336,8 +336,8 @@
       const p = currentParams();
       const hasPlan = lastState && lastState.has_ready_plan;
       const tip = hasPlan
-        ? `即将以 ${p.speed}% 速度驱动 PiPER 左臂执行右侧已核验的抓放轨迹！`
-        : `当前尚未规划，将先自动拍照规划，通过后立即以 ${p.speed}% 速度驱动 PiPER 左臂执行！`;
+        ? `左臂将以 ${p.speed}% 速度执行右侧这个抓法。没抓到会自动换抓法再试，最多三次。`
+        : `现在没有规划好的抓法：左臂会先转开拍照，规划通过后立即以 ${p.speed}% 速度抓取，不再单独确认。没抓到会自动换抓法再试，最多三次。`;
       if (!confirm(`⚠️ 真机运动确认\n\n${tip}\n\n请确认人员已远离机械臂且急停在手边，是否继续？`)) return;
       manualHistoryUrl = "";
       await postJson("/api/execute", { ...p, replan: false });
@@ -345,14 +345,14 @@
 
     async function doLoop() {
       const p = currentParams();
-      if (!confirm(`⚠️ 连续清空模式确认\n\n将以 ${p.speed}% 速度循环抓取黄色木板内所有物体并投放到右边竹篮，直到木板清空。\n随时可点击右上角红色「急停」中断！是否开始？`)) return;
+      if (!confirm(`⚠️ 连续清空模式确认\n\n左臂将以 ${p.speed}% 速度把木板上的东西一个个放进右边竹篮，抓完拍照核对，没抓到会换抓法再试。\n随时可以点右上角红色「急停」。是否开始？`)) return;
       manualHistoryUrl = "";
-      await postJson("/api/loop", { ...p, max_cycles: 12 });
+      await postJson("/api/loop", { ...p, max_cycles: 30 });
     }
 
     async function doPark() {
       const p = currentParams();
-      if (!confirm(`确认以 ${p.speed}% 速度将左臂移回停靠位并张开夹爪？`)) return;
+      if (!confirm(`左臂会先直着往上提，再转回停靠位（速度 ${p.speed}%）。\n手在木板上或竹篮里时会先松开；停在半空、可能夹着东西时不松手，回到停靠位再点一次才张开。\n是否继续？`)) return;
       await postJson("/api/park", { speed: p.speed });
     }
 
@@ -374,7 +374,7 @@
 
         const modeMap = { idle: "空闲", planning: "规划中(只读)", executing: "真机执行中", looping: "连续清空中", parking: "回停靠位中" };
         setBadge("b-mode", s.stopping ? "正在急停..." : (modeMap[s.mode] || s.mode), s.stopping ? "err" : (s.busy ? "busy" : "ok"));
-        setBadge("b-cycles", `已完成 ${s.cycle_count} 次`, s.cycle_count > 0 ? "ok" : "");
+        setBadge("b-cycles", `已放进竹篮 ${s.cycle_count} 个`, s.cycle_count > 0 ? "ok" : "");
 
         // 相机状态
         for (const [k, bid, eid] of [["cam_high", "b-cam-h", "err-high"], ["cam_low", "b-cam-l", "err-low"]]) {
@@ -408,8 +408,8 @@
           document.getElementById(id).disabled = s.busy;
         }
         document.getElementById("btn-exec").textContent = s.has_ready_plan
-          ? "▶️ 2. 执行已核验抓取计划"
-          : "▶️ 2. 规划并执行单次抓取";
+          ? "▶️ 2. 执行右侧这个抓法"
+          : "▶️ 2. 拍照、规划并抓走一个";
 
         // 错误提示条
         const eb = document.getElementById("err-banner");
@@ -424,13 +424,13 @@
         // 感知与规划指标
         const sc = s.scene_info;
         const pl = s.plan_summary;
-        document.getElementById("m-obj").textContent = sc ? `${sc.num_objects} 个` + (pl ? ` (${pl.object_height_mm}mm高)` : "") : "--";
-        document.getElementById("m-src").textContent = pl ? `${pl.grasp_source} (${pl.grasp_score})` : "--";
-        document.getElementById("m-ik").textContent = pl ? `${pl.grasp_width_mm}mm / ${pl.ik_pos_err_mm}mm` : "--";
-        document.getElementById("m-basket").textContent = sc ? `沿 ${sc.basket_rim_cm}cm / 提手 ${sc.basket_handle_cm}cm` : "--";
+        document.getElementById("m-obj").textContent = sc ? `${sc.num_objects} 个` + (sc.skipped && sc.skipped.length ? `，另有 ${sc.skipped.length} 个抓不了` : "") : "--";
+        document.getElementById("m-src").textContent = pl ? `${Math.round(pl.grasp_score * 100)}%` : "--";
+        document.getElementById("m-ik").textContent = pl ? `${pl.grasp_width_mm}mm / ${pl.open_width_mm}mm` : "--";
+        document.getElementById("m-basket").textContent = sc ? (sc.basket_found ? `沿 ${sc.basket_rim_cm}cm / 提手 ${sc.basket_handle_cm}cm` : "没看清竹篮") : "--";
         document.getElementById("m-drop").textContent = pl
           ? `(${pl.drop_xyz_left_m[0]}, ${pl.drop_xyz_left_m[1]}, ${pl.drop_xyz_left_m[2]})`
-          : (sc ? `(${sc.drop_xy_m[0]}, ${sc.drop_xy_m[1]}, ${(sc.drop_z_cm/100).toFixed(2)})` : "--");
+          : "--";
         document.getElementById("m-clr").textContent = pl ? `${pl.min_obs_clearance_mm} mm` : "--";
 
         // 诊断图更新

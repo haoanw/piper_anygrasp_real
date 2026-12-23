@@ -68,7 +68,8 @@ class Gripping:
                 return w, w - self._grip_target_m >= GRIP_LAG_M
         return w, False
 
-    def _squeeze(self, touched_m: float) -> None:
+    def squeeze(self, touched_m: float) -> None:
+        """以手指现在的读数为准再收一点，把东西夹紧，之后搬运时一直保持。"""
         self._send_gripper(max(0.0, touched_m - SQUEEZE_M))
         self._pause(0.30)
         self._holding = True
@@ -80,7 +81,7 @@ class Gripping:
         while True:
             w, blocked = self._wait_fingers()
             if blocked:
-                self._squeeze(w)
+                self.squeeze(w)
                 return w
             if self._grip_target_m <= 0.0:
                 return None
@@ -93,7 +94,7 @@ class Gripping:
             w, blocked = self._wait_fingers()
             if blocked:
                 if moved:
-                    self._squeeze(w)
+                    self.squeeze(w)
                 return True
             if self._grip_target_m <= 0.0:
                 self._holding = False

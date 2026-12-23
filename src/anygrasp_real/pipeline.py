@@ -18,8 +18,8 @@ from .cameras import CameraView, save_snapshot
 from .collision import CollisionChecker
 from .config import BenchConfig
 from .grasp import propose_grasps
-from .kinematics import PiperKinematics
-from .perception import DetectedObject, ScenePerception, perceive_scene, retarget
+from .kinematics import TIP_Z_M, PiperKinematics
+from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, surroundings
 from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
 from .robot_left import OperatorStopped, RobotError
 from .segment import SensingError
@@ -38,6 +38,7 @@ class Arm(Protocol):
     def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float: ...
     def set_gripper(self, width_m: float, *, wait_s: float = 0.8) -> float: ...
     def close_on_object(self, width_m: float) -> float | None: ...
+    def squeeze(self, touched_m: float) -> None: ...
     def still_holding(self) -> bool: ...
 
 
@@ -170,6 +171,52 @@ class PickPipeline:
         self.log(f"左臂转到{label}。")
         with self.open_arm(speed_percent) as arm:
             arm.move_to(target, max_joint_speed_rad_s=float(np.clip(speed_percent / 50.0 * 0.55, 0.18, 0.65)), label=label)
+
+    def park(self, speed_percent: int = 25) -> None:
+        """从任何地方回停靠位，急停之后也用它：先直着提起来，再转回去。
+
+        手停在板面附近或篮子里就先松手；停在半空、手指没全张开时可能还夹着东西，那就夹紧带回停靠位，等人接住再松。
+        """
+        rig, open_all = self.cfg.left_arm, float(self.cfg.safety["gripper_open_m"])
+        speed = float(np.clip(speed_percent / 50.0 * 0.45, 0.15, 0.45))
+        q, width = self.read_pose()
+        T = self.kin.fk_link6(q)
+        tip = T[:3, :3] @ [0.0, 0.0, TIP_Z_M] + T[:3, 3]
+        b = self.cfg.basket
+        in_basket = float(np.linalg.norm(tip[:2] - b["center_xy_m"])) < float(b["radius_m"]) and tip[2] < float(b["rim_z_m"]) + 0.03
+        at_home = self._near(q, rig.park)
+        keep = not (at_home or in_basket or self.cfg.height_above_board(tip[None])[0] < 0.04) and width < open_all - 0.008
+        opening = width if keep else min(open_all, width + 0.030)
+        if at_home or self._near(q, rig.look):
+            route = [rig.park]
+        else:
+            route = self.planner.way_home(q, opening, rig.park, self._surroundings(q, width, tip))
+            if route is None:
+                raise RobotError("没找到安全回停靠位的路线。请扶住左臂，用示教模式把它挪到木板上方空旷的地方，再点一次「回停靠位」")
+        with self.open_arm(speed_percent) as arm:
+            if float(np.abs(arm.read()[0] - q).max()) > 0.05:
+                raise RobotError("左臂还在动，等它停稳再点一次")
+            if keep:
+                arm.squeeze(width)
+            else:
+                arm.set_gripper(opening, wait_s=0.6)
+            arm.move_path(route[:-1], max_joint_speed_rad_s=speed * 0.6, label="往上提")
+            arm.move_to(route[-1], max_joint_speed_rad_s=speed, label="回停靠位")
+            if keep:
+                self.log("⚠️ 手里可能还夹着东西，所以没有松手。请用手接住，再点一次「回停靠位」就会张开。")
+            else:
+                arm.set_gripper(open_all, wait_s=0.6)
+
+    def _surroundings(self, q: np.ndarray, width: float, tip: np.ndarray) -> np.ndarray:
+        """现在台面上的点云（left_base），去掉手臂本身，也去掉手边 10 cm 内的东西。相机用不了时用配置里竹篮的大概位置代替。"""
+        try:
+            pts = surroundings(self.cfg, self.checker, self.capture(), q, width)
+        except Exception as exc:
+            self.log(f"拍不到照片（{exc}），按竹篮平时的位置避让。")
+            b, a = self.cfg.basket, np.linspace(0.0, 2 * np.pi, 60, endpoint=False)
+            disc = np.concatenate([np.column_stack([np.cos(a), np.sin(a)]) * r for r in np.arange(0.01, float(b["radius_m"]) + 0.02, 0.01)]) + b["center_xy_m"]
+            pts = np.column_stack([disc, np.full(len(disc), float(b["handle_z_m"]))])
+        return pts[np.linalg.norm(pts - tip, axis=1) > 0.10]
 
     # ---------------------------------------------------------------- 拍照、识别
     def look(self, prompt: str = "", use_sam: bool = True) -> Look:

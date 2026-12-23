@@ -1,11 +1,12 @@
-"""收集"抓取特征 → 物理仿真成败"的数据，用来定打分公式（grasp_quality.json）。
+"""收集"抓取 → 物理仿真成败"的数据，用来训练打分模型（见 train_quality.py）。
 
-用法：python tools/collect_grasps.py <第几份>/<共几份> <每个物体摆几次> <输出 jsonl>；超过 BENCH_SECONDS（默认 55 秒）停止。
+用法：python tools/collect_grasps.py <第几份>/<共几份> <输出 pkl> [秒数] [批次号]
+每个物体：按真实相机的模糊和噪声渲染 → 感知 → 生成候选 → 挑二十来个候选，各加一次随机误差真做一遍。
+同一批次号的物体摆放完全可复现；训练和评测用不同的批次号。
 """
 
 import dataclasses
-import json
-import os
+import pickle
 import sys
 import time
 from pathlib import Path
@@ -22,64 +23,75 @@ from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.kinematics import PiperKinematics  # noqa: E402
 from anygrasp_real.sampler import GraspSampler, ObjectSolid  # noqa: E402
 
+PER_OBJECT = 24
+
 
 def main() -> None:
     part, n = (int(v) for v in sys.argv[1].split("/"))
-    reps = int(sys.argv[2])
-    first = int(os.environ.get("FIRST_REP", "10"))
+    budget = float(sys.argv[3]) if len(sys.argv) > 3 else 55.0
+    batch = int(sys.argv[4]) if len(sys.argv) > 4 else 0
     cfg = load_bench_config()
     kin = PiperKinematics(cfg.left_arm)
     chk = CollisionChecker(cfg, kin)
     base = K.load_board_views(cfg, K.LIVE / K.BASE_PHOTO)
-    bg = K.build_background(cfg)
-    far = cfg.left_arm.park.copy()
-    if part % 2 == 0:                        # 一半场景手臂停在画面里，一半已让开
-        bg = K.without_arm(cfg, bg, base)
-        far[0] = np.radians(100.0)
+    bg = K.without_arm(cfg, K.build_background(cfg), base)
+    look = cfg.left_arm.look
     gs = GraspSampler(cfg, kin)
-    begin, budget = time.time(), float(os.environ.get("BENCH_SECONDS", "55"))
-    out = open(sys.argv[3], "w", encoding="utf-8")
-    # 与评测用不同的摆放（rep 从 10 开始），避免在评测题上调参
-    jobs = [(nm, r) for nm in K.NAMES for r in range(first, first + reps)]
-    jobs = [jobs[i] for i in np.random.default_rng(11).permutation(len(jobs))][part::n]
-    for nm, rep in jobs:
+    begin, rows = time.time(), []
+    for k in range(part, 100000, n):
         if time.time() - begin > budget:
             break
-        rng = np.random.default_rng([rep, K.NAMES.index(nm)])
-        parts = K.load_parts(nm, rep)
-        T = K.settle(parts, rng, rng.uniform([0.24, -0.05], [0.36, 0.06]), rep % 2 == 1) if parts else None
+        rng = np.random.default_rng([batch, k])
+        name, parts = K.random_object(rng)
+        T = K.settle(parts, rng, rng.uniform([0.22, -0.06], [0.37, 0.07]), bool(rng.random() < 0.5)) if parts else None
         if T is None:
             continue
         views, masks = K.render_views(cfg, bg, [(parts, T)], base, rng)
+        masks = K.jitter_masks(masks, rng)
         P.sam_board_masks = lambda *a, m=masks, **k: [x for x in m if x.sum() >= 50]
         try:
-            sc = P.perceive_scene(cfg, {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}, chk, far, 0.095)
+            sc = P.perceive_scene(cfg, {a: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for a, v in views.items()}, chk, look, 0.095)
         except P.SensingError:
             continue
         if sc.selected is None:
             continue
-        judge = K.Judge(parts, T)
         o = sc.selected
-        for src, pts in (("seen", o.surface if o.surface is not None else o.points), ("gt", K.true_top_points(parts, T))):
-            so = ObjectSolid(pts, hidden=o.hidden, space=sc.space) if src == "seen" else ObjectSolid(pts)
-            R, tip = gs.sample(so)
-            if not len(R):
-                continue
-            ev = so.evaluate(R, tip)
-            ok = np.flatnonzero(ev.ok)
-            if not len(ok):
-                continue
-            w = 0.15 + ev.score[ok]
-            pick = rng.choice(ok, size=min(22, len(ok)), replace=False, p=w / w.sum())
-            for i in pick:
-                T6 = np.eye(4)
-                T6[:3, :3], T6[:3, 3] = R[i], ev.tip[i] - 0.143 * R[i][:, 2]
-                e = np.append(rng.normal(0, [0.0035, 0.0035, 0.0015]), rng.normal(0, np.radians(2.5)))
-                judge.randomize(rng)
-                r = judge.run(T6, float(ev.opening[i]), err=e)
-                out.write(json.dumps({"obj": nm, "rep": rep, "src": src, "ok": r["ok"], "held": round(r["held_mm"], 1), "push": round(r["pushed_mm"], 1), "f": [round(float(v), 2) for v in ev.feat[i]], "q": round(float(ev.score[i]), 3)}) + "\n")
-        out.flush()
-    out.close()
+        pts = o.surface if o.surface is not None and len(o.surface) >= 30 else o.points
+        so = ObjectSolid(pts, hidden=o.hidden, space=sc.space)
+        R, tip = gs.sample(so)
+        if not len(R):
+            continue
+        ev = so.evaluate(R, tip)
+        ok = np.flatnonzero(ev.ok)
+        if not len(ok):
+            continue
+        # 三分之一挑现在排名最前的，其余按分数加权随机挑，好坏都要有
+        lead = ok[np.argsort(-ev.score[ok])][:: max(1, len(ok) // 400)][:40]
+        pick = list(rng.choice(lead, size=min(PER_OBJECT // 3, len(lead)), replace=False))
+        left = np.setdiff1d(ok, pick)
+        if len(left):
+            w = 0.15 + ev.score[left]
+            pick += list(rng.choice(left, size=min(PER_OBJECT - len(pick), len(left)), replace=False, p=w / w.sum()))
+        judge = K.Judge(parts, T)
+        res = []
+        for i in pick:
+            T6 = np.eye(4)
+            T6[:3, :3], T6[:3, 3] = R[i], ev.tip[i] - 0.143 * R[i][:, 2]
+            err = np.append(rng.normal(0, [0.0030, 0.0030, 0.0015]), rng.normal(0, np.radians(2.0)))
+            judge.randomize(rng)
+            r = judge.run(T6, float(ev.opening[i]), err=err)
+            res.append([r["ok"], r["rise_mm"], r["held_mm"], r["pushed_mm"], r["press_n"]])
+        S = K.true_top_points(parts, T)
+        rows.append({
+            "obj": name, "batch": batch, "k": k, "mass": K.object_mass(parts), "pieces": len(sc.objects),
+            "surface": pts.astype(np.float32), "hidden": None if o.hidden is None else np.asarray(o.hidden, np.float32),
+            "truth": np.asarray(S, np.float32)[:: max(1, len(S) // 4000)],
+            "R": R[pick].astype(np.float32), "tip": ev.tip[pick].astype(np.float32), "opening": ev.opening[pick].astype(np.float32), "width": ev.width[pick].astype(np.float32),
+            "feat": ev.feat[pick].astype(np.float32), "score": ev.score[pick].astype(np.float32), "result": np.array(res, np.float32),
+        })
+    with open(sys.argv[2], "wb") as f:
+        pickle.dump(rows, f)
+    print(part, len(rows), sum(len(r["result"]) for r in rows), flush=True)
 
 
 if __name__ == "__main__":

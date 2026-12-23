@@ -27,6 +27,7 @@ JOINT_JUMP_RAD = 0.25        # 相邻两步关节变化超过它说明手腕翻�
 CARRY_TOP_M = 0.38           # 带着物体时 TCP 最高到哪（再高会靠近俯视相机）
 ROOMY_M = 0.008              # 粗筛时比最低要求还多出这么多，细查才基本不会再碰
 NEAR_TARGET_M = 0.006        # 移动到物体上方时，离物体本身最少留多少
+FIELD_BOX = ([-0.15, -0.62, -0.06], [0.55, 0.36, 0.56])     # 粗筛用的障碍距离格子覆盖的范围（left_base）
 
 
 @dataclasses.dataclass
@@ -174,11 +175,13 @@ class PickToBasketPlanner:
             path.append(q)
         return path
 
-    def _clear_prefix(self, q0: np.ndarray, path: list[np.ndarray], opening: float, tree, *, carried=None, free_until: int = 0) -> tuple[int, float, str]:
+    def _clear_prefix(
+        self, q0: np.ndarray, path: list[np.ndarray], opening: float, tree, *, carried=None, free_until: int = 0, min_gap: float | None = None
+    ) -> tuple[int, float, str]:
         """沿路径逐点检查，返回 (能走到第几个点, 最小间隙, 停下的原因)。free_until 之前的点不检查夹着的物体（刚离开板面）。"""
         worst, why = 999.0, ""
         for i, q in enumerate(path):
-            ok, gaps, why = self.checker.check_state(q, opening, obs_tree=tree, carried=carried if i + 1 > free_until else None)
+            ok, gaps, why = self.checker.check_state(q, opening, obs_tree=tree, min_obs_gap=min_gap, carried=carried if i + 1 > free_until else None)
             if not ok:
                 return i, worst, why.split("(")[0]
             worst = min(worst, gaps.get("obs_gap", 999.0))
@@ -316,6 +319,42 @@ class PickToBasketPlanner:
         stats["basket_way"] += 1
         return None
 
+    # ------------------------------------------------------------------ 从任意位置回去
+    def way_home(self, q: np.ndarray, opening: float, q_home: np.ndarray, obstacles: np.ndarray) -> list[np.ndarray] | None:
+        """急停之后从任意姿态回停靠位，返回途经的关节角（最后一个是 q_home），没有安全路线返回 None。
+
+        先直着往上提，提到能直接转回去的高度再走；上不去就先沿手指伸出的反方向退出来，再往上。
+        急停时手可能正贴着东西，起步这一段只要求不比现在更近。obstacles: 现场点云，已去掉手臂本身和手边的东西（可能还夹在手里）。
+        """
+        up = self.cfg.T_left_board[:3, 2]
+        obstacles = _thin(obstacles, 0.007, 40000)
+        tree, field = (cKDTree(obstacles) if len(obstacles) >= 10 else None), DistanceField(obstacles, *FIELD_BOX)
+        gap = self.checker.check_state(q, opening, obs_tree=tree, min_obs_gap=-1.0)[1].get("obs_gap", 1.0)
+        near = float(np.clip(gap - 0.003, 0.0, float(self.cfg.safety["min_obstacle_clearance_m"])))
+        T = self.kin.fk_link6(q)
+        back = self._line(T, q, -T[:3, 2], RETREAT_M)
+        back = back[: self._clear_prefix(q, back, opening, tree, min_gap=near)[0]]
+        climbs = []
+        for first in ([], back):
+            start = first[-1] if first else q
+            T = self.kin.fk_link6(start)
+            height = float(self.cfg.height_above_board((T[:3, :3] @ [0.0, 0.0, PAD_Z_M] + T[:3, 3])[None])[0])
+            rise = self._line(T, start, up, 0.34 - height) if height < 0.33 else []
+            rise = rise[: self._clear_prefix(start, rise, opening, tree, min_gap=near)[0]]
+            climbs.append(([start, *rise], first, [k for k in range(len(rise) + 1) if height + k * LINE_STEP_M >= 0.16]))
+        # 太低的时候不横着走；手臂伸得太远、提不到那么高时，才从能提到的最高点走
+        for points, first, ks in (*climbs, *((p, f, [len(p) - 1]) for p, f, high in climbs if not high)):
+            if not ks:
+                continue
+            from_q = np.array([points[k] for k in ks])
+            a = np.linspace(0.0, 1.0, 26)[1:-1, None]
+            way = from_q[:, None] + (q_home - from_q)[:, None] * a
+            room = self.checker.quick_batch(way.reshape(-1, 6), opening, field).reshape(len(ks), -1).min(1)
+            for j in sorted(np.flatnonzero(room >= 0.0), key=lambda j: (room[j] < ROOMY_M, ks[j]))[:6]:
+                if self.checker.check_segment(from_q[j], q_home, opening, step_rad=0.04, obs_tree=tree)[0]:
+                    return [*first, *points[1 : ks[j] + 1], q_home.copy()]
+        return None
+
     # ------------------------------------------------------------------ 主流程
     def plan(
         self,
@@ -342,7 +381,7 @@ class PickToBasketPlanner:
         open_max = float(self.cfg.safety["gripper_open_m"])
         up = self.cfg.T_left_board[:3, 2]
         hull = _thin(body, 0.010, 260)
-        field = DistanceField(obstacles, [-0.15, -0.62, -0.06], [0.55, 0.36, 0.56])
+        field = DistanceField(obstacles, *FIELD_BOX)
         vias = self._transit_poses(obj, q_start)
 
         def order(i: int) -> float:

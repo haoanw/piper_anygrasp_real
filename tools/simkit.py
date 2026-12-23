@@ -13,10 +13,11 @@ import cv2
 import mujoco
 import numpy as np
 import trimesh
+from scipy.spatial import cKDTree
 
 from anygrasp_real import MODELS_DIR
 from anygrasp_real.cameras import CameraView, load_snapshot
-from anygrasp_real.collision import FINGER_ORIGIN_Z
+from anygrasp_real.collision import FINGER_ORIGIN_Z, CollisionChecker
 from anygrasp_real.config import BenchConfig, apply
 from anygrasp_real.kinematics import PiperKinematics
 from anygrasp_real.perception import BasketAnalysis, analyze_basket
@@ -114,6 +115,89 @@ def load_parts(name: str, variant: int | None = None) -> list[trimesh.Trimesh] |
     return out
 
 
+def _tube(r0: float, r1: float, h: float, z: float, sides: int = 24) -> trimesh.Trimesh:
+    """上下半径不同的柱体（圆台、棱柱），底面在高度 z。"""
+    a = np.arange(sides) * 2 * np.pi / sides
+    ring = np.column_stack([np.cos(a), np.sin(a)])
+    return trimesh.convex.convex_hull(np.vstack([np.column_stack([ring * r0, np.full(sides, z)]), np.column_stack([ring * r1, np.full(sides, z + h)])]))
+
+
+def _block(size, at=(0.0, 0.0, 0.0)) -> trimesh.Trimesh:
+    m = trimesh.creation.box(extents=size)
+    m.apply_translation(at)
+    return m
+
+
+def made_up_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
+    """程序生成的形状：模型库里没有的东西也要能抓。返回 (名字, 凸块列表)，米，z 朝上。"""
+    u = lambda a, b: float(np.exp(rng.uniform(np.log(a), np.log(b))))       # noqa: E731
+    kind = str(rng.choice(["box", "cylinder", "prism", "ellipsoid", "frustum", "bottle", "tool", "spoon", "angle", "stone", "cup", "mug"]))
+    if kind == "box":
+        parts = [_block([u(0.012, 0.085), u(0.012, 0.16), u(0.008, 0.16)])]
+    elif kind == "cylinder":
+        r = u(0.005, 0.042)
+        parts = [_tube(r, r, u(0.008, 0.17), 0.0)]
+    elif kind == "prism":
+        r = u(0.007, 0.042)
+        parts = [_tube(r, r, u(0.008, 0.16), 0.0, int(rng.choice([3, 5, 6, 8])))]
+    elif kind == "ellipsoid":
+        m = trimesh.creation.icosphere(subdivisions=2)
+        m.apply_scale([u(0.010, 0.042), u(0.012, 0.070), u(0.010, 0.045)])
+        parts = [m]
+    elif kind == "frustum":
+        parts = [_tube(u(0.010, 0.042), u(0.008, 0.042), u(0.015, 0.14), 0.0)]
+    elif kind == "bottle":
+        r, neck, h = u(0.014, 0.040), u(0.006, 0.014), u(0.03, 0.12)
+        parts = [_tube(r, r, h, 0.0), _tube(r, neck, u(0.005, 0.03), h)]
+        parts.append(_tube(neck, neck, u(0.008, 0.04), parts[1].bounds[1][2]))
+    elif kind == "tool":
+        w, length = u(0.008, 0.028), u(0.06, 0.15)
+        parts = [_block([w, length, w * rng.uniform(0.5, 1.0)]), _block([u(0.02, 0.09), u(0.012, 0.045), u(0.010, 0.040)], (rng.uniform(-0.01, 0.01), length / 2, 0.0))]
+    elif kind == "spoon":
+        r, length = u(0.012, 0.045), u(0.05, 0.13)
+        parts = [_tube(r, r * rng.uniform(1.0, 1.2), u(0.006, 0.025), 0.0), _block([u(0.006, 0.02), length, u(0.005, 0.012)], (0.0, r * 0.8 + length / 2, 0.006))]
+    elif kind == "angle":
+        t, a, b, h = u(0.008, 0.03), u(0.03, 0.12), u(0.03, 0.10), u(0.01, 0.06)
+        parts = [_block([t, a, h]), _block([b, t, h], (b / 2, rng.uniform(-a / 2, a / 2), 0.0))]
+    elif kind == "stone":
+        parts = [trimesh.convex.convex_hull(rng.normal(size=(int(rng.integers(8, 24)), 3)) * [u(0.008, 0.022), u(0.010, 0.030), u(0.008, 0.022)])]
+    else:       # 空心杯子：一圈薄壁加底，可以夹杯沿；mug 再加一个把手
+        r, h, t = u(0.020, 0.046), u(0.025, 0.11), rng.uniform(0.002, 0.004)
+        a = np.arange(14) * 2 * np.pi / 14
+        parts = [_tube(r, r, 0.003, 0.0)]
+        for v in a:
+            wall = _block([t, 2 * np.pi * r / 14 * 1.08, h], (r - t / 2, 0.0, h / 2))
+            wall.apply_transform(trimesh.transformations.rotation_matrix(v, [0, 0, 1]))
+            parts.append(wall)
+        if kind == "mug":
+            d, g = u(0.018, 0.032), 0.007
+            parts += [_block([g, g, h * 0.6], (r + d, 0.0, h * 0.5)), _block([d, g, g], (r + d / 2, 0.0, h * 0.2 + g / 2)), _block([d, g, g], (r + d / 2, 0.0, h * 0.8 - g / 2))]
+    c = trimesh.util.concatenate(parts).bounds.mean(axis=0)
+    for m in parts:
+        m.apply_translation(-c)
+    return f"made_{kind}", parts
+
+
+def random_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh] | None]:
+    """模型库里的物体（随机缩放 ±20%）占六成，程序生成的形状占四成；太大放不下的返回 None。"""
+    if rng.random() < 0.4:
+        name, parts = made_up_object(rng)
+    else:
+        name = str(rng.choice(NAMES))
+        parts = load_parts(name, int(rng.integers(0, 6)))
+        k = rng.uniform(0.8, 1.2)
+        for m in parts or []:
+            m.apply_scale(k)
+    if not parts or np.sort(np.ptp(trimesh.util.concatenate(parts).bounds, axis=0))[-1] > 0.21:
+        return name, None
+    return name, parts
+
+
+def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.ndarray]:
+    """SAM 的轮廓不会完全准：每个轮廓随机胀缩 0~2 像素。"""
+    return [(cv2.dilate if rng.random() < 0.5 else cv2.erode)(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(rng.integers(0, 3))) > 0 for m in masks]
+
+
 def _stl(m: trimesh.Trimesh) -> bytes:
     return m.export(file_type="stl")
 
@@ -208,13 +292,19 @@ def settle(parts: list[trimesh.Trimesh], rng: np.random.Generator, xy: np.ndarra
 
 # ---------------------------------------------------------------- 渲染
 def without_arm(cfg, bg: dict, base_views: dict[str, CameraView]) -> dict:
-    """把背景里停靠的左臂抹掉（换成木板平面），用来评估"拍照前手臂先让开"的效果。"""
+    """把背景里停靠的左臂抹掉：木板上方的换成木板平面，木板外的当作没有深度。"""
+    arm = cKDTree(apply(cfg.T_board_left, CollisionChecker(cfg, PiperKinematics(cfg.left_arm)).all_arm_cloud(cfg.left_arm.park)))
     out = dict(bg)
     rng = np.random.default_rng(5)
     for n, v in base_views.items():
         d, c = bg[f"{n}_depth"].copy(), bg[f"{n}_bgr"].copy()
         clean = CameraView(n, v.serial, c, d, v.fx, v.fy, v.cx, v.cy, v.T_left_cam)
-        fit = fit_board_plane(clean.unproject(z_min=0.14, z_max=1.5)[0], cfg)
+        pts, uv = clean.unproject(z_min=0.14, z_max=1.5)
+        fit = fit_board_plane(pts, cfg)
+        ghost = np.zeros(d.shape, dtype=np.uint8)
+        k = arm.query(pts, distance_upper_bound=0.045)[0] < 0.045
+        ghost[uv[k, 1], uv[k, 0]] = 1
+        ghost = cv2.dilate(ghost, np.ones((15, 15), np.uint8)) > 0
         H, W = d.shape
         vv, uu = np.mgrid[0:H, 0:W]
         ray = np.stack([(uu - v.cx) / v.fx, (vv - v.cy) / v.fy, np.ones((H, W))], -1) @ v.T_left_cam[:3, :3].T
@@ -226,6 +316,7 @@ def without_arm(cfg, bg: dict, base_views: dict[str, CameraView]) -> dict:
         zone = in_board(p.reshape(-1, 3), cfg, 0.06).reshape(H, W) & (t > 0)
         fill = zone & (~np.isfinite(d) | (d < t - 0.012))
         fill = cv2.dilate(fill.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+        d[ghost] = np.nan
         d[fill & (t > 0)] = plane[fill & (t > 0)]
         c[fill] = np.median(c[zone & ~fill], axis=0)
         out[f"{n}_depth"], out[f"{n}_bgr"] = d.astype(np.float32), c
@@ -384,11 +475,14 @@ class Judge:
         pushed = float(np.linalg.norm(d.xpos[self.obj][:2] - self.T[:2, 3]))
         step(450, T6[:3, 3], T6[:3, 3], opening / 2, -0.004)
         held = float(d.qpos[14] + d.qpos[15])
-        up = T6[:3, 3] + np.array([0, 0, 0.10])
-        step(450, T6[:3, 3], up, -0.004, -0.004)
-        step(150, up, up, -0.004, -0.004)
+        touching = lambda: any((c.geom1 in self.finger and c.geom2 in self.objg) or (c.geom2 in self.finger and c.geom1 in self.objg) for c in (d.contact[k] for k in range(d.ncon)))  # noqa: E731
+        touch, up = touching(), T6[:3, 3] + np.array([0, 0, 0.10])
+        if touch:                # 没夹到东西就不用再抬
+            step(450, T6[:3, 3], up, -0.004, -0.004)
+            if d.xpos[self.obj][2] - z0 > 0.05:
+                step(150, up, up, -0.004, -0.004)
+            touch = touching()
         rise = float(d.xpos[self.obj][2] - z0)
-        touch = any((c.geom1 in self.finger and c.geom2 in self.objg) or (c.geom2 in self.finger and c.geom1 in self.objg) for c in (d.contact[k] for k in range(d.ncon)))
         return {"ok": bool(rise > 0.05 and touch), "rise_mm": rise * 1000, "held_mm": held * 1000, "press_n": press, "pushed_mm": pushed * 1000}
 
 

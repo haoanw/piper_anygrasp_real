@@ -26,6 +26,7 @@ from .segment import (
     BoardFit,
     SeenSpace,
     SensingError,
+    background_height,
     board_visibility,
     clean_height,
     contrast,
@@ -38,7 +39,7 @@ from .segment import (
     in_board,
     register_to_board,
     sam_board_masks,
-    sharpen_surface,
+    surface_points,
 )
 
 
@@ -322,6 +323,7 @@ def _find_objects(
         h = h[np.isfinite(h)]
         clean_top.append(float(np.percentile(h, 98)) if len(h) >= 40 else np.inf)
 
+    ground = background_height(v_high, cfg, height, groups, blocked)
     objects: list[DetectedObject] = []
     claimed_h = np.zeros(len(pts_h), dtype=bool)
     for k, m in enumerate(groups):
@@ -360,7 +362,7 @@ def _find_objects(
             continue
         obj = _make_object(cfg, p, m, valid_ratio=ratio)
         free = m & ~blocked & ~(near_arm & (height > 1.3 * clean_top[k]))
-        obj.surface = sharpen_surface(v_high, fit_h, height, free, holes=blocked)
+        obj.surface = surface_points(v_high, fit_h, height, free, ground, holes=blocked)
         obj.hidden = hidden_continuation(v_high, fit_h, height, free, blocked | (m & ~free), v_low, fit_l)
         objects.append(obj)
 
@@ -443,6 +445,18 @@ def _obstacle_points(cfg: BenchConfig, views: dict[str, CameraView], scene_pts_l
     return obs
 
 
+def surroundings(cfg: BenchConfig, checker: CollisionChecker, views: dict[str, CameraView], q: np.ndarray, opening_m: float) -> np.ndarray:
+    """手臂周围的障碍点云（left_base）：去掉手臂本身和它边缘的拖影、桌面、板面。手臂停在半路要找路回去时用。"""
+    arm = checker.all_arm_cloud(q, opening_m)
+    tree, out = cKDTree(arm), []
+    for v in views.values():
+        pts, _ = v.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
+        pts = pts[np.all((pts > [-0.15, -0.60, -0.06]) & (pts < [0.75, 0.40, 0.50]), axis=1)]
+        pts = pts[tree.query(pts, distance_upper_bound=0.045)[0] > 0.045]
+        out.append(pts[~_beside_outline(v, arm, pts)])
+    return _obstacle_points(cfg, views, np.vstack(out), [], None)
+
+
 def retarget(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
     """换一个目标物体：只重算避障点云，不重新拍照。"""
     return dataclasses.replace(
@@ -519,7 +533,9 @@ def perceive_scene(
     objects = [o for o in found if o.graspable]
     skipped = [o for o in found if not o.graspable]
     space = SeenSpace()
-    space.add_from_height(v_high, fit_h, clean_height(height, [o.mask_high for o in found], blocked), blocked, cfg, 0.006)
+    masks = [o.mask_high for o in found]
+    tidy = clean_height(height, masks, background_height(v_high, cfg, height, masks, blocked), blocked)
+    space.add_from_height(v_high, fit_h, tidy, blocked, cfg, 0.006)
     if "cam_low" in fits:   # cam_low 没有轮廓可用，边缘拖影没清理，余量放大
         space.add(v_low, fits["cam_low"], v_low.depth_m, 0.004)
 

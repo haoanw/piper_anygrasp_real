@@ -362,27 +362,89 @@ def hidden_continuation(
     return p
 
 
-def sharpen_surface(
-    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, *, holes: np.ndarray | None = None, blur_px: float = 5.0
-) -> np.ndarray:
-    """轮廓内的表面点 (N, 3)，高度已还原掉 D435 的边缘模糊。
+DEPTH_BLUR_PX = 5.0      # D435 在物体边缘把高度抹成约 ±6 像素的斜坡，实测相当于这么大 sigma 的模糊
 
-    D435 在物体边缘会把高度抹成约 ±6 像素的斜坡（实测相当于 sigma≈5 像素的模糊），竖直侧壁会被看成圆角，抓宽也不准。
-    轮廓外的高度是 0，所以把测得的高度除以"模糊后的轮廓占比"就能还原（归一化卷积）。点沿相机视线重新求交，水平位置也随之修正。
+
+def _blur(x: np.ndarray, sigma: float = DEPTH_BLUR_PX) -> np.ndarray:
+    return cv2.GaussianBlur(x.astype(np.float32), (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
+
+
+def background_height(view: CameraView, cfg: BenchConfig, height: np.ndarray, masks: list[np.ndarray], blocked: np.ndarray) -> np.ndarray:
+    """(H, W) 一个物体轮廓外紧挨着的地方有多高：板面上是 0，别的物体上是它的高度，板外取附近实际量到的高度（桌面比板面低约 4 cm）。"""
+    board = polygon_mask(height.shape, roi_polygon(view, cfg, 0.0))
+    objects = np.logical_or.reduce(masks) if masks else np.zeros(height.shape, dtype=bool)
+    covered = objects | blocked
+    grow = lambda m, k: cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0      # noqa: E731
+    known = np.isfinite(height) & ~grow(board, 13) & ~grow(covered, 27)
+    out = np.zeros(height.shape, dtype=np.float32)
+    if known.any():
+        _, lab = cv2.distanceTransformWithLabels((~known).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        lut = np.zeros(int(lab.max()) + 1, dtype=np.float32)
+        lut[lab[known]] = height[known]
+        out = np.where(board, 0.0, lut[lab]).astype(np.float32)
+    own = objects & np.isfinite(height)
+    out[own] = height[own]
+    return out
+
+
+def _slope(h: np.ndarray, weight: np.ndarray, sigma: float = 4.0) -> tuple[np.ndarray, np.ndarray]:
+    """轮廓内每个像素附近按平面拟合的坡度（米/像素），不受轮廓外的影响。"""
+    yy, xx = np.mgrid[0 : h.shape[0], 0 : h.shape[1]].astype(np.float32)
+    xx, yy = xx - h.shape[1] / 2, yy - h.shape[0] / 2
+    n = np.maximum(_blur(weight, sigma), 1e-4)
+    mean = lambda v: _blur(v * weight, sigma) / n               # noqa: E731
+    mx, my, mh = mean(xx), mean(yy), mean(h)
+    cxx, cyy, cxy = mean(xx * xx) - mx * mx + 0.8, mean(yy * yy) - my * my + 0.8, mean(xx * yy) - mx * my
+    cxh, cyh = mean(xx * h) - mx * mh, mean(yy * h) - my * mh
+    det = cxx * cyy - cxy * cxy
+    return (cyy * cxh - cxy * cyh) / det, (cxx * cyh - cxy * cxh) / det
+
+
+def true_height(height: np.ndarray, mask: np.ndarray, ground: np.ndarray, holes: np.ndarray | None = None, rounds: int = 3) -> np.ndarray:
+    """还原 D435 的边缘模糊，返回轮廓内的真实高度图（轮廓外、没有深度的地方为 0）。
+
+    竖直侧壁会被看成圆角，细高的部分被压低，而视线是斜的：高度压低几厘米，水平位置就往相机背面偏几厘米。
+    测得的高度 = 物体高度 × 模糊后的轮廓占比 + 背后高度 × 其余部分，先按这个还原；
+    边缘处物体自己也是斜的，模糊会把斜坡内侧的高度带到边上，再按坡度修正几遍（贴着板面处的偏差从 7 mm 降到 2 mm）。
+    ground: 背后的高度，见 background_height。holes: 被手臂挡住的部分，不算真正的边缘。
     """
+    out = np.zeros(height.shape, dtype=np.float32)
     m = mask & np.isfinite(height)
     if not m.any():
-        return np.zeros((0, 3), dtype=np.float64)
-    solid = mask if holes is None else mask | holes      # 被手臂挡住的部分不是真正的边缘
-    w = cv2.GaussianBlur(solid.astype(np.float32), (0, 0), blur_px)
-    h = (height[m] / np.maximum(w[m], 0.40)).astype(np.float64)
-    top = float(np.percentile(height[m], 98))
-    h = np.clip(h, 0.0, max(top * 1.08, 0.002))
+        return out
     v, u = np.nonzero(m)
-    return _points_at_height(view, fit, u, v, h)
+    box = (slice(max(0, v.min() - 30), v.max() + 31), slice(max(0, u.min() - 30), u.max() + 31))
+    m = m[box]
+    solid = m if holes is None else m | holes[box]
+    w = _blur(solid)
+    y = np.nan_to_num(height[box]) - _blur(np.where(solid, 0.0, ground[box]))
+    sure = m & (w > 0.5)
+
+    def limit(h: np.ndarray) -> np.ndarray:
+        top = np.percentile(h[sure], 98) if sure.sum() >= 20 else np.percentile(h[m], 85)
+        return np.where(m, np.clip(h, 0.0, max(1.05 * float(top), 0.002)), 0.0).astype(np.float32)
+
+    h = limit(y / np.maximum(w, 0.25))
+    wx, wy = (cv2.Sobel(w, cv2.CV_32F, dx, 1 - dx, ksize=3) / 8.0 for dx in (1, 0))
+    for _ in range(rounds):
+        gx, gy = _slope(h, m.astype(np.float32))
+        h = limit((y - DEPTH_BLUR_PX**2 * (wx * gx + wy * gy)) / np.maximum(w, 0.25))
+    out[box] = h
+    return out
 
 
-def clean_height(height: np.ndarray, masks: list[np.ndarray], blocked: np.ndarray, blur_px: float = 5.0) -> np.ndarray:
+def surface_points(
+    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, ground: np.ndarray, holes: np.ndarray | None = None
+) -> np.ndarray:
+    """轮廓内的表面点 (N, 3)：用还原后的高度，沿相机视线重新求交，水平位置也随之修正。"""
+    m = mask & np.isfinite(height)
+    v, u = np.nonzero(m)
+    if not len(v):
+        return np.zeros((0, 3), dtype=np.float64)
+    return _points_at_height(view, fit, u, v, true_height(height, mask, ground, holes)[m].astype(np.float64))
+
+
+def clean_height(height: np.ndarray, masks: list[np.ndarray], ground: np.ndarray, blocked: np.ndarray) -> np.ndarray:
     """按轮廓清理过的高度图：轮廓内还原边缘模糊，轮廓外 25 像素内的拖影归零。"""
     out = height.copy()
     if not masks:
@@ -390,12 +452,10 @@ def clean_height(height: np.ndarray, masks: list[np.ndarray], blocked: np.ndarra
     inside = np.logical_or.reduce(masks)
     peak = cv2.dilate(np.where(inside & np.isfinite(height), height, 0.0).astype(np.float32), np.ones((51, 51), np.uint8))
     halo = ~inside & np.isfinite(height) & (peak > 0.004) & (height < 0.65 * peak)
-    out[halo] = 0.0
+    out[halo] = ground[halo]
     for m in masks:
         sel = m & np.isfinite(height)
-        if sel.any():
-            w = cv2.GaussianBlur((m | blocked).astype(np.float32), (0, 0), blur_px)
-            out[sel] = np.minimum(height[sel] / np.maximum(w[sel], 0.40), 1.08 * np.percentile(height[sel], 98))
+        out[sel] = true_height(height, m, ground, blocked)[sel]
     return out
 
 
@@ -433,3 +493,64 @@ class SeenSpace:
             idx = np.flatnonzero(ok)
             free[idx] |= depth[v[idx], u[idx]] > cam[idx, 2] - margin
         return ~free
+
+
+def height_cells(pts: np.ndarray, origin: np.ndarray, cell: float, shape: tuple[int, int]) -> np.ndarray:
+    """俯视网格里每格的高度：取第 80 百分位，不被单个飞点抬高，也不被边缘混合像素拉低。没有点的格子为 0。"""
+    ij = np.floor((pts[:, :2] - origin) / cell).astype(int)
+    good = np.all((ij >= 0) & (ij < np.array(shape)), axis=1)
+    flat, z = ij[good, 0] * shape[1] + ij[good, 1], pts[good, 2]
+    order = np.lexsort((z, flat))
+    cells, start, count = np.unique(flat[order], return_index=True, return_counts=True)
+    H = np.zeros(shape[0] * shape[1], dtype=np.float32)
+    H[cells] = z[order][start + np.minimum(count - 1, (0.8 * count).astype(int))]
+    return H.reshape(shape)
+
+
+def far_side(pts: np.ndarray, eye_xy: np.ndarray, space: SeenSpace, *, mirror: bool = True, cell: float = 0.003) -> np.ndarray:
+    """把物体背对相机、看不到的那一面补上大致的形状，返回假想点 (M, 3)：手指不能碰，也不算夹得住的面。
+
+    两台相机在物体的同一侧，上窄下宽的东西（瓶子、立着的螺丝刀）背面被自己挡住，不补的话手指会直接落在它身上。
+    逐层补两样：这一层截面的凸包；绕竖直中心轴翻到背面的前半边（中心取顶部的中心，左右对得上才翻）。
+    相机确认是空的地方不补。
+    """
+    none = np.zeros((0, 3), dtype=np.float64)
+    if len(pts) < 30:
+        return none
+    lo = np.percentile(pts[:, :2], 0.5, axis=0) - 0.06
+    shape = tuple(np.ceil((np.percentile(pts[:, :2], 99.5, axis=0) + 0.06 - lo) / cell).astype(int))
+    H = height_cells(pts, lo, cell, shape)
+    H = np.where(H > 0, H, cv2.morphologyEx(H, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)))
+    if not (H > 0).any():
+        return none
+    top = float(np.percentile(H[H > 0], 97))
+    if top < 0.015:
+        return none
+    away = np.median(pts[:, :2], axis=0) - eye_xy
+    away /= max(float(np.linalg.norm(away)), 1e-6)
+    side = np.array([-away[1], away[0]])
+    peak = np.argwhere(H > 0.88 * top) + 0.5
+    mid = lambda ij, axis, q: float(np.mean(np.percentile(ij @ axis, q)))      # noqa: E731
+    centre = mid(peak, away, (2, 98)) * away + mid(peak, side, (2, 98)) * side
+    out = np.zeros(shape, dtype=np.float32)
+    for z in np.arange(0.5, 14.0) / 14.0 * top:
+        ij = np.argwhere(H > z)
+        if len(ij) < 8:
+            continue
+        add = np.zeros(shape, dtype=np.uint8)
+        cv2.fillConvexPoly(add, cv2.convexHull(ij[:, ::-1].astype(np.int32)), 1)
+        if mirror:
+            b = np.percentile((ij + 0.5) @ side, (1, 99))
+            if abs(float(centre @ side) - b.mean()) < 0.12 * (b[1] - b[0]) + 0.7:
+                k = np.floor(2.0 * centre - (ij + 0.5)).astype(int)
+                k = k[np.all((k >= 0) & (k < np.array(shape)), axis=1)]
+                back = np.zeros(shape, dtype=np.uint8)
+                back[k[:, 0], k[:, 1]] = 1
+                add |= cv2.morphologyEx(back, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        k = np.argwhere((add > 0) & (H <= z))
+        if len(k):
+            p = np.column_stack([lo + (k + 0.5) * cell, np.full(len(k), z)])
+            k = k[space.unknown(p)]
+            out[k[:, 0], k[:, 1]] = z + 0.5 / 14.0 * top
+    k = np.argwhere(out > 0)
+    return np.column_stack([lo + (k + 0.5) * cell, out[k[:, 0], k[:, 1]]]) if len(k) else none

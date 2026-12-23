@@ -38,6 +38,11 @@ _BIN = 0.004
 FEATURES = ("slope_x", "slope_d", "skew_x", "skew_d", "area", "lever", "width", "margin", "depth", "off_x", "span_x", "span_d", "engage", "tilt", "tip_h", "top", "hidden", "fill", "unseen")
 
 
+PATCH_X = np.linspace(-0.015, 0.015, 7)                 # 打分网络看的局部范围（夹爪坐标系）：手指宽度方向
+PATCH_Y = np.arange(-16, 17) * 0.004                    # 开合方向，两侧各 64 mm
+PATCH_D = np.arange(-3, 17) * 0.004                     # 从指尖以下 12 mm 到掌面
+
+
 def _finger_unseen(space: SeenSpace, top_z: float, R: np.ndarray, tip: np.ndarray, opening: np.ndarray) -> np.ndarray:
     """两根手指张开时要占的空间里，相机没看到过的比例（取较差的一根）。比物体还高的部分不算。"""
     x, y, d = _finger_samples()
@@ -147,6 +152,29 @@ class ObjectSolid:
         if self.space is not None and ok.any():
             out[ok] = _finger_unseen(self.space, self.board_z + self.top, R[ok], tip[ok], opening[ok])
         return out
+
+    def patch(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
+        """两指之间和周围的局部外形，给打分网络看：(N, 14, 33, 20) = 沿手指宽度 7 层 ×（物体表面以下多深、离板面多高），开合方向 33 格，深度 20 格。"""
+        x, y, d = np.meshgrid(PATCH_X, PATCH_Y, PATCH_D, indexing="ij")
+        local = np.column_stack([x.ravel(), y.ravel(), -d.ravel()]).astype(np.float32)
+        out = np.empty((len(R), 2 * len(PATCH_X), len(PATCH_Y), len(PATCH_D)), dtype=np.float32)
+        top, shape = self.height_map, np.array(self.height_map.shape)
+        for i in range(0, len(R), 256):
+            p = local @ R[i : i + 256].astype(np.float32).transpose(0, 2, 1) + tip[i : i + 256, None].astype(np.float32)
+            ij = np.floor((p[..., :2] - self.origin.astype(np.float32)) / self.cell).astype(np.int32)
+            on = np.all((ij >= 0) & (ij < shape), axis=-1)
+            ij = np.where(on[..., None], ij, 0)
+            h = np.where(on, top[ij[..., 0], ij[..., 1]], 0.0)
+            z = p[..., 2] - self.board_z
+            solid = np.where(h > 0.0, np.clip((h - z) / 0.008, -1.0, 1.0), -1.0)
+            out[i : i + 256] = np.stack([solid, np.clip(z / 0.020, -1.0, 1.0)], axis=1).reshape(len(p), -1, len(PATCH_Y), len(PATCH_D))
+        return out
+
+    def context(self, R: np.ndarray, tip: np.ndarray, opening: np.ndarray) -> np.ndarray:
+        """局部外形看不到的整体信息 (N, 7)：张开多宽、重心在夹爪里的位置、物体多高多大、手指离板面多高。"""
+        com = np.einsum("nij,ni->nj", R, self.com[None] - tip)
+        size = float(np.cbrt(max(1e-9, float(self.height_map.sum()) * self.cell**2)))
+        return np.column_stack([opening / 0.09, com / 0.04, np.full(len(R), self.top / 0.10), np.full(len(R), size / 0.05), (tip[:, 2] - self.board_z) / 0.05]).astype(np.float32)
 
     # ------------------------------------------------------------------
     def evaluate(self, R: np.ndarray, tip: np.ndarray, *, opening: np.ndarray | None = None, recentre: bool = True) -> Evaluated:

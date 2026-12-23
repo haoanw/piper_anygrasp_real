@@ -13,47 +13,41 @@ import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, ContextManager
 
 import numpy as np
 
 from .. import RUNS_DIR
-from ..cameras import save_snapshot
-from ..collision import CollisionChecker
 from ..config import load_bench_config
-from ..grasp import ContactGraspNetEstimator, GeometricGraspEstimator
-from ..kinematics import PiperKinematics
-from ..perception import perceive_scene
-from ..planner import PickToBasketPlanner, PlannedPickAndPlace
+from ..pipeline import Arm, Look, PickPipeline
+from ..planner import PlannedPickAndPlace
 from ..robot_left import OperatorStopped, RobotError, SafeLeftArm
-from ..visualize import render_overview
+from ..segment import SensingError
 from .arm_watcher import LeftArmWatcher
 from .camera_stream import LiveCameras
 
 HTML_PATH = Path(__file__).with_name("index.html")
+PLAN_VALID_S = 180.0        # 规划好的计划放久了就不能直接执行：东西可能被动过
 
 STEPS_TEMPLATE = [
-    ("capture", "双目采集"),
-    ("perceive", "木板与竹篮感知"),
-    ("grasp", "抓取位姿推理"),
-    ("plan", "8段避障规划"),
-    ("approach", "接近并抓取"),
-    ("lift", "抬起飞越提手"),
-    ("drop", "篮内安全投放"),
-    ("park", "返回停靠位"),
+    ("capture", "双目拍照"),
+    ("perceive", "找物体和竹篮"),
+    ("grasp", "选抓法"),
+    ("plan", "规划避障路线"),
+    ("approach", "接近并夹住"),
+    ("lift", "抬起、搬运"),
+    ("drop", "放进竹篮"),
+    ("park", "回到出发位置"),
 ]
 
 
 class GraspController:
-    """线程安全的抓取任务编排器：支持只读观测规划、单次执行、连续清空与随时急停。"""
+    """网页和抓取流程之间的一层：保证同时只跑一个任务，把进度、计划、日志交给网页。抓取本身都在 PickPipeline 里。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, cameras: Any = None, watcher: Any = None, open_arm: Callable[[int], ContextManager[Arm]] | None = None) -> None:
         self.cfg = load_bench_config()
-        self.kin = PiperKinematics(self.cfg.left_arm)
-        self.checker = CollisionChecker(self.cfg, self.kin)
-        self.planner = PickToBasketPlanner(self.cfg, self.kin, self.checker)
-        self.cameras = LiveCameras(self.cfg)
-        self.watcher = LeftArmWatcher(self.cfg.left_arm)
+        self.cameras = cameras if cameras is not None else LiveCameras(self.cfg)
+        self.watcher = watcher if watcher is not None else LeftArmWatcher(self.cfg.left_arm)
 
         self._lock = threading.Lock()
         self._busy = False
@@ -62,16 +56,27 @@ class GraspController:
         self._worker: threading.Thread | None = None
 
         self._steps: list[dict[str, str]] = [{"key": k, "name": n, "status": "idle"} for k, n in STEPS_TEMPLATE]
-        self._logs: collections.deque[str] = collections.deque(maxlen=160)
+        self._logs: collections.deque[str] = collections.deque(maxlen=240)
         self._last_error: str | None = None
-        self._last_plan: PlannedPickAndPlace | None = None
+        self._ready: tuple[Look, PlannedPickAndPlace, str, float] | None = None      # 等着执行的计划：(照片, 计划, 指定的物体, 规划时间)
         self._last_plan_summary: dict[str, Any] | None = None
         self._last_scene_info: dict[str, Any] | None = None
         self._last_overview: Path | None = None
         self._last_overview_ts: float = 0.0
         self._last_run_id: str = ""
         self._cycle_count: int = 0
-        self._log("系统已就绪。建议先点击「观测并规划（只读）」核验抓取位姿与竹篮提手避障图。")
+        self.pipe = PickPipeline(
+            self.cfg,
+            capture=lambda: self.cameras.capture_views(num_depth_frames=7, timeout_s=6.0),
+            read_pose=self._current_pose,
+            open_arm=open_arm or self._open_arm,
+            new_run_dir=self._new_run_dir,
+            log=self._log,
+            step=self._set_step,
+            publish=self._publish,
+            stopped=self._stop_event.is_set,
+        )
+        self._log("系统已就绪。建议先点「观测并规划（只读）」，看看找到的物体和选的抓法对不对。")
 
     def close(self) -> None:
         self._stop_event.set()
@@ -80,9 +85,45 @@ class GraspController:
         self.watcher.close()
         self.cameras.close()
 
+    # ---- 抓取流程要用的东西 ----
+    def _open_arm(self, speed_percent: int) -> SafeLeftArm:
+        return SafeLeftArm(
+            self.cfg.left_arm, moves=True, speed_percent=speed_percent, grip_force_n=float(self.cfg.safety["grip_force_n"]), stop_event=self._stop_event
+        )
+
+    def _current_pose(self) -> tuple[np.ndarray, float]:
+        got = self.watcher.current_q_model()
+        if got is not None:
+            return got
+        if self._mode != "planning":
+            raise RobotError("读不到左臂的关节角（CAN 没有反馈），不能动。请检查左臂电源和 CAN 连接")
+        self._log("警告：读不到左臂的关节角，按它停在停靠位来规划，结果只能看看，不能执行。")
+        return self.cfg.left_arm.park.copy(), float(self.cfg.safety["gripper_open_m"])
+
+    @staticmethod
+    def _new_run_dir() -> Path:
+        while True:
+            d = RUNS_DIR / time.strftime("web_%Y%m%d_%H%M%S")
+            if not d.exists():
+                d.mkdir(parents=True)
+                return d
+            time.sleep(0.2)
+
+    def _publish(self, **info: Any) -> None:
+        with self._lock:
+            if "scene_info" in info:
+                self._last_scene_info, self._last_plan_summary = info["scene_info"], None
+            if "run_id" in info:
+                self._last_run_id = info["run_id"]
+            if "plan_summary" in info:
+                self._last_plan_summary = info["plan_summary"]
+            if "overview" in info:
+                self._last_overview, self._last_overview_ts = info["overview"], time.time()
+            if "placed" in info:
+                self._cycle_count += 1
+
     def _log(self, msg: str) -> None:
-        ts = time.strftime("%H:%M:%S")
-        line = f"[{ts}] {msg}"
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         print(line, flush=True)
         with self._lock:
             self._logs.append(line)
@@ -93,36 +134,31 @@ class GraspController:
                 s["status"] = "idle"
 
     def _set_step(self, key: str, status: str) -> None:
+        if key == "capture" and status == "running":        # 每次重新拍照就是新的一轮
+            self._reset_steps()
         with self._lock:
             for s in self._steps:
                 if s["key"] == key:
                     s["status"] = status
-                    break
 
-    def _current_pose(self) -> tuple[np.ndarray, float]:
-        got = self.watcher.current_q_model()
-        if got is not None:
-            return got
-        self._log("警告：CAN 暂未读到实时关节角，回退使用标定停靠位 park_rad。")
-        return self.cfg.left_arm.park.copy(), float(self.cfg.safety["gripper_open_m"])
-
+    # ---- 给网页看的状态 ----
     def state(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "busy": self._busy,
                 "mode": self._mode,
-                "stopping": self._stop_event.is_set(),
+                "stopping": self._stop_event.is_set() and self._busy,
                 "cameras": self.cameras.status(),
                 "arm": self.watcher.snapshot(),
                 "steps": [dict(s) for s in self._steps],
-                "has_ready_plan": self._last_plan is not None,
+                "has_ready_plan": self._ready is not None and time.monotonic() - self._ready[3] < PLAN_VALID_S,
                 "plan_summary": self._last_plan_summary,
                 "scene_info": self._last_scene_info,
                 "overview_url": f"/api/overview?t={int(self._last_overview_ts * 1000)}" if self._last_overview else None,
                 "run_id": self._last_run_id,
                 "cycle_count": self._cycle_count,
                 "error": self._last_error,
-                "logs": list(self._logs)[-80:],
+                "logs": list(self._logs)[-120:],
                 "history": self._list_history(),
             }
 
@@ -143,11 +179,12 @@ class GraspController:
         with self._lock:
             return self._last_overview if (self._last_overview and self._last_overview.exists()) else None
 
+    # ---- 任务 ----
     def stop(self) -> None:
         self._stop_event.set()
         self._log("🛑 收到急停/停止指令！正在立即中断任务并锁定左臂当前位置...")
 
-    def _start_job(self, mode: str, target, *args) -> tuple[bool, str]:
+    def _start_job(self, mode: str, target: Callable[[], None]) -> tuple[bool, str]:
         with self._lock:
             if self._busy:
                 return False, f"当前正在执行 [{self._mode}]，请先等待完成或点击急停。"
@@ -157,23 +194,25 @@ class GraspController:
             self._stop_event.clear()
 
         def _runner() -> None:
+            error = None
             try:
-                target(*args)
+                target()
             except OperatorStopped as exc:
-                self._log(f"🛑 已安全停止：{exc}")
-                with self._lock:
-                    self._last_error = str(exc)
+                error = str(exc)
+                self._log(f"🛑 已安全停止：{exc}。要继续的话先点「回停靠位」。")
+            except SensingError as exc:
+                error = str(exc)
+                self._log(f"⚠️ 照片不可靠：{exc}")
             except RobotError as exc:
-                self._log(f"⚠️ 硬件安全拦截：{exc}")
-                with self._lock:
-                    self._last_error = str(exc)
+                error = str(exc)
+                self._log(f"⚠️ 左臂停下了：{exc}")
             except Exception as exc:
+                error = str(exc)
                 self._log(f"❌ 运行出错：{exc}")
                 traceback.print_exc()
-                with self._lock:
-                    self._last_error = str(exc)
             finally:
                 with self._lock:
+                    self._last_error = error
                     self._busy = False
                     self._mode = "idle"
 
@@ -181,216 +220,55 @@ class GraspController:
         self._worker.start()
         return True, "ok"
 
-    # ---- 核心步骤：观测与规划（严格只读）----
-    def _do_plan(self, prompt: str, use_sam: bool) -> PlannedPickAndPlace | None:
-        self._reset_steps()
-        run_id = time.strftime("web_%Y%m%d_%H%M%S")
-        run_dir = RUNS_DIR / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        self._set_step("capture", "running")
-        self._log("正在从 cam_high + cam_low 采集对齐 RGB-D（7 帧中值降噪）...")
-        q_cur, w_cur = self._current_pose()
-        views = self.cameras.capture_views(num_depth_frames=7, timeout_s=6.0)
-        save_snapshot(views, run_dir / "snapshot")
-        self._set_step("capture", "done")
-
-        if self._stop_event.is_set():
-            raise OperatorStopped("规划在采集后被取消")
-
-        self._set_step("perceive", "running")
-        t0 = time.monotonic()
-        scene = perceive_scene(self.cfg, views, self.checker, q_cur, w_cur, prompt=prompt, use_sam=use_sam)
-        scene_info = {
-            "num_objects": len(scene.objects),
-            "objects": [
-                {
-                    "id": o.object_id,
-                    "label": o.label,
-                    "height_cm": round(o.height_m * 100.0, 1),
-                    "centroid_m": [round(float(v), 3) for v in o.centroid_left],
-                }
-                for o in scene.objects
-            ],
-            "basket_rim_cm": round(scene.basket.rim_z_m * 100.0, 1),
-            "basket_handle_cm": round(scene.basket.handle_max_z_m * 100.0, 1),
-            "drop_xy_m": [round(float(v), 3) for v in scene.basket.drop_xy_m],
-            "drop_z_cm": round(scene.basket.drop_z_m * 100.0, 1),
-            "transit_z_cm": round(scene.basket.transit_z_m * 100.0, 1),
-        }
-        self._log(
-            f"感知完成（{time.monotonic() - t0:.2f}s）：黄色木板内发现 {len(scene.objects)} 个物体；"
-            f"竹篮篮沿 {scene_info['basket_rim_cm']}cm，拱形提手最高 {scene_info['basket_handle_cm']}cm。"
-        )
-        self._set_step("perceive", "done")
-
-        if scene.selected is None:
-            ov = render_overview(self.cfg, views, scene, [], None, run_dir / "overview.png")
-            with self._lock:
-                self._last_plan = None
-                self._last_plan_summary = None
-                self._last_scene_info = scene_info
-                self._last_overview = ov
-                self._last_overview_ts = time.time()
-                self._last_run_id = run_id
-            self._log("黄色木板内当前没有检测到可抓取物体。")
-            return None
-
-        if self._stop_event.is_set():
-            raise OperatorStopped("规划在感知后被取消")
-
-        self._set_step("grasp", "running")
-        t1 = time.monotonic()
-        cgn = ContactGraspNetEstimator(forward_passes=4)
-        cands = cgn.propose(self.cfg, views, scene.selected, scene.scene_points_left)
-        geo = GeometricGraspEstimator().propose(self.cfg, scene.selected)
-        all_cands = cands + geo
-        self._log(f"Contact-GraspNet 生成 {len(cands)} 个 6-DoF 抓取候选，几何兜底 {len(geo)} 个（{time.monotonic() - t1:.2f}s）。")
-        self._set_step("grasp", "done")
-
-        self._set_step("plan", "running")
-        t2 = time.monotonic()
-        plan, stats = self.planner.plan(scene, all_cands, q_cur, w_cur)
-        ov = render_overview(self.cfg, views, scene, all_cands, plan, run_dir / "overview.png")
-
-        summary = plan.to_summary() if plan is not None else None
-        if summary is not None:
-            summary["stats"] = stats
-            (run_dir / "plan_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-        with self._lock:
-            self._last_plan = plan
-            self._last_plan_summary = summary
-            self._last_scene_info = scene_info
-            self._last_overview = ov
-            self._last_overview_ts = time.time()
-            self._last_run_id = run_id
-
-        if plan is None:
-            self._set_step("plan", "error")
-            self._log(f"❌ 规划失败（{time.monotonic() - t2:.2f}s）：未找到同时满足 IK 与避障的轨迹，统计={stats}")
-            return None
-
-        self._set_step("plan", "done")
-        self._log(
-            f"✅ 规划通过（{time.monotonic() - t2:.2f}s）| {plan.candidate.source} 抓宽={plan.candidate.width_m*1000:.1f}mm "
-            f"| IK误差={plan.ik_pos_err_mm:.2f}mm | 最小障碍间隙={plan.min_obs_clearance_mm:.1f}mm"
-        )
-        return plan
-
-    # ---- 真机执行已验证计划 ----
-    def _do_execute_plan(self, plan: PlannedPickAndPlace, speed_percent: int) -> bool:
-        speed_percent = int(np.clip(speed_percent, 15, 50))
-        speed_rad_s = float(np.clip(speed_percent / 50.0 * 0.55, 0.18, 0.65))
-        wp = plan.waypoints
-
-        with SafeLeftArm(
-            self.cfg.left_arm,
-            moves=True,
-            speed_percent=speed_percent,
-            grip_force_n=float(self.cfg.safety["grip_force_n"]),
-            stop_event=self._stop_event,
-        ) as arm:
-            # 确认左臂当前位置与规划起点一致（防止人手推过手臂后盲跑）
-            q_now, _ = arm.read()
-            if float(np.max(np.abs(q_now - wp["start"]))) > 0.12:
-                raise RobotError("左臂位置已相对规划时发生变化，请先重新点击「观测并规划」")
-
-            self._set_step("approach", "running")
-            self._log(f"[真机] 张开夹爪至 {plan.open_width_m*1000:.0f}mm，移至木板上方与预抓位（速度 {speed_percent}%）...")
-            arm.set_gripper(plan.open_width_m, wait_s=0.65)
-            arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed_rad_s, label="transit_pick")
-            arm.move_to(wp["pregrasp"], max_joint_speed_rad_s=speed_rad_s * 0.85, label="pregrasp")
-            self._log("[真机] 缓慢接近抓取点并闭合夹爪...")
-            arm.move_path(plan.approach_path or [wp["grasp"]], max_joint_speed_rad_s=speed_rad_s * 0.55, label="approach_grasp")
-            held_w = arm.adaptive_pinch(plan.open_width_m, min_width_m=0.001)
-            self._log(f"[真机] 夹爪闭合实测开度 = {held_w*1000:.1f} mm")
-            if held_w < float(self.cfg.safety["min_held_width_m"]):
-                self._set_step("approach", "error")
-                self._log("⚠️ 实测夹爪开度过小，可能未夹到物体，安全张开并返回停靠位。")
-                arm.set_gripper(float(self.cfg.safety["gripper_open_m"]), wait_s=0.6)
-                arm.move_to(wp["pregrasp"], max_joint_speed_rad_s=speed_rad_s * 0.7, label="abort_pre")
-                arm.move_to(wp["park"], max_joint_speed_rad_s=speed_rad_s * 0.8, label="abort_park")
-                return False
-            self._set_step("approach", "done")
-
-            self._set_step("lift", "running")
-            self._log("[真机] 垂直抬起物体并飞越竹篮拱形提手...")
-            arm.move_path(plan.lift_path or [wp["lift"]], max_joint_speed_rad_s=speed_rad_s * 0.65, label="lift_object")
-            arm.move_to(wp["above_basket"], max_joint_speed_rad_s=speed_rad_s * 0.75, label="above_basket")
-            self._set_step("lift", "done")
-
-            self._set_step("drop", "running")
-            self._log(f"[真机] 下降至篮内安全投放点（z={plan.drop_xyz_m[2]*100:.1f}cm）并松开夹爪...")
-            arm.move_to(wp["drop"], max_joint_speed_rad_s=speed_rad_s * 0.60, label="drop")
-            arm.set_gripper(float(self.cfg.safety["gripper_open_m"]), wait_s=0.75)
-            self._set_step("drop", "done")
-
-            self._set_step("park", "running")
-            self._log("[真机] 撤离竹篮并返回左臂停靠位...")
-            arm.move_to(wp["retreat_basket"], max_joint_speed_rad_s=speed_rad_s * 0.75, label="retreat_basket")
-            arm.move_to(wp["park"], max_joint_speed_rad_s=speed_rad_s * 0.85, label="park")
-            self._set_step("park", "done")
-
-        with self._lock:
-            self._last_plan = None  # 执行完清空旧计划，防止误重复执行旧位姿
-            self._cycle_count += 1
-        self._log("🎉 本轮抓取并投放到右边竹篮已安全完成！")
-        return True
-
     def start_plan(self, prompt: str, use_sam: bool) -> tuple[bool, str]:
-        return self._start_job("planning", self._do_plan, prompt, use_sam)
+        """只拍照、识别、规划，不动手臂。"""
+        def job() -> None:
+            self._ready = None
+            look = self.pipe.look(prompt, use_sam)
+            plan, why = self.pipe.choose(look, prompt=prompt)
+            for w in why:
+                self._log(f"没选：{w}")
+            if plan is None:
+                self._log("木板上没有能抓的物体。" if not why else "这些物体都抓不了，原因见上。")
+            elif self.watcher.current_q_model() is not None:
+                self._ready = (look, plan, prompt, time.monotonic())
+                self._log("✅ 规划通过。看过右侧的图没问题，就可以点「执行」。")
+
+        return self._start_job("planning", job)
 
     def start_execute(self, prompt: str, use_sam: bool, speed: int, replan: bool = False) -> tuple[bool, str]:
-        def _job() -> None:
-            with self._lock:
-                plan = None if replan else self._last_plan
-            if plan is None:
-                plan = self._do_plan(prompt, use_sam)
-            if plan is None:
-                return
-            self._do_execute_plan(plan, speed)
+        """抓走一个物体。规划好的计划还新鲜就直接用它，否则重新拍照。没抓到会换抓法再试，最多三次。"""
+        def job() -> None:
+            ready, self._ready = self._ready, None
+            first = None
+            if ready is not None and not replan and ready[2] == prompt:
+                if time.monotonic() - ready[3] < PLAN_VALID_S:
+                    first = ready[:2]
+                else:
+                    self._log("上次的规划放太久了，重新拍照。")
+            self.pipe.run(prompt=prompt, use_sam=use_sam, speed_percent=speed, only_one=True, first=first)
 
-        return self._start_job("executing", _job)
+        return self._start_job("executing", job)
 
-    def start_loop(self, prompt: str, use_sam: bool, speed: int, max_cycles: int = 12) -> tuple[bool, str]:
-        def _job() -> None:
-            self._log(f"🔁 启动连续清空模式（最多 {max_cycles} 轮，速度 {speed}%）...")
-            for i in range(1, max_cycles + 1):
-                if self._stop_event.is_set():
-                    raise OperatorStopped("连续清空已停止")
-                self._log(f"--- 连续抓取第 {i}/{max_cycles} 轮 ---")
-                plan = self._do_plan(prompt, use_sam)
-                if plan is None:
-                    self._log("连续清空结束：黄色木板已无剩余可抓物体或规划无解。")
-                    break
-                ok = self._do_execute_plan(plan, speed)
-                if not ok:
-                    self._log("本轮未抓稳，暂停连续清空以便人工检查。")
-                    break
-                time.sleep(0.8)
+    def start_loop(self, prompt: str, use_sam: bool, speed: int, max_cycles: int = 30) -> tuple[bool, str]:
+        def job() -> None:
+            self._ready = None
+            self._log(f"🔁 开始清空木板（最多抓 {max_cycles} 次，速度 {speed}%）。")
+            self.pipe.run(prompt=prompt, use_sam=use_sam, speed_percent=speed, max_attempts=max_cycles)
 
-        return self._start_job("looping", _job)
+        return self._start_job("looping", job)
 
     def start_park(self, speed: int) -> tuple[bool, str]:
-        def _job() -> None:
+        def job() -> None:
+            self._ready = None
             self._reset_steps()
             self._set_step("park", "running")
-            speed_rad_s = float(np.clip(speed / 50.0 * 0.50, 0.18, 0.55))
-            self._log(f"[真机] 正在将左臂安全移回停靠位并张开夹爪（速度 {speed}%）...")
-            with SafeLeftArm(
-                self.cfg.left_arm,
-                moves=True,
-                speed_percent=speed,
-                grip_force_n=float(self.cfg.safety["grip_force_n"]),
-                stop_event=self._stop_event,
-            ) as arm:
-                arm.set_gripper(float(self.cfg.safety["gripper_open_m"]), wait_s=0.6)
-                arm.move_to(self.cfg.left_arm.park, max_joint_speed_rad_s=speed_rad_s, label="park")
+            self._log(f"左臂回停靠位（速度 {speed}%）...")
+            self.pipe.park(speed)
             self._set_step("park", "done")
             self._log("✅ 左臂已回到停靠位。")
 
-        return self._start_job("parking", _job)
+        return self._start_job("parking", job)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -476,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         prompt = str(body.get("prompt", "") or "").strip()
         use_sam = bool(body.get("use_sam", True))
-        speed = int(body.get("speed", 25))
+        speed = int(np.clip(int(body.get("speed", 25)), 15, 50))
 
         if path == "/api/stop":
             self.ctrl.stop()
@@ -489,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = self.ctrl.start_execute(prompt, use_sam, speed, replan=replan)
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/loop":
-            max_cycles = int(body.get("max_cycles", 12))
+            max_cycles = int(body.get("max_cycles", 30))
             ok, msg = self.ctrl.start_loop(prompt, use_sam, speed, max_cycles=max_cycles)
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/park":

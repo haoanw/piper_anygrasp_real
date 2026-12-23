@@ -13,7 +13,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +94,7 @@ class Bench:
             bg = self.bg_arm if np.abs(arm.q - cfg.left_arm.park).max() < 0.08 else self.bg_clear
             views, masks = K.render_views(cfg, bg, on, base, rng)
             if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
-                grow = [(cv2.dilate if rng.random() < 0.5 else cv2.erode)(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(rng.integers(0, 3))) > 0 for m in masks]
+                grow = K.jitter_masks(masks, rng)
                 P.sam_board_masks = lambda *a, **k: [m for m in grow if m.sum() >= 50]
             return {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
