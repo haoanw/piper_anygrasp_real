@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PiPER 左臂任意抓取控制台 · AnyGrasp Real</title>
+  <style>
+    :root {
+      --bg: #0f1218;
+      --panel: #171c26;
+      --panel2: #1e2533;
+      --border: #2a3346;
+      --text: #e8edf6;
+      --muted: #8f9bb3;
+      --green: #22c55e;
+      --yellow: #f59e0b;
+      --blue: #3b82f6;
+      --red: #ef4444;
+      --cyan: #06b6d4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 20px; background: rgba(15, 18, 24, 0.94); border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.ok { color: #86efac; border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.12); }
+    .badge.warn { color: #fde68a; border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.14); }
+    .badge.err { color: #fca5a5; border-color: rgba(239,68,68,0.55); background: rgba(239,68,68,0.16); }
+    .badge.busy { color: #93c5fd; border-color: rgba(59,130,246,0.55); background: rgba(59,130,246,0.18); }
+
+    .btn-estop {
+      background: linear-gradient(135deg, #dc2626, #991b1b);
+      color: #fff; border: 2px solid #fca5a5; border-radius: 10px;
+      padding: 10px 22px; font-size: 15px; font-weight: 800; cursor: pointer;
+      box-shadow: 0 0 18px rgba(239, 68, 68, 0.45); transition: transform .08s, filter .12s;
+    }
+    .btn-estop:hover { filter: brightness(1.12); transform: scale(1.02); }
+    .btn-estop:active { transform: scale(0.97); }
+
+    main {
+      display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px;
+      padding: 16px 20px 28px; max-width: 1760px; margin: 0 auto;
+    }
+    @media (max-width: 1180px) { main { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .card-head h2 { margin: 0; font-size: 15px; font-weight: 700; color: #dbe5f5; }
+
+    .cams { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    @media (max-width: 720px) { .cams { grid-template-columns: 1fr; } }
+    .cam-box {
+      position: relative; background: #090b10; border: 1px solid var(--border);
+      border-radius: 10px; overflow: hidden; aspect-ratio: 4/3;
+    }
+    .cam-box img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .cam-tag {
+      position: absolute; left: 8px; top: 8px; padding: 3px 8px; border-radius: 6px;
+      font-size: 12px; font-weight: 600; background: rgba(0,0,0,0.68); color: #fff;
+    }
+    .cam-err {
+      position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+      padding: 16px; text-align: center; color: #fca5a5; font-size: 13px; background: rgba(15,18,24,0.88);
+    }
+
+    .joints-grid {
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px;
+    }
+    .j-cell {
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 6px; text-align: center;
+    }
+    .j-cell .lbl { font-size: 11px; color: var(--muted); }
+    .j-cell .val { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+    .controls-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input[type="text"] {
+      flex: 1; min-width: 180px; background: var(--panel2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-size: 14px;
+    }
+    input[type="text"]:focus { outline: none; border-color: var(--cyan); }
+    .slider-wrap {
+      display: flex; align-items: center; gap: 8px; background: var(--panel2);
+      border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; font-size: 13px;
+    }
+    label.chk {
+      display: flex; align-items: center; gap: 6px; font-size: 13px; color: #cbd5e1;
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; cursor: pointer;
+    }
+
+    .btn-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    button.act {
+      border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+      font-size: 14px; font-weight: 700; cursor: pointer; color: #fff;
+      transition: filter .12s, opacity .12s, transform .08s;
+    }
+    button.act:disabled { opacity: 0.42; cursor: not-allowed; }
+    button.act:not(:disabled):hover { filter: brightness(1.1); }
+    button.act:not(:disabled):active { transform: scale(0.985); }
+    .btn-plan { background: linear-gradient(135deg, #0284c7, #1d4ed8); border-color: #60a5fa; }
+    .btn-exec { background: linear-gradient(135deg, #16a34a, #15803d); border-color: #4ade80; }
+    .btn-loop { background: linear-gradient(135deg, #d97706, #b45309); border-color: #fbbf24; }
+    .btn-park { background: #263044; border-color: #475569; }
+
+    .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .step {
+      padding: 6px 8px; border-radius: 8px; font-size: 12px; text-align: center; font-weight: 600;
+      background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .step.running { color: #fff; background: rgba(59,130,246,0.28); border-color: var(--blue); }
+    .step.done { color: #86efac; background: rgba(34,197,94,0.16); border-color: rgba(34,197,94,0.5); }
+    .step.error { color: #fca5a5; background: rgba(239,68,68,0.20); border-color: var(--red); }
+
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .m-card {
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+    }
+    .m-card .k { font-size: 11px; color: var(--muted); }
+    .m-card .v { font-size: 14px; font-weight: 700; margin-top: 2px; color: #f1f5f9; }
+
+    .overview-box {
+      background: #090b10; border: 1px solid var(--border); border-radius: 10px;
+      min-height: 260px; display: flex; align-items: center; justify-content: center; overflow: hidden;
+    }
+    .overview-box img { width: 100%; height: auto; display: block; cursor: zoom-in; }
+    .overview-empty { color: var(--muted); font-size: 13px; padding: 36px; text-align: center; }
+
+    .log-box {
+      background: #0b0e14; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; height: 190px; overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+      color: #cbd5e1; white-space: pre-wrap;
+    }
+
+    .err-banner {
+      display: none; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      background: rgba(239,68,68,0.16); border: 1px solid rgba(239,68,68,0.5); color: #fecaca;
+    }
+    select {
+      background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 4px 8px; font-size: 12px;
+    }
+
+    /* Fullscreen Lightbox */
+    #lightbox {
+      display: none; position: fixed; inset: 0; z-index: 99; background: rgba(0,0,0,0.9);
+      align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
+    }
+    #lightbox img { max-width: 96vw; max-height: 94vh; border-radius: 8px; border: 1px solid #475569; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>🦾 PiPER 左臂任意抓取控制台</h1>
+      <div class="badges">
+        <span id="b-mode" class="badge">空闲</span>
+        <span id="b-arm" class="badge">左臂 CAN 检测中</span>
+        <span id="b-cam-h" class="badge">cam_high</span>
+        <span id="b-cam-l" class="badge">cam_low</span>
+        <span id="b-cycles" class="badge">已完成 0 次</span>
+      </div>
+    </div>
+    <button class="btn-estop" onclick="emergencyStop()">🛑 急停 / 立即停止</button>
+  </header>
+
+  <main>
+    <!-- 左栏：实时双目视频 + 机械臂遥测 + 控制台日志 -->
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <section class="card">
+        <div class="card-head">
+          <h2>实时双目相机（黄色木板 + 右边竹篮）</h2>
+          <label class="chk" style="padding:4px 8px;font-size:12px;">
+            <input type="checkbox" id="chk-roi" checked onchange="toggleRoi()" /> 显示木板抓取框
+          </label>
+        </div>
+        <div class="cams">
+          <div class="cam-box">
+            <img id="img-high" src="/stream/cam_high?roi=1" alt="cam_high" />
+            <div class="cam-tag">cam_high · 俯视工作区</div>
+            <div id="err-high" class="cam-err"></div>
+          </div>
+          <div class="cam-box">
+            <img id="img-low" src="/stream/cam_low" alt="cam_low" />
+            <div class="cam-tag">cam_low · 侧视深度补全</div>
+            <div id="err-low" class="cam-err"></div>
+          </div>
+        </div>
+        <div class="joints-grid" id="joints-grid">
+          <div class="j-cell"><div class="lbl">J1</div><div class="val" id="j0">--</div></div>
+          <div class="j-cell"><div class="lbl">J2</div><div class="val" id="j1">--</div></div>
+          <div class="j-cell"><div class="lbl">J3</div><div class="val" id="j2">--</div></div>
+          <div class="j-cell"><div class="lbl">J4</div><div class="val" id="j3">--</div></div>
+          <div class="j-cell"><div class="lbl">J5</div><div class="val" id="j4">--</div></div>
+          <div class="j-cell"><div class="lbl">J6</div><div class="val" id="j5">--</div></div>
+          <div class="j-cell"><div class="lbl">夹爪开度</div><div class="val" id="jg">--</div></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>操作控制（黄色木板任意物体 → 右边竹篮）</h2>
+          <span style="font-size:12px;color:var(--muted);">模型：Contact-GraspNet + SAM</span>
+        </div>
+
+        <div id="err-banner" class="err-banner"></div>
+
+        <div class="controls-row">
+          <input type="text" id="inp-prompt" placeholder="留空 = 自动抓取黄色木板上任意物体（也可输入英文如 milk carton / cup）" />
+          <div class="slider-wrap">
+            <span>速度</span>
+            <input type="range" id="inp-speed" min="15" max="50" step="5" value="25" oninput="document.getElementById('lbl-speed').textContent=this.value+'%'" />
+            <strong id="lbl-speed">25%</strong>
+          </div>
+          <label class="chk">
+            <input type="checkbox" id="chk-sam" checked /> SAM 精修
+          </label>
+        </div>
+
+        <div class="btn-grid">
+          <button id="btn-plan" class="act btn-plan" onclick="doPlan()">🔍 1. 观测并规划（只读不动臂）</button>
+          <button id="btn-exec" class="act btn-exec" onclick="doExecute()">▶️ 2. 真机执行本次抓取</button>
+          <button id="btn-loop" class="act btn-loop" onclick="doLoop()">🔁 连续清空黄色木板</button>
+          <button id="btn-park" class="act btn-park" onclick="doPark()">🏠 左臂回停靠位</button>
+        </div>
+
+        <div class="steps" id="steps-box"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>实时运行日志</h2>
+        </div>
+        <div class="log-box" id="log-box">连接中...</div>
+      </section>
+    </div>
+
+    <!-- 右栏：感知/规划关键指标 + 2x2 高清避障诊断图 -->
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <section class="card">
+        <div class="card-head">
+          <h2>感知与避障规划指标</h2>
+          <select id="sel-history" onchange="viewHistory(this.value)">
+            <option value="">当前最新诊断图</option>
+          </select>
+        </div>
+        <div class="metrics">
+          <div class="m-card"><div class="k">木板检测物体</div><div class="v" id="m-obj">--</div></div>
+          <div class="m-card"><div class="k">抓取来源 / 得分</div><div class="v" id="m-src">--</div></div>
+          <div class="m-card"><div class="k">抓取宽度 / IK 误差</div><div class="v" id="m-ik">--</div></div>
+          <div class="m-card"><div class="k">竹篮篮沿 / 提手高度</div><div class="v" id="m-basket">--</div></div>
+          <div class="m-card"><div class="k">推荐投放坐标 (m)</div><div class="v" id="m-drop">--</div></div>
+          <div class="m-card"><div class="k">全程最小障碍间隙</div><div class="v" id="m-clr">--</div></div>
+        </div>
+        <div class="overview-box" id="overview-box">
+          <div class="overview-empty">点击左侧「🔍 1. 观测并规划（只读不动臂）」后，这里会显示木板分割、6-DoF 夹爪位姿与竹篮拱形提手 3D 避障剖面图。</div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="lightbox" onclick="this.style.display='none'">
+    <img id="lightbox-img" src="" alt="zoom" />
+  </div>
+
+  <script>
+    let lastOverviewUrl = "";
+    let manualHistoryUrl = "";
+    let lastState = null;
+
+    function toggleRoi() {
+      const on = document.getElementById("chk-roi").checked ? "1" : "0";
+      document.getElementById("img-high").src = `/stream/cam_high?roi=${on}&t=${Date.now()}`;
+    }
+
+    function openZoom(url) {
+      document.getElementById("lightbox-img").src = url;
+      document.getElementById("lightbox").style.display = "flex";
+    }
+
+    function viewHistory(url) {
+      manualHistoryUrl = url;
+      if (url) renderOverviewImg(url);
+      else if (lastOverviewUrl) renderOverviewImg(lastOverviewUrl);
+    }
+
+    function renderOverviewImg(url) {
+      const box = document.getElementById("overview-box");
+      box.innerHTML = `<img src="${url}" alt="overview" onclick="openZoom('${url}')" title="点击放大查看" />`;
+    }
+
+    async function postJson(url, payload = {}) {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok && data.message) alert(data.message);
+      return data;
+    }
+
+    function currentParams() {
+      return {
+        prompt: document.getElementById("inp-prompt").value.trim(),
+        speed: parseInt(document.getElementById("inp-speed").value, 10),
+        use_sam: document.getElementById("chk-sam").checked,
+      };
+    }
+
+    async function doPlan() {
+      manualHistoryUrl = "";
+      document.getElementById("sel-history").value = "";
+      await postJson("/api/plan", currentParams());
+    }
+
+    async function doExecute() {
+      const p = currentParams();
+      const hasPlan = lastState && lastState.has_ready_plan;
+      const tip = hasPlan
+        ? `即将以 ${p.speed}% 速度驱动 PiPER 左臂执行右侧已核验的抓放轨迹！`
+        : `当前尚未规划，将先自动拍照规划，通过后立即以 ${p.speed}% 速度驱动 PiPER 左臂执行！`;
+      if (!confirm(`⚠️ 真机运动确认\n\n${tip}\n\n请确认人员已远离机械臂且急停在手边，是否继续？`)) return;
+      manualHistoryUrl = "";
+      await postJson("/api/execute", { ...p, replan: false });
+    }
+
+    async function doLoop() {
+      const p = currentParams();
+      if (!confirm(`⚠️ 连续清空模式确认\n\n将以 ${p.speed}% 速度循环抓取黄色木板内所有物体并投放到右边竹篮，直到木板清空。\n随时可点击右上角红色「急停」中断！是否开始？`)) return;
+      manualHistoryUrl = "";
+      await postJson("/api/loop", { ...p, max_cycles: 12 });
+    }
+
+    async function doPark() {
+      const p = currentParams();
+      if (!confirm(`确认以 ${p.speed}% 速度将左臂移回停靠位并张开夹爪？`)) return;
+      await postJson("/api/park", { speed: p.speed });
+    }
+
+    async function emergencyStop() {
+      await postJson("/api/stop", {});
+    }
+
+    function setBadge(id, text, cls) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = "badge " + (cls || "");
+    }
+
+    async function poll() {
+      try {
+        const r = await fetch("/api/state");
+        const s = await r.json();
+        lastState = s;
+
+        const modeMap = { idle: "空闲", planning: "规划中(只读)", executing: "真机执行中", looping: "连续清空中", parking: "回停靠位中" };
+        setBadge("b-mode", s.stopping ? "正在急停..." : (modeMap[s.mode] || s.mode), s.stopping ? "err" : (s.busy ? "busy" : "ok"));
+        setBadge("b-cycles", `已完成 ${s.cycle_count} 次`, s.cycle_count > 0 ? "ok" : "");
+
+        // 相机状态
+        for (const [k, bid, eid] of [["cam_high", "b-cam-h", "err-high"], ["cam_low", "b-cam-l", "err-low"]]) {
+          const c = s.cameras[k];
+          setBadge(bid, c.open ? `${k}: 在线` : `${k}: 离线`, c.open ? "ok" : "err");
+          const ebox = document.getElementById(eid);
+          if (!c.open) {
+            ebox.style.display = "flex";
+            ebox.textContent = `${k} 未就绪：${c.error || "请检查是否被其他程序占用"}`;
+          } else {
+            ebox.style.display = "none";
+          }
+        }
+
+        // 左臂 CAN 状态
+        const a = s.arm;
+        if (!a.seen) {
+          setBadge("b-arm", "左臂 CAN 离线", "err");
+        } else if (a.arm_status === 0 && a.ctrl_mode === 1) {
+          setBadge("b-arm", `左臂就绪 (${a.parked ? "已停靠" : "工作位"})`, "ok");
+        } else {
+          setBadge("b-arm", `左臂: ${a.ctrl_text}/${a.status_text}`, "warn");
+        }
+        if (a.joints_deg) {
+          a.joints_deg.forEach((v, i) => { document.getElementById(`j${i}`).textContent = `${v.toFixed(1)}°`; });
+        }
+        document.getElementById("jg").textContent = a.gripper_mm !== null ? `${a.gripper_mm.toFixed(1)}mm` : "--";
+
+        // 按钮状态
+        for (const id of ["btn-plan", "btn-exec", "btn-loop", "btn-park"]) {
+          document.getElementById(id).disabled = s.busy;
+        }
+        document.getElementById("btn-exec").textContent = s.has_ready_plan
+          ? "▶️ 2. 执行已核验抓取计划"
+          : "▶️ 2. 规划并执行单次抓取";
+
+        // 错误提示条
+        const eb = document.getElementById("err-banner");
+        if (s.error) { eb.style.display = "block"; eb.textContent = s.error; }
+        else { eb.style.display = "none"; }
+
+        // 步骤状态
+        document.getElementById("steps-box").innerHTML = s.steps.map(st =>
+          `<div class="step ${st.status}">${st.name}</div>`
+        ).join("");
+
+        // 感知与规划指标
+        const sc = s.scene_info;
+        const pl = s.plan_summary;
+        document.getElementById("m-obj").textContent = sc ? `${sc.num_objects} 个` + (pl ? ` (${pl.object_height_mm}mm高)` : "") : "--";
+        document.getElementById("m-src").textContent = pl ? `${pl.grasp_source} (${pl.grasp_score})` : "--";
+        document.getElementById("m-ik").textContent = pl ? `${pl.grasp_width_mm}mm / ${pl.ik_pos_err_mm}mm` : "--";
+        document.getElementById("m-basket").textContent = sc ? `沿 ${sc.basket_rim_cm}cm / 提手 ${sc.basket_handle_cm}cm` : "--";
+        document.getElementById("m-drop").textContent = pl
+          ? `(${pl.drop_xyz_left_m[0]}, ${pl.drop_xyz_left_m[1]}, ${pl.drop_xyz_left_m[2]})`
+          : (sc ? `(${sc.drop_xy_m[0]}, ${sc.drop_xy_m[1]}, ${(sc.drop_z_cm/100).toFixed(2)})` : "--");
+        document.getElementById("m-clr").textContent = pl ? `${pl.min_obs_clearance_mm} mm` : "--";
+
+        // 诊断图更新
+        if (s.overview_url && s.overview_url !== lastOverviewUrl) {
+          lastOverviewUrl = s.overview_url;
+          if (!manualHistoryUrl) renderOverviewImg(lastOverviewUrl);
+        }
+
+        // 历史下拉框
+        const sel = document.getElementById("sel-history");
+        const curVal = sel.value;
+        const opts = ['<option value="">当前最新诊断图</option>'].concat(
+          (s.history || []).map(h => `<option value="${h.url}">${h.id}</option>`)
+        ).join("");
+        if (sel.innerHTML !== opts) {
+          sel.innerHTML = opts;
+          sel.value = curVal;
+        }
+
+        // 日志
+        const lb = document.getElementById("log-box");
+        const newText = (s.logs || []).join("\n");
+        if (lb.textContent !== newText) {
+          lb.textContent = newText;
+          lb.scrollTop = lb.scrollHeight;
+        }
+      } catch (e) {
+        setBadge("b-mode", "服务断开", "err");
+      }
+    }
+
+    poll();
+    setInterval(poll, 700);
+  </script>
+</body>
+</html>

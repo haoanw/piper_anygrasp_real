@@ -1,0 +1,81 @@
+{
+  "about": "左臂黄色木板（木托盘）抓取区域与右边竹篮投放区域配置，全部基于 left_base 坐标系（x 向前、y 向左、z 向上，单位：米）。",
+  "board": {
+    "surface_z_m": 0.015,
+    "x_range_m": [
+      0.145,
+      0.445
+    ],
+    "y_range_m": [
+      -0.115,
+      0.115
+    ],
+    "z_min_above_board_m": 0.006,
+    "z_max_m": 0.36,
+    "cluster_radius_m": 0.012,
+    "min_cluster_points": 60,
+    "min_graspable_height_m": 0.0035
+  },
+  "basket": {
+    "center_xy_m": [
+      0.185,
+      -0.335
+    ],
+    "radius_m": 0.155,
+    "roi_x_range_m": [
+      0.03,
+      0.35
+    ],
+    "roi_y_range_m": [
+      -0.5,
+      -0.18
+    ],
+    "rim_z_fallback_m": 0.115,
+    "handle_z_fallback_m": 0.255,
+    "drop_candidates_xy_m": [
+      [
+        0.165,
+        -0.305
+      ],
+      [
+        0.145,
+        -0.325
+      ],
+      [
+        0.185,
+        -0.285
+      ],
+      [
+        0.135,
+        -0.295
+      ],
+      [
+        0.21,
+        -0.325
+      ],
+      [
+        0.245,
+        -0.325
+      ]
+    ],
+    "drop_clearance_above_handle_m": 0.035,
+    "transit_clearance_above_handle_m": 0.075,
+    "max_drop_z_m": 0.33,
+    "min_drop_z_m": 0.175
+  },
+  "safety": {
+    "table_z_m": -0.027,
+    "default_speed_percent": 25,
+    "max_speed_percent": 50,
+    "grip_force_n": 2.0,
+    "gripper_open_m": 0.095,
+    "gripper_close_margin_m": 0.016,
+    "min_held_width_m": 0.0025,
+    "pregrasp_retreat_m": 0.08,
+    "lift_dz_m": 0.135,
+    "min_obstacle_clearance_m": 0.016,
+    "min_fixture_clearance_m": 0.018,
+    "min_table_clearance_m": 0.006,
+    "other_arm_y_limit_m": -0.42
+  }
+}
