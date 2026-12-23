@@ -163,9 +163,9 @@ class CollisionChecker:
         thin = lambda p, n: p[:: max(1, len(p) // n)]        # noqa: E731
         min_obs, min_fix = float(self.cfg.safety["min_obstacle_clearance_m"]), float(self.cfg.safety["min_fixture_clearance_m"])
         parts = [("link6", carried, CARRIED_GAP_M, 0.012)] if carried is not None else []
-        parts += [("link6", thin(np.vstack([fl, fr]), 120), min(min_obs, FINGER_OBSTACLE_GAP_M), min_fix)]
-        parts += [("link6", thin(_gripper_pts(), 160), min_obs, min_fix), ("link6", thin(self.camera_all, 100), min_obs, min_fix)]
-        parts += [(name, thin(self.links[name], 60), min_obs, min_fix) for name in ("link5", "link4", "link3")]
+        parts += [("link6", thin(np.vstack([fl, fr]), 240), min(min_obs, FINGER_OBSTACLE_GAP_M), min_fix)]
+        parts += [("link6", thin(_gripper_pts(), 300), min_obs, min_fix), ("link6", thin(self.camera_all, 160), min_obs, min_fix)]
+        parts += [(name, thin(self.links[name], 100), min_obs, min_fix) for name in ("link5", "link4", "link3")]
         for name, local, gap_obs, gap_box in parts:
             idx = np.flatnonzero(spare >= stop_below)
             if not len(idx):

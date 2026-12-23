@@ -162,7 +162,7 @@ def _model(parts: list[trimesh.Trimesh], mass: float, with_gripper: bool) -> muj
           <body name="fr" gravcomp="1"><joint name="jr" type="slide" axis="0 -1 0" range="0 0.05" limited="true" damping="6"/>{geo("fr")}</body></body>'''
         eq = '<equality><joint joint1="jl" joint2="jr" solref="0.004 1"/></equality>'
         act = f'<actuator><position name="g" joint="jl" kp="900" dampratio="1" forcerange="-{2 * GRIP_N} {2 * GRIP_N}"/></actuator>'
-    xml = f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="5" gravity="0 0 -9.81"/>
+    xml = f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="20" noslip_iterations="10" integrator="implicitfast"><flag multiccd="enable"/></option>
     <asset>{meshes}</asset><worldbody>
     <geom name="board" type="box" size="0.6 0.6 0.05" pos="0.3 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>
     <body name="obj" pos="0.3 0 0.3"><freejoint name="oj"/>{ogeoms}</body>{grip}</worldbody>{eq}{act}

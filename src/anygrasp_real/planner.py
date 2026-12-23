@@ -25,6 +25,7 @@ RETREAT_M, MIN_RETREAT_M = 0.080, 0.045
 LIFT_M, MIN_LIFT_M = 0.120, 0.060
 JOINT_JUMP_RAD = 0.25        # 相邻两步关节变化超过它说明手腕翻转，直线走不了
 CARRY_TOP_M = 0.38           # 带着物体时 TCP 最高到哪（再高会靠近俯视相机）
+ROOMY_M = 0.008              # 粗筛时比最低要求还多出这么多，细查才基本不会再碰
 NEAR_TARGET_M = 0.006        # 移动到物体上方时，离物体本身最少留多少
 
 
@@ -275,23 +276,26 @@ class PickToBasketPlanner:
                 room[on] = np.minimum(room[on], quick(q[idx[on]], width, field, carried=body))
             keep += idx[room >= 0.0].tolist()
             spare += room[room >= 0.0].tolist()
-            if len(keep) >= 80:
+            if sum(v >= ROOMY_M for v in spare) >= 60:
                 break
         if not keep:
             stats["basket_blocked"] += 1
             return None
 
-        def room_on_way(q0: np.ndarray, targets: np.ndarray, n: int = 24) -> np.ndarray:
+        def room_on_way(q0: np.ndarray, targets: np.ndarray, width: float, body: np.ndarray | None, n: int = 24) -> np.ndarray:
             a = np.linspace(0.0, 1.0, n + 1)[1:-1, None]
             Q = q0 + (targets - q0)[:, None] * a
-            return quick(Q.reshape(-1, 6), opening, field, carried=hull).reshape(len(targets), -1).min(1)
+            return quick(Q.reshape(-1, 6), width, field, carried=body).reshape(len(targets), -1).min(1)
 
-        idx, near = np.array(keep), np.array(spare)
+        near = np.array(spare)
+        first = np.argsort(np.where(near >= ROOMY_M, 0.0, 1.0) + cost[keep], kind="stable")[:120]
+        idx, near = np.array(keep)[first], near[first]
+        near = np.minimum(near, room_on_way(q_home, hi[idx], open_m, None))
         for via in ([], *[[v] for v in vias]):
-            if via and room_on_way(q_lift, np.array(via))[0] < 0.0:
+            if via and room_on_way(q_lift, np.array(via), opening, hull)[0] < 0.0:
                 continue
-            room = np.minimum(near, room_on_way(via[-1] if via else q_lift, hi[idx]))
-            order = np.argsort(cost[idx] + 10.0 * np.maximum(0.0, 0.015 - room))        # 宽裕的路优先
+            room = np.minimum(near, room_on_way(via[-1] if via else q_lift, hi[idx], opening, hull))
+            order = np.argsort(cost[idx] + 10.0 * np.maximum(0.0, 0.015 - room) + (room < ROOMY_M))        # 宽裕的路优先
             for j in order[room[order] >= 0.0]:
                 if limit <= 0:
                     return None
