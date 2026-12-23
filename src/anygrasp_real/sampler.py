@@ -5,6 +5,8 @@
    （整个物体、把手、杯沿、支架都行，所以比夹爪宽的物体也能抓边缘）；
 3. 用真实手指/掌面/腕部相机的外形检查放不放得下，用接触面的法向、面积、对齐和重心判断夹不夹得稳；
 4. 加上几毫米、几度的位姿误差重新评估，按稳健程度排序。
+
+全部在木板坐标系里算（z=0 是木板上表面）；只有判断手臂够不够得到时才换到 left_base。
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ class Evaluated:
 class ObjectSolid:
     """由可见表面填实得到的物体体素边界。"""
 
-    def __init__(self, pts: np.ndarray, board_z: float, hidden: np.ndarray | None = None, space: SeenSpace | None = None) -> None:
+    def __init__(self, pts: np.ndarray, board_z: float = 0.0, hidden: np.ndarray | None = None, space: SeenSpace | None = None) -> None:
         self.board_z = float(board_z)
         self.space = space
         n_seen = len(pts)
@@ -309,7 +311,7 @@ class GraspSampler:
     def __init__(self, cfg: BenchConfig, kin: PiperKinematics | None = None) -> None:
         self.cfg = cfg
         self.kin = kin
-        self.board_z = float(cfg.board["surface_z_m"])
+        self.board_z = 0.0
 
     def clearance(self, top_m: float) -> float:
         """手指最低点离板面的距离：普通物体 3mm，扁平物体压低到 1.5mm，否则夹不住边。"""
@@ -322,8 +324,9 @@ class GraspSampler:
             T = np.eye(4)
             T[:3, :3] = R @ np.diag([s, s, 1.0])
             T[:3, 3] = tip - TIP_Z_M * R[:, 2]
+            T = self.cfg.T_left_board @ T
             if self.kin.analytic_ik_link6(T):
-                T[:3, 3] -= 0.06 * R[:, 2]
+                T[:3, 3] -= 0.06 * T[:3, 2]
                 if self.kin.analytic_ik_link6(T):
                     return True
         return False

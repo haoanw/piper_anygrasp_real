@@ -9,8 +9,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..cameras import CameraView, FPS, FRAME_SIZE, TOP_CAMERAS
-from ..config import BenchConfig
+from ..cameras import CameraView, FPS, FRAME_SIZE, TOP_CAMERAS, make_view
+from ..config import BenchConfig, apply
 
 
 class LiveCameras:
@@ -80,17 +80,7 @@ class LiveCameras:
                 stack[(stack <= 0.12) | (stack >= 1.60)] = np.nan
                 with np.errstate(all="ignore"):
                     depth_m = np.nanmedian(stack, axis=0).astype(np.float32)
-                views[cam] = CameraView(
-                    name=cam,
-                    serial=intr["serial"],
-                    rgb_bgr=job["color"],
-                    depth_m=depth_m,
-                    fx=float(intr["fx"]),
-                    fy=float(intr["fy"]),
-                    cx=float(intr["cx"]),
-                    cy=float(intr["cy"]),
-                    T_left_cam=self.cfg.T_left_from_cam(cam),
-                )
+                views[cam] = make_view(self.cfg, cam, job["color"], depth_m, intr)
             return views
         finally:
             with self._lock:
@@ -102,8 +92,7 @@ class LiveCameras:
         T = self.cfg.T_left_from_cam("cam_high")
         bx0, bx1 = self.cfg.board["x_range_m"]
         by0, by1 = self.cfg.board["y_range_m"]
-        bz = float(self.cfg.board["surface_z_m"])
-        corners = np.array([[bx0, by0, bz], [bx1, by0, bz], [bx1, by1, bz], [bx0, by1, bz]], dtype=np.float64)
+        corners = apply(self.cfg.T_left_board, np.array([[bx0, by0, 0], [bx1, by0, 0], [bx1, by1, 0], [bx0, by1, 0]], dtype=np.float64))
         p_cam = (corners - T[:3, 3]) @ T[:3, :3]
         u = p_cam[:, 0] / p_cam[:, 2] * intr["fx"] + intr["cx"]
         v = p_cam[:, 1] / p_cam[:, 2] * intr["fy"] + intr["cy"]
@@ -132,6 +121,7 @@ class LiveCameras:
                 intr = {"serial": serial, "fx": float(i.fx), "fy": float(i.fy), "cx": float(i.ppx), "cy": float(i.ppy)}
                 scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
                 align = rs.align(rs.stream.color)
+                lens, factory = self.cfg.lens(cam), (intr["fx"], intr["fy"], intr["cx"], intr["cy"])
                 with self._lock:
                     self._intrinsics[cam] = (intr, scale)
                     self._errors[cam] = ""
@@ -160,7 +150,7 @@ class LiveCameras:
                     if now - last_enc >= 0.08:  # ~12 FPS 网页预览
                         cf = frames.get_color_frame()
                         if cf:
-                            bgr = np.asanyarray(cf.get_data())
+                            bgr = lens.rectify(np.asanyarray(cf.get_data()), factory, interp=cv2.INTER_LINEAR)
                             ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 78])
                             if ok:
                                 raw_jpg = buf.tobytes()

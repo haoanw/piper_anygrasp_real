@@ -21,6 +21,10 @@ FINGER_ORIGIN_Z = 0.13803
 LINKS = ("link1", "link2", "link3", "link4", "link5", "link6")
 MOUNT_BOX = ((-0.10, -0.03, 0.0), (-0.03, 0.03, 0.06))
 CAMERA_BOX = ((-0.0125, -0.0125, -0.021), (0.0775, 0.0125, 0.004))
+TOP_CAMERA_LO_M, TOP_CAMERA_HI_M = np.array([0.03, 0.06, 0.03]), np.array([0.015, 0.06, 0.03])
+BOARD_EDGE_M = 0.03          # 木板比抓取范围大出来的边
+FINGER_BOARD_GAP_M = 0.001   # 手指离板面最少留多少（抓取本身按 1.5~3 mm 规划）
+BODY_BOARD_GAP_M = 0.006     # 掌面、腕部相机、连杆离板面最少留多少
 
 
 @functools.cache
@@ -111,8 +115,15 @@ class CollisionChecker:
             ("post", np.asarray(post[0], dtype=np.float64), np.asarray(post[1], dtype=np.float64)),
             ("machine", np.asarray(machine[0], dtype=np.float64), np.asarray(machine[1], dtype=np.float64)),
         ]
+        # 两台俯视相机（机身宽的方向沿 y）和它们到立柱的支架
+        post_lo = self.fixed_boxes[0][1]
+        for name in ("cam_high", "cam_low"):
+            c = cfg.T_left_from_cam(name)[:3, 3]
+            self.fixed_boxes.append((name, c - TOP_CAMERA_LO_M, c + TOP_CAMERA_HI_M))
+            lo, hi = np.array([post_lo[0], post_lo[1], c[2] - 0.03]), np.array([c[0], c[1] + 0.02, c[2] + 0.03])
+            self.fixed_boxes.append((f"{name}_mount", lo, hi))
         self.other_arm_y = float(cfg.safety.get("other_arm_y_limit_m", cfg.bench["other_arm_y_left"]))
-        self.table_z = float(cfg.safety["table_z_m"])
+        self.table_below_board = float(cfg.safety["table_below_board_m"])
 
     def arm_points(self, q: np.ndarray, opening_m: float = 0.095) -> dict[str, np.ndarray]:
         poses = self.kin.link_poses(q)
@@ -160,10 +171,21 @@ class CollisionChecker:
         moving = np.concatenate([p[k] for k in ("link3", "link4", "link5", "link6", "gripper", "finger_l", "finger_r", "camera")], axis=0)
         whole = np.concatenate([moving, p["link2"]], axis=0)
         base_links = np.concatenate([p[k] for k in ("link1", "link2", "link3", "link4")], axis=0)
+        above = self.cfg.height_above_board(moving)
+        n_fin = len(p["finger_l"]) + len(p["finger_r"])
+        is_fin = np.zeros(len(moving), dtype=bool)
+        is_fin[len(moving) - len(p["camera"]) - n_fin : len(moving) - len(p["camera"])] = True
+        (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
+        over = (
+            (moving[:, 0] > x0 - BOARD_EDGE_M) & (moving[:, 0] < x1 + BOARD_EDGE_M)
+            & (moving[:, 1] > y0 - BOARD_EDGE_M) & (moving[:, 1] < y1 + BOARD_EDGE_M)
+        )
 
         gaps: dict[str, float] = {
             "joint_margin": self.kin.clearance(q),
-            "table_gap": float(moving[:, 2].min() - self.table_z),
+            "table_gap": float(above.min() + self.table_below_board),
+            "finger_board_gap": float(above[over & is_fin].min()) if (over & is_fin).any() else 1.0,
+            "body_board_gap": float(above[over & ~is_fin].min()) if (over & ~is_fin).any() else 1.0,
             "other_arm_gap": float(whole[:, 1].min() - self.other_arm_y),
             "cam_self_gap": float(cKDTree(base_links).query(p["camera_body"])[0].min()),
         }
@@ -172,6 +194,10 @@ class CollisionChecker:
 
         if gaps["table_gap"] < min_tbl:
             return False, gaps, f"table_collision({gaps['table_gap']*1000:.1f}mm)"
+        if gaps["finger_board_gap"] < FINGER_BOARD_GAP_M:
+            return False, gaps, f"finger_board({gaps['finger_board_gap']*1000:.1f}mm)"
+        if gaps["body_board_gap"] < BODY_BOARD_GAP_M:
+            return False, gaps, f"body_board({gaps['body_board_gap']*1000:.1f}mm)"
         if gaps["other_arm_gap"] < 0.0:
             return False, gaps, f"other_arm_boundary({gaps['other_arm_gap']*1000:.1f}mm)"
         if gaps["cam_self_gap"] < 0.012:

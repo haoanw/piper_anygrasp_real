@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from . import CONFIG_DIR
+from .lens import Lens
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -70,6 +72,11 @@ class ArmRig:
         return (np.asarray(q_raw, dtype=np.float64) - self.offsets) * self.signs
 
 
+def apply(T: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """(4, 4) 变换作用在 (N, 3) 点上。"""
+    return np.asarray(pts, dtype=np.float64) @ T[:3, :3].T + T[:3, 3]
+
+
 @dataclasses.dataclass(frozen=True)
 class BenchConfig:
     cameras: dict[str, Any]
@@ -79,6 +86,36 @@ class BenchConfig:
 
     def T_left_from_cam(self, name: str) -> np.ndarray:
         return np.asarray(self.cameras[name]["left_base_from_camera"], dtype=np.float64)
+
+    def lens(self, name: str) -> Lens:
+        return Lens.from_json(self.cameras[name].get("lens"))
+
+    @functools.cached_property
+    def T_left_board(self) -> np.ndarray:
+        """木板坐标系 → left_base。木板坐标系：z=0 就是木板上表面，x/y 和 left_base 基本同向，原点附近数值也一致。
+
+        手臂底座相对木板有一点倾斜，所以在 left_base 里板面不是水平的；找物体、算抓取都在木板坐标系里做，最后再换回来。
+        """
+        b = self.board
+        cx, cy = (float(v) for v in b["centre_xy_m"])
+        ax, ay = (float(v) for v in b["slope_xy"])
+        n = np.array([-ax, -ay, 1.0])
+        n /= np.linalg.norm(n)
+        x = np.array([1.0, 0.0, 0.0]) - n[0] * n
+        x /= np.linalg.norm(x)
+        T = np.eye(4)
+        T[:3, :3] = np.column_stack([x, np.cross(n, x), n])
+        T[:3, 3] = np.array([cx, cy, float(b["surface_z_m"])]) - T[:3, :3] @ np.array([cx, cy, 0.0])
+        return T
+
+    @functools.cached_property
+    def T_board_left(self) -> np.ndarray:
+        return np.linalg.inv(self.T_left_board)
+
+    def height_above_board(self, pts_left: np.ndarray) -> np.ndarray:
+        """left_base 里的点离木板上表面（及其延伸平面）的高度，米。"""
+        T = self.T_board_left
+        return np.asarray(pts_left) @ T[2, :3] + T[2, 3]
 
     def cam_serial(self, name: str) -> str:
         return str(self.cameras[name]["serial"])

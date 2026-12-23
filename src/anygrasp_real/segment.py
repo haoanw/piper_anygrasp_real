@@ -1,4 +1,7 @@
-"""木板平面校准 + SAM 撒点分割：不依赖类别、也不只依赖深度，把木板上任意物体的轮廓分出来。"""
+"""木板平面校准 + SAM 撒点分割：不依赖类别、也不只依赖深度，把木板上任意物体的轮廓分出来。
+
+这里的点和相机位姿全部在木板坐标系里（z=0 是木板上表面，见 BenchConfig.T_left_board）。
+"""
 
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ class SensingError(RuntimeError):
 
 @dataclasses.dataclass(frozen=True)
 class BoardFit:
-    """一台相机实测到的木板平面 z = a*x + b*y + c（left_base，米）。"""
+    """一台相机实测到的木板平面 z = a*x + b*y + c（木板坐标系，米；标定准的话接近 0）。"""
 
     a: float
     b: float
@@ -41,14 +44,12 @@ def in_board(pts: np.ndarray, cfg: BenchConfig, margin_m: float = 0.0) -> np.nda
     )
 
 
-def fit_board_plane(pts: np.ndarray, cfg: BenchConfig, max_tilt: float = 0.12, max_offset_m: float = 0.022) -> BoardFit | None:
-    """从一台相机的点云里拟合木板平面；看不清板面时返回 None。
+def fit_board_plane(pts: np.ndarray, cfg: BenchConfig, max_tilt: float = 0.035, max_offset_m: float = 0.010) -> BoardFit | None:
+    """从一台相机的点云里拟合木板平面；看不清板面、或板面离标定位置太远（相机、木板被动过）时返回 None。
 
-    两台 D435 实测的板面比标定值低 4~11 mm 且倾斜约 3°（用机械臂自身当标尺核对过：是相机测低了，标定值是对的），
-    所以高度必须相对"这台相机自己测到的板面"来算。
+    每台相机的深度每次开机都有 1~3 mm 的整体漂移，薄物体的高度必须相对"这台相机这次测到的板面"来算。
     """
-    bz = float(cfg.board["surface_z_m"])
-    P = pts[in_board(pts, cfg) & (np.abs(pts[:, 2] - bz) < 0.04)]
+    P = pts[in_board(pts, cfg) & (np.abs(pts[:, 2]) < 0.025)]
     if len(P) < 1500:
         return None
     rng = np.random.default_rng(0)
@@ -60,7 +61,7 @@ def fit_board_plane(pts: np.ndarray, cfg: BenchConfig, max_tilt: float = 0.12, m
         return None
     C = np.linalg.solve(A[ok], tri[ok][:, :, 2:3])[..., 0]
     mid = np.array([np.mean(cfg.board["x_range_m"]), np.mean(cfg.board["y_range_m"]), 1.0])
-    C = C[(np.hypot(C[:, 0], C[:, 1]) < max_tilt) & (np.abs(C @ mid - bz) < max_offset_m)]
+    C = C[(np.hypot(C[:, 0], C[:, 1]) < max_tilt) & (np.abs(C @ mid) < max_offset_m)]
     if not len(C):
         return None
     votes = (np.abs(S[:, 2][None] - (C[:, :2] @ S[:, :2].T + C[:, 2:3])) < 0.003).sum(axis=1)
@@ -74,19 +75,19 @@ def fit_board_plane(pts: np.ndarray, cfg: BenchConfig, max_tilt: float = 0.12, m
         if len(Q) < 1000:
             return None
         c = np.linalg.lstsq(np.c_[Q[:, :2], np.ones(len(Q))], Q[:, 2], rcond=None)[0]
-    if np.hypot(c[0], c[1]) > max_tilt or abs(float(c @ mid) - bz) > max_offset_m:
+    if np.hypot(c[0], c[1]) > max_tilt or abs(float(c @ mid)) > max_offset_m:
         return None
     noise = float((Q[:, 2] - Q[:, :2] @ c[:2] - c[2]).std())
     return BoardFit(float(c[0]), float(c[1]), float(c[2]), len(Q), noise)
 
 
 def register_to_board(pts: np.ndarray, fit: BoardFit | None, cfg: BenchConfig, margin_m: float = 0.02) -> np.ndarray:
-    """把木板范围内的点按实测板面校准到标定板面高度（范围外不动）。"""
+    """木板范围内的点：高度改成"高出这台相机实测板面多少"（范围外不动）。"""
     if fit is None or len(pts) == 0:
         return pts
     out = pts.copy()
     zone = in_board(pts, cfg, margin_m)
-    out[zone, 2] = float(cfg.board["surface_z_m"]) + fit.height(pts[zone])
+    out[zone, 2] = fit.height(pts[zone])
     return out
 
 
@@ -105,7 +106,7 @@ def polygon_mask(shape: tuple[int, int], *polys: np.ndarray) -> np.ndarray:
 
 def board_visibility(view: CameraView, cfg: BenchConfig, blocked: np.ndarray) -> tuple[float, float]:
     """返回 (画面内没被手臂挡住的板面比例, 这部分里有深度的比例)。"""
-    roi = polygon_mask(view.depth_m.shape, roi_polygon(view, cfg, float(cfg.board["surface_z_m"])))
+    roi = polygon_mask(view.depth_m.shape, roi_polygon(view, cfg, 0.0))
     free = roi & ~blocked
     n = int(free.sum())
     return n / max(1, int(roi.sum())), float(np.isfinite(view.depth_m[free]).mean()) if n else 0.0
@@ -118,8 +119,7 @@ def sam_board_masks(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, ste
     from transformers import SamModel, SamProcessor
 
     H, W = view.depth_m.shape
-    bz = float(cfg.board["surface_z_m"])
-    base, raised = roi_polygon(view, cfg, bz), roi_polygon(view, cfg, bz + 0.12)
+    base, raised = roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12)
     hull = polygon_mask((H, W), base, raised)   # 高物体的顶部会伸出板面轮廓
     inner = cv2.erode(polygon_mask((H, W), base).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
     vs, us = np.nonzero(hull)
@@ -261,6 +261,25 @@ def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
     return float(np.linalg.norm(np.median(lab[mask], axis=0) - np.median(lab[ring], axis=0)))
 
 
+def drop_flat_noise(view: CameraView, cfg: BenchConfig, masks: list[np.ndarray], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
+    """去掉不是物体的平片：颜色和周围木板差不多的是木纹（实测色差 2.5，真正的薄零件 7 以上），贴着木板边的是边框。"""
+    if not masks:
+        return masks
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    e = 0.02
+    corners = np.array([[x0 + e, y0 + e, 0], [x1 - e, y0 + e, 0], [x1 - e, y1 - e, 0], [x0 + e, y1 - e, 0]])
+    inside = polygon_mask(height.shape, np.round(view.project(corners)).astype(np.int32))
+    every, out = np.logical_or.reduce(masks), []
+    for m in masks:
+        h = height[m]
+        h = h[np.isfinite(h)]
+        flat = len(h) < 10 or float(np.percentile(h, 90)) < 0.005
+        if flat and ((m & inside).sum() < 0.4 * m.sum() or contrast(view, m, blocked | (every & ~m)) < 4.0):
+            continue
+        out.append(m)
+    return out
+
+
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:
     """SAM 只分出物体的一部分时（黑色物体、贴着夹爪），把与它相连、同样高的像素补进来。
 
@@ -297,18 +316,18 @@ def distance_to_outline(silhouettes: np.ndarray) -> np.ndarray:
     return cv2.distanceTransform((~silhouettes).astype(np.uint8), cv2.DIST_L2, 5)
 
 
-def _points_at_height(view: CameraView, fit: BoardFit, u: np.ndarray, v: np.ndarray, h: np.ndarray, board_z: float) -> np.ndarray:
-    """像素 (u, v) 的视线上、高出实测板面 h 的点（已校准到标定板面高度）。"""
+def _points_at_height(view: CameraView, fit: BoardFit, u: np.ndarray, v: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """像素 (u, v) 的视线上、高出实测板面 h 的点，z 就是 h。"""
     ray = np.column_stack([(u - view.cx) / view.fx, (v - view.cy) / view.fy, np.ones(len(u))]) @ view.T_left_cam[:3, :3].T
     o = view.T_left_cam[:3, 3]
     t = (h + fit.c + fit.a * o[0] + fit.b * o[1] - o[2]) / (ray[:, 2] - fit.a * ray[:, 0] - fit.b * ray[:, 1])
     p = o + t[:, None] * ray
-    p[:, 2] = board_z + h
+    p[:, 2] = h
     return p
 
 
 def hidden_continuation(
-    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, blocked: np.ndarray, board_z: float,
+    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, blocked: np.ndarray,
     other: CameraView | None = None, other_fit: BoardFit | None = None, reach_px: int = 30,
 ) -> np.ndarray:
     """物体被手臂挡住的那一侧，假设它以同样高度继续延伸 reach_px 像素（约 35mm），返回这些假想点 (N, 3)。
@@ -329,10 +348,10 @@ def hidden_continuation(
     smooth = cv2.blur(np.where(src, height, 0.0).astype(np.float32), (9, 9)) / np.maximum(cv2.blur(src.astype(np.float32), (9, 9)), 1e-3)
     lut[lab[src]] = np.maximum(lut[lab[src]], smooth[src])
     v, u = np.nonzero(blocked & (dist <= reach_px))
-    p = _points_at_height(view, fit, u, v, lut[lab[v, u]].astype(np.float64), board_z)
+    p = _points_at_height(view, fit, u, v, lut[lab[v, u]].astype(np.float64))
     if other is not None and other_fit is not None and len(p):
         q = p.copy()
-        q[:, 2] += other_fit.a * p[:, 0] + other_fit.b * p[:, 1] + other_fit.c - board_z     # 回到那台相机自己的读数
+        q[:, 2] += other_fit.a * p[:, 0] + other_fit.b * p[:, 1] + other_fit.c     # 回到那台相机自己的读数
         cam = (q - other.T_left_cam[:3, 3]) @ other.T_left_cam[:3, :3]
         uv = np.round(other.project(q)).astype(np.int32)
         H, W = other.depth_m.shape
@@ -344,7 +363,7 @@ def hidden_continuation(
 
 
 def sharpen_surface(
-    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, board_z: float, *, holes: np.ndarray | None = None, blur_px: float = 5.0
+    view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, *, holes: np.ndarray | None = None, blur_px: float = 5.0
 ) -> np.ndarray:
     """轮廓内的表面点 (N, 3)，高度已还原掉 D435 的边缘模糊。
 
@@ -360,7 +379,7 @@ def sharpen_surface(
     top = float(np.percentile(height[m], 98))
     h = np.clip(h, 0.0, max(top * 1.08, 0.002))
     v, u = np.nonzero(m)
-    return _points_at_height(view, fit, u, v, h, board_z)
+    return _points_at_height(view, fit, u, v, h)
 
 
 def clean_height(height: np.ndarray, masks: list[np.ndarray], blocked: np.ndarray, blur_px: float = 5.0) -> np.ndarray:
@@ -383,8 +402,7 @@ def clean_height(height: np.ndarray, masks: list[np.ndarray], blocked: np.ndarra
 class SeenSpace:
     """空间里的某一点有没有被相机看到是空的。被物体、手臂挡住的地方一律算未知。"""
 
-    def __init__(self, board_z: float) -> None:
-        self.board_z = float(board_z)
+    def __init__(self) -> None:
         self.views: list[tuple[CameraView, BoardFit, np.ndarray, float]] = []
 
     def add(self, view: CameraView, fit: BoardFit, depth: np.ndarray, margin_m: float) -> None:
@@ -406,7 +424,7 @@ class SeenSpace:
         free = np.zeros(len(pts), dtype=bool)
         for view, fit, depth, margin in self.views:
             q = np.asarray(pts, dtype=np.float64).copy()
-            q[:, 2] += fit.a * q[:, 0] + fit.b * q[:, 1] + fit.c - self.board_z   # 换回这台相机自己的读数
+            q[:, 2] += fit.a * q[:, 0] + fit.b * q[:, 1] + fit.c   # 换回这台相机自己的读数
             cam = (q - view.T_left_cam[:3, 3]) @ view.T_left_cam[:3, :3]
             z = np.maximum(cam[:, 2], 1e-3)
             u = np.round(cam[:, 0] / z * view.fx + view.cx).astype(np.int32)

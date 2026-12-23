@@ -1,7 +1,7 @@
 """零真值实时 RGB-D 感知：机械臂自遮挡剔除、黄色木板任意物体分割、右边竹篮与提手 3D 障碍分析。
 
 木板上的物体这样找（不需要任何类别先验）：
-1. 每台相机先用实测板面校准高度（两台 D435 测得的板面比标定值低 4~11mm，还带约 3° 倾斜，不校准时薄物体整个低于门槛）；
+1. 全部换到木板坐标系（z=0 是木板上表面），每台相机再用自己实测的板面校准高度（深度有 1~3mm 的整体漂移，不校准时薄物体整个低于门槛）；
 2. SAM 在木板范围内撒点，把所有东西的轮廓都分出来（薄支架、扁平壳这类深度看不清的部分也能分出来）；
 3. 有高度的轮廓才算可抓物体；太薄或没有可靠深度（透明、反光）的只报告、不去抓；
 4. SAM 没覆盖到、但深度明显高出板面的点，按 3D 连通性补成物体。
@@ -10,18 +10,17 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import gc
 from typing import Any
 
 import cv2
 import numpy as np
-import torch
-from PIL import Image
 from scipy.spatial import cKDTree
 
 from .cameras import CameraView
 from .collision import CollisionChecker
-from .config import BenchConfig
+from .config import BenchConfig, apply
 from .segment import (
     BoardFit,
     SeenSpace,
@@ -30,6 +29,7 @@ from .segment import (
     clean_height,
     contrast,
     distance_to_outline,
+    drop_flat_noise,
     fit_board_plane,
     group_parts,
     grow_to_full_height,
@@ -43,31 +43,51 @@ from .segment import (
 
 @dataclasses.dataclass
 class DetectedObject:
-    """木板区域内检测到的一个待抓物体。"""
+    """木板区域内检测到的一个待抓物体。几何量存在木板坐标系里（z = 高出板面多少），*_left 是换算到 left_base 的。"""
 
     object_id: int
     label: str
     score: float
-    points_left: np.ndarray        # (N, 3) left_base 坐标下的融合点云
+    points: np.ndarray             # (N, 3) 融合点云
     mask_high: np.ndarray          # (H, W) bool，cam_high 下的 2D 掩码
     bbox_high: tuple[int, int, int, int]  # (x1, y1, x2, y2)
-    centroid_left: np.ndarray      # (3,)
-    bbox_min_left: np.ndarray      # (3,)
-    bbox_max_left: np.ndarray      # (3,)
-    board_z_m: float | None = None  # 木板标定高度；给出时 height_m 按"高出板面"算
+    T_left_board: np.ndarray
     graspable: bool = True
     reason: str = ""               # 不可抓时的原因（太薄、没有可靠深度）
-    surface_left: np.ndarray | None = None  # (K, 3) 还原边缘模糊后的表面，抓取生成用；None 时用 points_left
-    hidden_left: np.ndarray | None = None   # (M, 3) 被手臂挡住、假设物体还在延伸的部分：不能夹、也不能碰
+    surface: np.ndarray | None = None  # (K, 3) 还原边缘模糊后的表面，抓取生成用；None 时用 points
+    hidden: np.ndarray | None = None   # (M, 3) 被手臂挡住、假设物体还在延伸的部分：不能夹、也不能碰
+
+    @functools.cached_property
+    def low(self) -> np.ndarray:
+        return np.percentile(self.points, 2, axis=0)
+
+    @functools.cached_property
+    def high(self) -> np.ndarray:
+        return np.percentile(self.points, 98, axis=0)
 
     @property
     def height_m(self) -> float:
-        low = float(self.bbox_min_left[2]) if self.board_z_m is None else self.board_z_m
-        return float(self.bbox_max_left[2] - low)
+        return float(self.high[2])
+
+    @functools.cached_property
+    def points_left(self) -> np.ndarray:
+        return apply(self.T_left_board, self.points)
+
+    @functools.cached_property
+    def centroid_left(self) -> np.ndarray:
+        return np.median(self.points_left, axis=0)
+
+    @functools.cached_property
+    def bbox_min_left(self) -> np.ndarray:
+        return np.percentile(self.points_left, 2, axis=0)
+
+    @functools.cached_property
+    def bbox_max_left(self) -> np.ndarray:
+        return np.percentile(self.points_left, 98, axis=0)
 
     @property
     def radius_xy_m(self) -> float:
-        span = self.bbox_max_left[:2] - self.bbox_min_left[:2]
+        span = self.high[:2] - self.low[:2]
         return float(0.5 * np.hypot(span[0], span[1]))
 
 
@@ -97,7 +117,7 @@ class ScenePerception:
     robot_mask_high: np.ndarray    # (H, W) bool，cam_high 中机械臂自身投影掩码
     skipped: list[DetectedObject] = dataclasses.field(default_factory=list)  # 看得到但不能抓的（太薄/没有深度）
     board_fits: dict[str, BoardFit] = dataclasses.field(default_factory=dict)
-    space: SeenSpace | None = None  # 哪些空间被相机确认是空的（抓取打分用）
+    space: SeenSpace | None = None  # 哪些空间被相机确认是空的（抓取打分用，木板坐标系）
 
     @property
     def graspable_objects(self) -> list[DetectedObject]:
@@ -142,6 +162,8 @@ def _cluster_3d_points(pts: np.ndarray, radius_m: float = 0.018, min_points: int
 
 def _detect_prompt_owlv2(rgb: np.ndarray, prompt: str, roi_bbox: tuple[int, int, int, int]) -> list[tuple[tuple[int, int, int, int], float]]:
     """可选语言引导检测：用本地缓存的 OWLv2 在木板 ROI 内定位指定物体。"""
+    import torch
+    from PIL import Image
     from transformers import Owlv2ForObjectDetection, Owlv2Processor
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -262,6 +284,7 @@ def analyze_basket(cfg: BenchConfig, scene_pts_left: np.ndarray) -> BasketAnalys
     )
 
 
+# ---- 以下到 _obstacle_points 为止，点和相机位姿都在木板坐标系里 ----
 def _robot_mask(view: CameraView, arm_cloud: np.ndarray, near_arm_uv: np.ndarray) -> np.ndarray:
     """cam_high 里手臂挡住的像素：深度上贴着手臂的点 + 手臂模型的投影（手臂上没有深度的地方也算）。"""
     H, W = view.depth_m.shape
@@ -294,23 +317,10 @@ def _drop_isolated(pts: np.ndarray, radius_m: float, min_neighbours: int) -> np.
     return pts[n >= min_neighbours]
 
 
-def _make_object(cfg: BenchConfig, oid: int, pts: np.ndarray, mask: np.ndarray, valid_ratio: float = 1.0) -> DetectedObject:
-    bz = float(cfg.board["surface_z_m"])
-    pmin, pmax = np.percentile(pts, 2, axis=0), np.percentile(pts, 98, axis=0)
+def _make_object(cfg: BenchConfig, pts: np.ndarray, mask: np.ndarray, valid_ratio: float = 1.0) -> DetectedObject:
     ys, xs = np.nonzero(mask)
     bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())) if len(xs) else (0, 0, 0, 0)
-    obj = DetectedObject(
-        object_id=oid,
-        label=f"board_object_{oid}",
-        score=float(min(1.0, len(pts) / 1500.0)),
-        points_left=pts,
-        mask_high=mask,
-        bbox_high=bbox,
-        centroid_left=np.median(pts, axis=0),
-        bbox_min_left=pmin,
-        bbox_max_left=pmax,
-        board_z_m=bz,
-    )
+    obj = DetectedObject(0, "", float(min(1.0, len(pts) / 1500.0)), pts, mask, bbox, cfg.T_left_board)
     if valid_ratio < 0.35:
         obj.graspable, obj.reason = False, "没有可靠深度（透明、反光或纯黑）"
     elif obj.height_m < float(cfg.board.get("min_graspable_height_m", 0.0035)):
@@ -333,12 +343,12 @@ def _find_objects(
 ) -> list[DetectedObject]:
     """SAM 轮廓 + 校准后的高度，找出木板上的全部物体。点云都已校准到标定板面。"""
     H, W = height.shape
-    bz = float(cfg.board["surface_z_m"])
     z_max = float(cfg.board["z_max_m"])
     groups: list[np.ndarray] = []
     if use_sam:
         try:
-            groups = grow_to_full_height(group_parts(sam_board_masks(v_high, cfg, blocked), height), height, blocked)
+            masks = drop_flat_noise(v_high, cfg, sam_board_masks(v_high, cfg, blocked), height, blocked)
+            groups = grow_to_full_height(group_parts(masks, height), height, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 
@@ -351,7 +361,7 @@ def _find_objects(
     own_l = np.full(len(pts_l), -1, dtype=np.int32)
     if len(pts_l) and groups:
         q = np.round(v_high.project(pts_l)).astype(np.int32)
-        ok = (q[:, 0] >= 0) & (q[:, 0] < W) & (q[:, 1] >= 0) & (q[:, 1] < H) & (pts_l[:, 2] > bz + 0.005) & in_board(pts_l, cfg, 0.01)
+        ok = (q[:, 0] >= 0) & (q[:, 0] < W) & (q[:, 1] >= 0) & (q[:, 1] < H) & (pts_l[:, 2] > 0.005) & in_board(pts_l, cfg, 0.01)
         own_l[ok] = owner[q[ok, 1], q[ok, 0]]
 
     # 紧贴手臂的像素会被手臂的深度"拖高"：以离手臂 10 像素以外的高度为准，明显更高的不要
@@ -366,14 +376,14 @@ def _find_objects(
     claimed_h = np.zeros(len(pts_h), dtype=bool)
     for k, m in enumerate(groups):
         mine = own_h == k
-        bad = near_arm[uv_h[:, 1], uv_h[:, 0]] & (pts_h[:, 2] - bz > 1.3 * clean_top[k])
+        bad = near_arm[uv_h[:, 1], uv_h[:, 0]] & (pts_h[:, 2] > 1.3 * clean_top[k])
         claimed_h |= mine & bad
         mine &= ~bad
         p = pts_h[mine]
         seen = int((m & ~blocked).sum())
         if seen < 50:
             continue
-        inside = in_board(p, cfg, 0.015) & (p[:, 2] < bz + z_max)
+        inside = in_board(p, cfg, 0.015) & (p[:, 2] < z_max)
         p = p[inside]
         claimed_h |= mine
         ratio = len(p) / seen
@@ -384,24 +394,24 @@ def _find_objects(
                 vv, uu = np.nonzero(m)
                 rays = np.column_stack([(uu - v_high.cx) / v_high.fx, (vv - v_high.cy) / v_high.fy, np.ones(len(uu))]) @ v_high.T_left_cam[:3, :3].T
                 org = v_high.T_left_cam[:3, 3]
-                p = org + rays * ((bz - org[2]) / rays[:, 2])[:, None]
+                p = org - rays * (org[2] / rays[:, 2])[:, None]
                 if in_board(p, cfg).mean() > 0.7:
-                    objects.append(_make_object(cfg, 0, p, m, valid_ratio=ratio))
+                    objects.append(_make_object(cfg, p, m, valid_ratio=ratio))
             continue
         # 轮廓高度取平滑后的 90 分位：薄物体单点噪声和厚度差不多大
         top = np.nanpercentile(height[m & ~blocked], 90)
         p = p.copy()
-        p[:, 2] = np.clip(p[:, 2], bz + 0.001, None)
+        p[:, 2] = np.clip(p[:, 2], 0.001, None)
         if top < 0.008:
-            p[:, 2] = np.minimum(p[:, 2], bz + max(float(top), 0.001))
+            p[:, 2] = np.minimum(p[:, 2], max(float(top), 0.001))
         else:
             p = _drop_isolated(np.vstack([p, side]), 0.008, 4)
         if len(p) < 30:
             continue
-        obj = _make_object(cfg, 0, p, m, valid_ratio=ratio)
+        obj = _make_object(cfg, p, m, valid_ratio=ratio)
         free = m & ~blocked & ~(near_arm & (height > 1.3 * clean_top[k]))
-        obj.surface_left = sharpen_surface(v_high, fit_h, height, free, bz, holes=blocked)
-        obj.hidden_left = hidden_continuation(v_high, fit_h, height, free, blocked | (m & ~free), bz, v_low, fit_l)
+        obj.surface = sharpen_surface(v_high, fit_h, height, free, holes=blocked)
+        obj.hidden = hidden_continuation(v_high, fit_h, height, free, blocked | (m & ~free), v_low, fit_l)
         objects.append(obj)
 
     # 没有高度的轮廓必须和周围木板颜色明显不同，否则只是木纹
@@ -420,11 +430,11 @@ def _find_objects(
         ok[ok] = away[q[ok, 1], q[ok, 0]] > 25
         rest.append(pts_l[ok])
     rest = np.vstack(rest)
-    rest = rest[in_board(rest, cfg) & (rest[:, 2] > bz + float(cfg.board["z_min_above_board_m"])) & (rest[:, 2] < bz + z_max)]
+    rest = rest[in_board(rest, cfg) & (rest[:, 2] > float(cfg.board["z_min_above_board_m"])) & (rest[:, 2] < z_max)]
     for idx in _cluster_3d_points(rest, radius_m=float(cfg.board["cluster_radius_m"]), min_points=int(cfg.board["min_cluster_points"])):
         p = rest[idx]
         lo, hi = np.percentile(p[:, 2], [2, 98])
-        if lo > bz + 0.045 and hi - lo < 0.018:   # 悬空的深度碎片
+        if lo > 0.045 and hi - lo < 0.018:   # 悬空的深度碎片
             continue
         uv = np.round(v_high.project(p)).astype(np.int32)
         ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
@@ -434,30 +444,30 @@ def _find_objects(
         m &= ~blocked
         if m.sum() < 40:
             continue
-        objects.append(_make_object(cfg, 0, p, m))
+        objects.append(_make_object(cfg, p, m))
 
-    objects.sort(key=lambda o: (not o.graspable, -len(o.points_left)))
+    objects.sort(key=lambda o: (not o.graspable, -len(o.points)))
     for i, o in enumerate(objects, start=1):
         o.object_id, o.label = i, f"board_object_{i}"
     return objects
 
 
-def _obstacle_points(cfg: BenchConfig, scene_pts: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
-    """避障点云：全场景减去要抓的目标、板面和桌面本身；木板上的其他物体始终保留。"""
-    bz, table = float(cfg.board["surface_z_m"]), float(cfg.safety["table_z_m"])
-    keep = scene_pts[:, 2] > table + 0.012
-    keep &= ~(in_board(scene_pts, cfg, 0.02) & (scene_pts[:, 2] <= bz + 0.007))
+def _obstacle_points(cfg: BenchConfig, scene_pts_left: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
+    """避障点云（left_base）：全场景减去要抓的目标、板面和桌面本身；木板上的其他物体始终保留。"""
+    pts = apply(cfg.T_board_left, scene_pts_left)
+    keep = pts[:, 2] > 0.012 - float(cfg.safety["table_below_board_m"])
+    keep &= ~(in_board(pts, cfg, 0.02) & (pts[:, 2] <= 0.007))
     if selected is not None:
         pad = np.array([0.026, 0.026, 0.018])
-        target = np.all((scene_pts >= selected.bbox_min_left - pad) & (scene_pts <= selected.bbox_max_left + pad), axis=1)
-        others = [o.points_left for o in objects if o is not selected]
+        target = np.all((pts >= selected.low - pad) & (pts <= selected.high + pad), axis=1)
+        others = [o.points for o in objects if o is not selected]
         if others and target.any():
             idx = np.flatnonzero(target)
-            d_other = cKDTree(np.vstack(others)).query(scene_pts[idx])[0]
-            d_self = cKDTree(selected.points_left).query(scene_pts[idx])[0]
+            d_other = cKDTree(np.vstack(others)).query(pts[idx])[0]
+            d_self = cKDTree(selected.points).query(pts[idx])[0]
             target[idx[(d_other < 0.006) & (d_other < d_self)]] = False
         keep &= ~target
-    obs = scene_pts[keep]
+    obs = scene_pts_left[keep]
     if len(obs):
         _, first = np.unique(np.floor(obs / 0.006).astype(np.int32), axis=0, return_index=True)
         obs = _drop_isolated(obs[first], 0.015, 4)
@@ -485,11 +495,13 @@ def perceive_scene(
 
     画面不可靠时抛 SensingError（手臂挡住木板、深度缺失、篮子上方有人手），由调用方重拍或提示。
     """
+    # 相机位姿换到木板坐标系：下面所有点的 z 就是离木板上表面的高度
+    views = {n: dataclasses.replace(v, T_left_cam=cfg.T_board_left @ v.T_left_cam) for n, v in views.items()}
     v_high = views["cam_high"]
     v_low = views.get("cam_low")
 
     # 1. 剔除机械臂自身点云
-    arm_cloud = checker.all_arm_cloud(q_cur, opening_m)
+    arm_cloud = apply(cfg.T_board_left, checker.all_arm_cloud(q_cur, opening_m))
     arm_tree, arm_margin = cKDTree(arm_cloud), 0.040
     pts_h, uv_h = v_high.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
     keep_h = arm_tree.query(pts_h)[0] > arm_margin if len(pts_h) else np.zeros((0,), dtype=bool)
@@ -504,7 +516,7 @@ def perceive_scene(
     pts_h, uv_h = pts_h[keep_h], uv_h[keep_h]
     fit_h = fit_board_plane(pts_h, cfg)
     if fit_h is None:
-        raise SensingError("cam_high 没拍清木板平面（板上东西太多，或相机、木板被挪动过），需要重拍。")
+        raise SensingError("cam_high 量到的木板平面和标定对不上（板上东西太多，或相机、木板被动过）。重拍还是这样就要重新标定。")
     fits = {"cam_high": fit_h}
 
     # 3. 每台相机各自按实测板面校准高度，再融合
@@ -522,13 +534,10 @@ def perceive_scene(
             else:   # 校准不了的相机只用来看木板外（篮子、咖啡机），不参与找物体
                 pts_l = raw_l[~in_board(raw_l, cfg, 0.02)]
 
-    def _workspace(p: np.ndarray) -> np.ndarray:
-        return (
-            (p[:, 0] > -0.05) & (p[:, 0] < 0.75) & (p[:, 1] > -0.60) & (p[:, 1] < 0.25) & (p[:, 2] > -0.04) & (p[:, 2] < 0.45)
-        )
-
-    # 4. 竹篮与拱形提手
-    scene_pts = np.vstack([pts_h[_workspace(pts_h)], pts_l[_workspace(pts_l)]])
+    # 4. 竹篮与拱形提手（left_base）
+    scene_pts = apply(cfg.T_left_board, np.vstack([pts_h, pts_l]))
+    lo, hi = np.array([-0.05, -0.60, -0.04]), np.array([0.75, 0.25, 0.47])
+    scene_pts = scene_pts[np.all((scene_pts > lo) & (scene_pts < hi), axis=1)]
     basket = analyze_basket(cfg, scene_pts)
     limit = float(cfg.basket["handle_z_fallback_m"]) + 0.06
     if basket.handle_max_z_m > limit:
@@ -540,7 +549,7 @@ def perceive_scene(
     found = _find_objects(cfg, v_high, height, pts_h, uv_h, pts_l, blocked, use_sam, fit_h, v_low, fits.get("cam_low"))
     objects = [o for o in found if o.graspable]
     skipped = [o for o in found if not o.graspable]
-    space = SeenSpace(float(cfg.board["surface_z_m"]))
+    space = SeenSpace()
     space.add_from_height(v_high, fit_h, clean_height(height, [o.mask_high for o in found], blocked), blocked, cfg, 0.006)
     if "cam_low" in fits:   # cam_low 没有轮廓可用，边缘拖影没清理，余量放大
         space.add(v_low, fits["cam_low"], v_low.depth_m, 0.004)
@@ -571,8 +580,7 @@ def _match_prompt(cfg: BenchConfig, v_high: CameraView, objects: list[DetectedOb
     """用 OWLv2 在木板范围内找语言指定的物体，返回重合最好的那一个。"""
     H, W = v_high.depth_m.shape
     (bx0, bx1), (by0, by1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
-    bz = float(cfg.board["surface_z_m"])
-    corners = np.array([[x, y, z] for x in (bx0, bx1) for y in (by0, by1) for z in (bz, bz + 0.15)], dtype=np.float64)
+    corners = np.array([[x, y, z] for x in (bx0, bx1) for y in (by0, by1) for z in (0.0, 0.15)], dtype=np.float64)
     c_uv = v_high.project(corners)
     roi = (
         max(0, int(np.floor(c_uv[:, 0].min())) - 10),

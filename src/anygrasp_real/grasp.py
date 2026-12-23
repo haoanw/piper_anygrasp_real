@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from . import THIRD_PARTY_DIR
 from .cameras import CameraView
@@ -62,6 +61,7 @@ class ContactGraspNetEstimator:
                 sys.path.insert(0, p)
 
         import config_utils
+        import torch
         from checkpoints import CheckpointIO
         from contact_grasp_estimator import GraspEstimator
 

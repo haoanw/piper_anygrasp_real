@@ -75,6 +75,17 @@ class CameraView:
         return pts_left, uv
 
 
+def make_view(
+    cfg: BenchConfig, name: str, bgr: np.ndarray, depth_m: np.ndarray, intr: dict[str, Any], *, rectified: bool = False
+) -> CameraView:
+    """相机的原始彩色图 + 对齐深度 → 修正过镜头畸变和深度比例的观测。rectified=True 表示已经修正过。"""
+    f = tuple(float(intr[k]) for k in ("fx", "fy", "cx", "cy"))
+    lens = cfg.lens(name)
+    if not rectified:
+        bgr, depth_m = lens.rectify(bgr, f), depth_m / np.float32(lens.depth_scale)
+    return CameraView(name, str(intr["serial"]), bgr, depth_m.astype(np.float32), *f, cfg.T_left_from_cam(name))
+
+
 def _capture_one_camera(cfg: BenchConfig, name: str, num_depth_frames: int = 7, warmup: int = 12) -> CameraView:
     import pyrealsense2 as rs
 
@@ -116,17 +127,8 @@ def _capture_one_camera(cfg: BenchConfig, name: str, num_depth_frames: int = 7, 
             raise RuntimeError(f"相机 {name} 未采集到有效对齐 RGB-D 帧")
         with np.errstate(all="ignore"):
             depth_med = np.nanmedian(np.stack(depths, axis=0), axis=0).astype(np.float32)
-        return CameraView(
-            name=name,
-            serial=serial,
-            rgb_bgr=color_bgr,
-            depth_m=depth_med,
-            fx=float(intr.fx),
-            fy=float(intr.fy),
-            cx=float(intr.ppx),
-            cy=float(intr.ppy),
-            T_left_cam=cfg.T_left_from_cam(name),
-        )
+        info = {"serial": serial, "fx": intr.fx, "fy": intr.fy, "cx": intr.ppx, "cy": intr.ppy}
+        return make_view(cfg, name, color_bgr, depth_med, info)
     finally:
         try:
             pipe.stop()
@@ -155,6 +157,7 @@ def save_snapshot(views: dict[str, CameraView], out_dir: Path) -> Path:
             "fy": view.fy,
             "cx": view.cx,
             "cy": view.cy,
+            "rectified": True,       # 已修正镜头畸变和深度比例，重新加载时不再修一遍
         }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return out_dir
@@ -171,16 +174,5 @@ def load_snapshot(cfg: BenchConfig, snap_dir: Path) -> dict[str, CameraView]:
             raise FileNotFoundError(f"找不到快照图像 {snap_dir / f'{name}.png'}")
         depth = np.load(snap_dir / f"{name}_depth_m.npy").astype(np.float32)
         depth[(depth <= 0.12) | (depth >= 1.60)] = np.nan
-        m = meta[name]
-        views[name] = CameraView(
-            name=name,
-            serial=str(m["serial"]),
-            rgb_bgr=bgr,
-            depth_m=depth,
-            fx=float(m["fx"]),
-            fy=float(m["fy"]),
-            cx=float(m["cx"]),
-            cy=float(m["cy"]),
-            T_left_cam=cfg.T_left_from_cam(name),
-        )
+        views[name] = make_view(cfg, name, bgr, depth, meta[name], rectified=bool(meta[name].get("rectified")))
     return views

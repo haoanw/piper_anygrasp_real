@@ -13,7 +13,8 @@
 用法：
   python tools/calibrate_from_photos.py --mode rigid                      # 解一次，打印结果
   python tools/calibrate_from_photos.py --mode rigid --leave c035046      # 留出一个姿态，检查没用过的姿态偏多少毫米
-  python tools/calibrate_from_photos.py --mode rigid --write              # 把新的相机位姿写进 config/cameras.json
+  python tools/calibrate_from_photos.py --mode rigid --write              # 把新标定写进 config/
+  python tools/calibrate_from_photos.py --board <快照目录>... --write     # 用深度量木板平面，写进 config/task_roi.json
 """
 
 from __future__ import annotations
@@ -33,7 +34,8 @@ from scipy.spatial.transform import Rotation
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "src"), str(HERE)]
 
-from anygrasp_real.cameras import CameraView  # noqa: E402
+from anygrasp_real import CONFIG_DIR  # noqa: E402
+from anygrasp_real.cameras import CameraView, load_snapshot  # noqa: E402
 from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.kinematics import TIP_Z_M, PiperKinematics  # noqa: E402
 from anygrasp_real.lens import Lens  # noqa: E402
@@ -85,7 +87,7 @@ class Bench:
         self.q = np.array([v["q"] for v in V])
         self.uv = [np.concatenate([np.array(v["markers"][str(i)]) for i in sorted(CELLS)]) for v in V]
         self.W0, self.B0 = vec(np.array(S["camera_in_flange"])), vec(np.array(S["board_in_base"]))
-        old = json.loads((HERE / "../config/cameras_20261221.json").read_text())
+        old = json.loads((CONFIG_DIR / "frame_20261221.json").read_text())["cameras"]
         self.old = {c: np.array(old[n]["left_base_from_camera"]) for c, n in enumerate(CAMS)}
         self.cam_from_board = {c: self._board_pose(c) for c in (0, 1)}
 
@@ -280,12 +282,102 @@ def describe(F: Fit, x: np.ndarray, mode: str) -> None:
     print(f"   轮廓偏差（点数, 中位, 绝对中位）平均 {np.mean([v[2] for v in m.values()]):.2f} px  {m}")
 
 
+# ---------------------------------------------------------------- 写配置
+def _bounds(D: np.ndarray, lo_hi) -> list:
+    """旧坐标系里的盒子换到新坐标系后，取能包住它的正盒子。"""
+    c = np.array([[lo_hi[i][0], lo_hi[j][1], lo_hi[k][2]] for i in (0, 1) for j in (0, 1) for k in (0, 1)]) @ D[:3, :3].T + D[:3, 3]
+    return np.round([c.min(0), c.max(0)], 4).tolist()
+
+
+def write_config(F: Fit, x: np.ndarray) -> None:
+    """新的相机位姿、镜头，以及所有在旧坐标系里量的固定物，一起换到新坐标系。"""
+    D = F.correction(x)
+    old = json.loads((CONFIG_DIR / "frame_20261221.json").read_text())
+    move = lambda p: (D[:3, :3] @ np.asarray(p, float) + D[:3, 3])  # noqa: E731
+    cams = {"about": "2026-12-23 用已有照片重新标定（tools/calibrate_from_photos.py），修正了镜头畸变、深度比例和约 18 mm 的高度误差。"}
+    for c, n in enumerate(CAMS):
+        T = mat(x[6:12]) @ np.linalg.inv(F.bench.cam_from_board[c])
+        cams[n] = {"serial": old["cameras"][n]["serial"], "left_base_from_camera": T.tolist(), "lens": LENS[c].to_json()}
+    cams["left_base_from_right_base"] = (D @ np.array(old["cameras"]["left_base_from_right_base"])).tolist()
+    (CONFIG_DIR / "cameras.json").write_text(json.dumps(cams, indent=1, ensure_ascii=False) + "\n")
+
+    rig = json.loads((CONFIG_DIR / "rig.json").read_text())
+    for k in ("post_box_left", "machine_box_left"):
+        rig["bench"][k] = _bounds(D, old[k])
+    (CONFIG_DIR / "rig.json").write_text(json.dumps(rig, indent=1, ensure_ascii=False) + "\n")
+
+    task = json.loads((CONFIG_DIR / "task_roi.json").read_text())
+    b, bo = task["board"], old["board"]
+    mid = np.array([np.mean(bo["x_range_m"]), np.mean(bo["y_range_m"]), bo["surface_z_m"]])
+    centre, n = move(mid), D[:3, 2]
+    b["centre_xy_m"] = np.round(centre[:2], 4).tolist()
+    b["surface_z_m"], b["slope_xy"] = round(float(centre[2]), 4), np.round([-n[0] / n[2], -n[1] / n[2]], 5).tolist()
+    b["x_range_m"], b["y_range_m"] = (np.round(np.array(bo[k]) + centre[i] - mid[i], 4).tolist() for i, k in enumerate(("x_range_m", "y_range_m")))
+    task["safety"]["table_below_board_m"] = round(bo["surface_z_m"] - old["table_z_m"], 4)
+    k, ko = task["basket"], old["basket"]
+    at = np.array([*ko["center_xy_m"], ko["rim_z_fallback_m"]])
+    d = move(at) - at
+    k["center_xy_m"] = np.round(np.array(ko["center_xy_m"]) + d[:2], 4).tolist()
+    for i, r in enumerate(("roi_x_range_m", "roi_y_range_m")):
+        k[r] = np.round(np.array(ko[r]) + d[i], 4).tolist()
+    for r in ("rim_z_fallback_m", "handle_z_fallback_m", "max_drop_z_m", "min_drop_z_m"):
+        k[r] = round(ko[r] + d[2], 4)
+    k["drop_candidates_xy_m"] = np.round(np.array(ko["drop_candidates_xy_m"]) + d[:2], 4).tolist()
+    (CONFIG_DIR / "task_roi.json").write_text(json.dumps(task, indent=2, ensure_ascii=False) + "\n")
+    print(f"已写入 config/：木板中心 z={b['surface_z_m'] * 1000:.1f} mm，竹篮移动 {np.round(d * 1000, 1).tolist()} mm；接着跑 --board 用深度实测板面")
+
+
+def measure_board(snapshots: list[Path], write: bool) -> None:
+    """用两台相机的深度量木板上表面在 left_base 里的平面（逐张拟合，取中位数）。"""
+    fresh = load_bench_config()
+    cx, cy = fresh.board["centre_xy_m"]
+    (x0, x1), (y0, y1) = fresh.board["x_range_m"], fresh.board["y_range_m"]
+    rows = {n: [] for n in CAMS}
+    for d in snapshots:
+        for n, v in load_snapshot(fresh, d).items():
+            p, _ = v.unproject()
+            p = p[(p[:, 0] > x0 + 0.02) & (p[:, 0] < x1 - 0.02) & (p[:, 1] > y0 + 0.015) & (p[:, 1] < y1 - 0.02)]
+            h = fresh.height_above_board(p)
+            p, h = p[np.abs(h) < 0.03], h[np.abs(h) < 0.03]
+            if len(p) < 6000:
+                continue
+            cnt, e = np.histogram(h, np.arange(-0.03, 0.031, 0.001))
+            cnt = np.convolve(cnt, np.ones(5), "same")
+            low = np.flatnonzero(cnt > 0.5 * cnt.max())[0]                  # 板面是最低的那个大平面，物体平顶在它上面
+            pk = e[low + int(np.argmax(cnt[low : low + 6]))]
+            q = p[np.abs(h - pk) < 0.008]
+            for _ in range(8):
+                A = np.column_stack([q[:, 0] - cx, q[:, 1] - cy, np.ones(len(q))])
+                k = np.linalg.lstsq(A, q[:, 2], rcond=None)[0]
+                r = q[:, 2] - A @ k
+                q = q[np.abs(r) < max(2.5 * np.median(np.abs(r)), 0.0015)]
+            if len(q) > 5000:
+                rows[n].append([k[2], k[0], k[1], len(q)])
+    out = []
+    for n in CAMS:
+        R = np.array(rows[n])
+        m, sd = np.median(R, 0), np.percentile(np.abs(R - np.median(R, 0)), 80, axis=0)
+        out.append(m[:3])
+        print(f"  {n}: {len(R)} 张，木板中心 z={m[0] * 1000:.1f}±{sd[0] * 1000:.1f} mm，沿 x 倾斜 {np.degrees(np.arctan(m[1])):+.2f}±{np.degrees(sd[1]):.2f}°，沿 y {np.degrees(np.arctan(m[2])):+.2f}±{np.degrees(sd[2]):.2f}°")
+    z, a, b = np.mean(out, axis=0)
+    print(f"  两台平均：z={z * 1000:.1f} mm，倾斜 x {np.degrees(np.arctan(a)):+.2f}° y {np.degrees(np.arctan(b)):+.2f}°")
+    if write:
+        task = json.loads((CONFIG_DIR / "task_roi.json").read_text())
+        task["board"]["surface_z_m"], task["board"]["slope_xy"] = round(float(z), 4), [round(float(a), 5), round(float(b), 5)]
+        (CONFIG_DIR / "task_roi.json").write_text(json.dumps(task, indent=2, ensure_ascii=False) + "\n")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=("rigid", "zeros", "sag"), default="rigid")
     ap.add_argument("--leave", default="", help="留出的姿态名，逗号分隔")
+    ap.add_argument("--write", action="store_true", help="写进 config/")
+    ap.add_argument("--board", nargs="*", default=None, help="只量木板平面：给出快照目录")
     ap.add_argument("--save", default="", help="把解存成 .npy")
     args = ap.parse_args()
+    if args.board is not None:
+        measure_board([Path(p) for p in args.board], args.write)
+        return
     bench = Bench()
     shots, hard = load_shots()
     leave = [n for n in args.leave.split(",") if n]
@@ -297,6 +389,9 @@ def main() -> None:
         np.save(args.save, x)
     if not leave:
         describe(F, x, args.mode)
+        if args.write:
+            write_config(F, x)
+            return
     for n in leave or names:
         y, tip, sd = F.seen_offset(x, n)
         print(json.dumps({"mode": args.mode, "held_out": bool(leave), "pose": n, "tip_mm": np.round(tip * 1000).astype(int).tolist(),
