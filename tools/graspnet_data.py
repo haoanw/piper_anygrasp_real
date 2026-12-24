@@ -73,7 +73,7 @@ def main() -> None:
         got = C.look(K, cfg, chk, base, bg, rng, exam=False)
         if got is None:
             continue
-        name, parts, T, sc, views = got
+        name, parts, T, sc, views, _ = got
         o = sc.selected
         solid = S.ObjectSolid(o.surface if o.surface is not None and len(o.surface) >= 30 else o.points, hidden=o.hidden, space=sc.space)
         clear, judge = gs.clearance(solid.top), K.Judge(parts, T)
@@ -125,7 +125,7 @@ def main() -> None:
                 for i in rng.choice(idx, min(len(idx), 60), replace=False, p=w / w.sum()):
                     if len(tried) >= FROM_NET // 2:
                         break
-                    if not gs._reachable(Rg[i], tg[i]):
+                    if not gs.reach(Rg[i][None], tg[i][None]).any():
                         tried.append((i, -1.0))                  # 手臂够不着，也算不能用
                         continue
                     tried.append((i, float(attempt(Rg[i], tg[i], float(min(width[i] + 0.030, 0.095))))))

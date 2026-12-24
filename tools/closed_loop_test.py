@@ -22,7 +22,7 @@ import simkit as K  # noqa: E402
 
 from anygrasp_real import perception as P  # noqa: E402
 from anygrasp_real.config import load_bench_config  # noqa: E402
-from anygrasp_real.pipeline import PickPipeline  # noqa: E402
+from anygrasp_real.pipeline import PickPipeline, RobotError  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 
 
@@ -95,12 +95,15 @@ class Bench:
         if arm_type is not None:
             arm.__class__ = arm_type
         lines: list[str] = []
+        cut: list[bool] = []         # 第一张照片里，物体有没有被画面边缘切掉一部分
         runs = Path(tempfile.mkdtemp(prefix="pag_loop_"))
 
         def capture() -> dict:
             on = world.on_board()
             bg = self.bg_arm if np.abs(arm.q - cfg.left_arm.park).max() < 0.08 else self.bg_clear
             views, masks = K.render_views(cfg, bg, on, base, rng)
+            if not cut:
+                cut.extend(K.is_cut(m) for m in masks)
             if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
                 grow = K.jitter_masks(masks, rng)
                 P.sam_board_masks = lambda *a, **k: [m for m in grow if m.sum() >= 50]
@@ -115,12 +118,12 @@ class Bench:
         t0, trouble = time.time(), ""
         try:
             res = pipe.run(max_attempts=4 * len(items) + 2)
-        except SensingError as exc:
+        except (SensingError, RobotError) as exc:
             res, trouble = None, str(exc)
         size = lambda p, T: (np.ptp(np.concatenate([q.vertices for q in p]) @ T[:3, :3].T, axis=0) * 1000).round().tolist()  # noqa: E731
         need = [K.object_mass(p) * phys["density"] * 9.81 / (2 * phys["mu"] * phys["grip_n"]) for _, p, _ in items]
         return {
-            "k": k, "objects": [n for n, _, _ in items], "sizes": [size(p, T) for _, p, T in items], "where": world.where,
+            "k": k, "objects": [n for n, _, _ in items], "sizes": [size(p, T) for _, p, T in items], "where": world.where, "cut": cut,
             "load": [round(v, 2) for v in need],      # 重量 ÷ 最大摩擦力，接近或超过 1 就是物理上夹不住
             "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
             "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),

@@ -230,9 +230,23 @@ def random_object(rng: np.random.Generator, exam: bool = False) -> tuple[str, li
     return name, parts
 
 
+def random_spot(rng: np.random.Generator) -> np.ndarray:
+    """木板上随机一个位置（木板坐标系，物体中心）。"""
+    return rng.uniform([0.20, -0.08], [0.39, 0.09])
+
+
+def is_cut(mask: np.ndarray) -> bool:
+    """物体的轮廓有没有碰到画面边缘，也就是有一部分在画面外。"""
+    return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
+
+
 def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.ndarray]:
-    """SAM 的轮廓不会完全准。真实照片上量过：比深度图里的物体边缘小 2.6 像素左右，这里取缩小 0~4 像素。"""
-    return [cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(rng.integers(0, 5))) > 0 if m.sum() > 400 else m for m in masks]
+    """SAM 的轮廓不会完全准。真实照片上和彩色边缘比过：大多重合，差的时候在 -1 到 +2 像素之间。"""
+    out = []
+    for m in masks:
+        n = int(rng.choice([-1, 0, 0, 0, 1, 2]))
+        out.append((cv2.dilate if n > 0 else cv2.erode)(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=abs(n)) > 0 if n and m.sum() > 400 else m)
+    return out
 
 
 def _stl(m: trimesh.Trimesh) -> bytes:
@@ -360,6 +374,26 @@ def without_arm(cfg, bg: dict, base_views: dict[str, CameraView]) -> dict:
     return out
 
 
+def _nearer(depth: np.ndarray, up: int, left: int) -> np.ndarray:
+    """近处的物体在画面里往上胖 up 像素、往左胖 left 像素。"""
+    return cv2.erode(depth.astype(np.float32), np.ones((up + 1, left + 1), np.uint8), anchor=(0, 0))
+
+
+def _steep_edges(depth: np.ndarray, obj: np.ndarray, down: float, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """高物体的边缘不模糊，但会往外胖一圈。返回 (胖出来的深度图, 每个像素离这种陡边有多近 0~1)。数值见 segment.DEPTH_BLUR_PX 的说明。
+
+    down: 视线往下的分量，用来把沿视线的深度差换成高度差。
+    """
+    d = depth.astype(np.float32)
+    one = np.ones((3, 3), np.uint8)
+    step = cv2.dilate(d, one) - cv2.erode(d, one)
+    edge = (step * down > rng.uniform(0.040, 0.058)) & (cv2.dilate(obj.astype(np.uint8), one) > 0)
+    up, left = int(rng.choice([1, 2, 2, 3])), int(rng.integers(2, 8))
+    fat = _nearer(d, up, left)
+    near = cv2.dilate(edge.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))).astype(np.float32)
+    return fat, cv2.GaussianBlur(near, (0, 0), 1.5)
+
+
 def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.ndarray]], base_views: dict[str, CameraView], rng: np.random.Generator,
                  blur_px: float = 5.0, noise_m: float = 0.0011, xy_err_m: float = 0.0015) -> tuple[dict[str, CameraView], list[np.ndarray]]:
     """返回带物体的两台相机画面，以及 cam_high 里每个物体的真实轮廓。"""
@@ -412,9 +446,12 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         arm[bg_uv[tall, 1], bg_uv[tall, 0]] = True
         arm = (cv2.dilate(arm.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) & ~obj
         good = np.isfinite(comp) & ~arm
-        num = cv2.GaussianBlur(np.where(good, comp, 0).astype(np.float32), (0, 0), blur_px)
-        den = cv2.GaussianBlur(good.astype(np.float32), (0, 0), blur_px)
-        soft = num / np.maximum(den, 1e-3)
+        blur = lambda d: cv2.GaussianBlur(np.where(good, d, 0).astype(np.float32), (0, 0), blur_px) / np.maximum(cv2.GaussianBlur(good.astype(np.float32), (0, 0), blur_px), 1e-3)     # noqa: E731
+        solid = np.where(good, comp, blur(comp))
+        # 模糊的边也不正好在轮廓上：实测往上偏 0~3 像素、往左偏 0~4 像素
+        soft = blur(_nearer(solid, int(rng.integers(0, 4)), int(rng.integers(0, 5))))
+        fat, steep = _steep_edges(solid, obj, abs(float(v.T_left_cam[2, 2])), rng)
+        soft = steep * fat + (1.0 - steep) * soft
         zone = cv2.dilate(obj.astype(np.uint8), np.ones((41, 41), np.uint8)) > 0
         noise = cv2.GaussianBlur(rng.normal(0, 1, (H, W)).astype(np.float32), (0, 0), 2.5)
         noise *= noise_m / noise.std()

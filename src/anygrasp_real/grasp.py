@@ -90,9 +90,7 @@ def propose_grasps(
     if extra:
         A = cfg.T_board_left
         Rx = np.array([A[:3, :3] @ np.column_stack([np.cross(g.closing, g.approach), g.closing, g.approach]) for g in extra])
-        tx = apply(A, np.array([g.tip_left for g in extra]))
-        ok = np.array([sampler._reachable(r, t) for r, t in zip(Rx, tx)], dtype=bool)      # 手臂够不着的不要
-        R, tip = np.concatenate([R, Rx[ok]]), np.concatenate([tip, tx[ok]])
+        R, tip = np.concatenate([R, Rx]), np.concatenate([tip, apply(A, np.array([g.tip_left for g in extra]))])
     T = cfg.T_left_board
     body = apply(T, solid.V)
     if len(R):

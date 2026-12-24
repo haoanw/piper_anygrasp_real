@@ -290,32 +290,49 @@ class PickToBasketPlanner:
             Q = q0 + (targets - q0)[:, None] * a
             return quick(Q.reshape(-1, 6), width, field, carried=body).reshape(len(targets), -1).min(1)
 
-        near = np.array(spare)
+        keep, near = np.array(keep), np.array(spare)
         first = np.argsort(np.where(near >= ROOMY_M, 0.0, 1.0) + cost[keep], kind="stable")[:120]
-        idx, near = np.array(keep)[first], near[first]
-        near = np.minimum(near, room_on_way(q_home, hi[idx], open_m, None))
-        for via in ([], *[[v] for v in vias]):
-            if via and room_on_way(q_lift, np.array(via), opening, hull)[0] < 0.0:
-                continue
-            room = np.minimum(near, room_on_way(via[-1] if via else q_lift, hi[idx], opening, hull))
-            order = np.argsort(cost[idx] + 10.0 * np.maximum(0.0, 0.015 - room) + (room < ROOMY_M))        # 宽裕的路优先
-            for j in order[room[order] >= 0.0]:
-                if limit <= 0:
+        ways = [[], *([v] for v in vias if room_on_way(q_lift, v[None], opening, hull)[0] >= 0.0)]
+        tight: list[tuple[float, int, list[np.ndarray]]] = []
+
+        def walk(k: int, via: list[np.ndarray]) -> dict[str, Any] | None:
+            """细查一条完整的路：抬起 → 篮子上方 → 松手 → 退出 → 回到出发的位置。"""
+            q_hi, q_lo, worst = hi[k], lo[k], 999.0
+            for q0, q1, w, step, body in (
+                *((a, b, opening, 0.05, carried) for a, b in zip([q_lift, *via], [*via, q_hi])),
+                (q_hi, q_lo, opening, 0.035, carried), (q_lo, q_hi, open_m, 0.035, None), (q_hi, q_home, open_m, 0.05, None),
+            ):
+                ok, _, gap = self.checker.check_segment(q0, q1, w, step_rad=step, obs_tree=tree, carried=body)
+                worst = min(worst, gap)
+                if not ok:
+                    stats["basket_detail"] += 1
                     return None
-                limit -= 1
-                k = idx[j]
-                q_hi, q_lo, worst, ok = hi[k], lo[k], 999.0, True
-                for q0, q1, w, step, body in (
-                    *((a, b, opening, 0.05, carried) for a, b in zip([q_lift, *via], [*via, q_hi])),
-                    (q_hi, q_lo, opening, 0.035, carried), (q_lo, q_hi, open_m, 0.035, None), (q_hi, q_home, open_m, 0.05, None),
-                ):
-                    ok, why, gap = self.checker.check_segment(q0, q1, w, step_rad=step, obs_tree=tree, carried=body)
-                    worst = min(worst, gap)
-                    if not ok:
-                        break
-                if ok:
-                    return {"high": q_hi, "drop": q_lo, "via": via, "xyz": at[k], "gap": worst, "inside": float(inside[k])}
-                stats["basket_detail"] += 1
+            return {"high": q_hi, "drop": q_lo, "via": via, "xyz": at[k], "gap": worst, "inside": float(inside[k])}
+
+        # 分批粗查，代价小的先来；宽裕的路马上细查，窄的留到最后
+        for part in (first[i : i + 20] for i in range(0, len(first), 20)):
+            idx = keep[part]
+            home = np.minimum(near[part], room_on_way(q_home, hi[idx], open_m, None))
+            for via in ways:
+                on = np.flatnonzero(home >= 0.0)
+                if not len(on):
+                    break
+                room = np.minimum(home[on], room_on_way(via[-1] if via else q_lift, hi[idx[on]], opening, hull))
+                rank = cost[idx[on]] + 10.0 * np.maximum(0.0, 0.015 - room)
+                tight += [(float(rank[j]), int(idx[on[j]]), via) for j in np.flatnonzero((room >= 0.0) & (room < ROOMY_M))]
+                for j in np.argsort(rank)[: len(on)]:
+                    if room[j] < ROOMY_M:
+                        continue
+                    if limit <= 0:
+                        return None
+                    limit -= 1
+                    found_way = walk(int(idx[on[j]]), via)
+                    if found_way:
+                        return found_way
+        for _, k, via in sorted(tight, key=lambda t: t[0])[:limit]:
+            found_way = walk(k, via)
+            if found_way:
+                return found_way
         stats["basket_way"] += 1
         return None
 
@@ -364,7 +381,7 @@ class PickToBasketPlanner:
         opening_start: float,
         *,
         avoid: list[FailedGrasp] | None = None,
-        time_limit_s: float = 12.0,
+        time_limit_s: float = 30.0,
     ) -> tuple[PlannedPickAndPlace | None, dict[str, int]]:
         """返回 (计划, 各种原因被淘汰的次数)。avoid: 已经试过没抓住的抓法，类似的排到后面。"""
         obj = scene.selected

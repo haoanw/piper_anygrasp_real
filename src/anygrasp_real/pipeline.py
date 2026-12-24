@@ -358,7 +358,7 @@ class PickPipeline:
                 arm.move_path(way[: max(here, 1)][::-1], max_joint_speed_rad_s=speed * 0.55, label="原路退出")
                 arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed * 0.75, label="退回物体上方")
                 arm.move_to(wp["home"], max_joint_speed_rad_s=speed * 0.85, label="回到出发的位置")
-                arm.set_gripper(open_all, wait_s=0.3)
+                self._check_empty(arm)
                 self.step("park", "done")
                 return Attempt(False, note)
             self.log(f"碰到物体，夹爪读数 {touched * 1000:.1f}mm（预计 {plan.candidate.width_m * 1000:.0f}mm）")
@@ -381,7 +381,10 @@ class PickPipeline:
                 self.step("lift", "error")
             self.step("park", "running")
             arm.move_to(wp["home"], max_joint_speed_rad_s=speed * 0.85, label="回到出发的位置")
-            arm.set_gripper(open_all, wait_s=0.3)
+            if holding:
+                arm.set_gripper(open_all, wait_s=0.3)
+            else:
+                self._check_empty(arm)
             self.step("park", "done")
         return Attempt(holding, note, touched)
 
@@ -390,6 +393,12 @@ class PickPipeline:
         T = self.kin.fk_link6(q)
         tips = np.array([[x, 0.0, TIP_Z_M] for x in FINGER_X_M])
         return float(self.cfg.height_above_board(tips @ T[:3, :3].T + T[:3, 3]).min())
+
+    def _check_empty(self, arm: Arm) -> None:
+        """没抓成、回到高处以后合一下夹爪再张开。合不拢说明东西挂在手指上，不能带着它接着干。"""
+        if arm.set_gripper(0.0, wait_s=0.8) >= EMPTY_M:
+            raise RobotError("没抓稳，但有东西挂在夹爪上。请把它拿下来，再点「回停靠位」")
+        arm.set_gripper(float(self.cfg.safety["gripper_open_m"]), wait_s=0.6)
 
     def _let_go(self, arm: Arm, wp: dict[str, np.ndarray], speed: float) -> None:
         """在竹篮里松手，退出来以后合一下夹爪：合不拢说明东西还挂在手指上（扎进了纸盒、勾住了挂孔），回去再放一次。"""

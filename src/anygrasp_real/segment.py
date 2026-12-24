@@ -280,30 +280,6 @@ def drop_flat_noise(view: CameraView, cfg: BenchConfig, masks: list[np.ndarray],
     return out
 
 
-def widen_outlines(masks: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, always_px: int = 3, at_most_px: int = 7) -> list[np.ndarray]:
-    """把轮廓扩到深度图里物体真正的边缘，碰到别的物体或手臂就停。
-
-    真实照片上量过：SAM 的轮廓比深度里的物体边缘小 2~3 像素。偏大几个像素对抓取没有影响；偏小的话，
-    高物体边上那一圈会被当成旁边另有东西，抓法全错。所以先固定扩 3 像素，再往外扩到高度掉到一半的地方（边缘模糊的正中间）。
-    """
-    if not masks:
-        return masks
-    h = np.nan_to_num(height, nan=0.0).astype(np.float32)
-    near = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
-    half = [np.maximum(0.5 * cv2.dilate(np.where(m, h, 0.0).astype(np.float32), near), 0.012) for m in masks]      # 旁边 8 像素内物体高度的一半
-    out = [m.copy() for m in masks]
-    taken = np.logical_or.reduce(out) | blocked
-    for i in range(at_most_px):
-        kernel = np.ones((3, 3), np.uint8) if i % 2 else cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))     # 交替用，扩出来接近圆形
-        for m, limit in zip(out, half):
-            ring = (cv2.dilate(m.astype(np.uint8), kernel) > 0) & ~taken
-            if i >= always_px:
-                ring &= h > limit
-            m |= ring
-            taken |= ring
-    return out
-
-
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:
     """SAM 只分出物体的一部分时（黑色物体、贴着夹爪），把与它相连、同样高的像素补进来。
 
@@ -354,11 +330,14 @@ def hidden_continuation(
     view: CameraView, fit: BoardFit, height: np.ndarray, mask: np.ndarray, blocked: np.ndarray,
     other: CameraView | None = None, other_fit: BoardFit | None = None, reach_px: int = 30,
 ) -> np.ndarray:
-    """物体被手臂挡住的那一侧，假设它以同样高度继续延伸 reach_px 像素（约 35mm），返回这些假想点 (N, 3)。
+    """物体被手臂挡住、或者伸出画面的那一侧，假设它以同样高度继续延伸 reach_px 像素（约 35mm），返回这些假想点 (N, 3)。
 
     看不到不等于没有：抓取时手指不能落在这里，也不能把遮挡边界当成物体边缘去夹。
     另一台相机能看穿的地方（确实是空的）会去掉。
     """
+    pad = lambda a, v: np.pad(a, reach_px, constant_values=v)       # noqa: E731  画面外也算挡住
+    mask, blocked, height = pad(mask, False), pad(blocked, True), pad(height, np.nan)
+    view = dataclasses.replace(view, cx=view.cx + reach_px, cy=view.cy + reach_px)
     edge = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     if (edge & blocked).sum() < 8:
         return np.zeros((0, 3), dtype=np.float64)
@@ -386,7 +365,10 @@ def hidden_continuation(
     return p
 
 
-DEPTH_BLUR_PX = 5.0      # D435 在物体边缘把高度抹成约 ±6 像素的斜坡，实测相当于这么大 sigma 的模糊
+# D435 的边缘有两种样子（真实照片上逐个物体量过）：高度差 4~5 cm 以内，抹成约 ±6 像素的斜坡；再高的物体边缘是陡的，
+# 但会往外胖一圈（画面里往上 2~3 像素、往左 2~7 像素）。彩色照片里的轮廓两种情况下都是准的。
+DEPTH_BLUR_PX = 5.0      # 斜坡相当于这么大 sigma 的模糊
+FAT_EDGE_PX = 9          # 胖出来的一圈最多这么宽
 
 
 def _blur(x: np.ndarray, sigma: float = DEPTH_BLUR_PX) -> np.ndarray:
@@ -424,6 +406,20 @@ def _slope(h: np.ndarray, weight: np.ndarray, sigma: float = 4.0) -> tuple[np.nd
     return (cyy * cxh - cxy * cyh) / det, (cxx * cyh - cxy * cxh) / det
 
 
+def _near_steep_edge(height: np.ndarray, mask: np.ndarray, reach_px: int = 10) -> np.ndarray:
+    """(H, W) 0~1：离陡边有多近。1 = 紧挨着，这里没有模糊，量到的高度就是对的。"""
+    h = np.nan_to_num(height).astype(np.float32)
+    span = lambda k: cv2.dilate(h, np.ones((k, k), np.uint8)) - cv2.erode(h, np.ones((k, k), np.uint8))      # noqa: E731
+    k = 2 * FAT_EDGE_PX + 1
+    beside = (cv2.dilate(mask.astype(np.uint8), np.ones((k, k), np.uint8)) > 0) & (cv2.erode(mask.astype(np.uint8), np.ones((9, 9), np.uint8)) == 0)
+    whole = span(k)
+    steep = beside & (whole > 0.025) & (span(3) > 0.5 * whole)       # 模糊的边 3 个像素里最多变 2 成
+    if steep.sum() < 5:
+        return np.zeros(height.shape, dtype=np.float32)
+    dist = cv2.distanceTransform((~steep).astype(np.uint8), cv2.DIST_L2, 5)
+    return np.clip(1.0 - (dist - reach_px) / 4.0, 0.0, 1.0).astype(np.float32)
+
+
 def true_height(height: np.ndarray, mask: np.ndarray, ground: np.ndarray, holes: np.ndarray | None = None, rounds: int = 3) -> np.ndarray:
     """还原 D435 的边缘模糊，返回轮廓内的真实高度图（轮廓外、没有深度的地方为 0）。
 
@@ -439,21 +435,22 @@ def true_height(height: np.ndarray, mask: np.ndarray, ground: np.ndarray, holes:
     v, u = np.nonzero(m)
     box = (slice(max(0, v.min() - 30), v.max() + 31), slice(max(0, u.min() - 30), u.max() + 31))
     m = m[box]
-    solid = m if holes is None else m | holes[box]
+    fat = cv2.dilate(m.astype(np.uint8), np.ones((3, 3), np.uint8), anchor=(0, 0)) > 0       # 模糊的中心比轮廓偏左上 1~2 像素
+    solid = fat if holes is None else fat | holes[box]
     w = _blur(solid)
     y = np.nan_to_num(height[box]) - _blur(np.where(solid, 0.0, ground[box]))
-    sure = m & (w > 0.5)
-
-    def limit(h: np.ndarray) -> np.ndarray:
-        top = np.percentile(h[sure], 98) if sure.sum() >= 20 else np.percentile(h[m], 85)
-        return np.where(m, np.clip(h, 0.0, max(1.05 * float(top), 0.002)), 0.0).astype(np.float32)
+    # 最高不超过中间量得准的部分，边缘放大得再多也不会冒尖
+    inner = m & (w >= 0.9 * w[m].max())
+    cap = max(1.05 * float(np.percentile((y / np.maximum(w, 0.25))[inner], 98)), 0.002)
+    limit = lambda h: np.where(m, np.clip(h, 0.0, cap), 0.0).astype(np.float32)      # noqa: E731
 
     h = limit(y / np.maximum(w, 0.25))
     wx, wy = (cv2.Sobel(w, cv2.CV_32F, dx, 1 - dx, ksize=3) / 8.0 for dx in (1, 0))
     for _ in range(rounds):
         gx, gy = _slope(h, m.astype(np.float32))
         h = limit((y - DEPTH_BLUR_PX**2 * (wx * gx + wy * gy)) / np.maximum(w, 0.25))
-    out[box] = h
+    steep = _near_steep_edge(height[box], m)
+    out[box] = np.where(m, steep * np.maximum(np.nan_to_num(height[box]), 0.0) + (1.0 - steep) * h, 0.0)
     return out
 
 
@@ -469,13 +466,19 @@ def surface_points(
 
 
 def clean_height(height: np.ndarray, masks: list[np.ndarray], ground: np.ndarray, blocked: np.ndarray) -> np.ndarray:
-    """按轮廓清理过的高度图：轮廓内还原边缘模糊，轮廓外 25 像素内的拖影归零。"""
+    """按轮廓清理过的高度图：轮廓内还原边缘模糊，轮廓外 25 像素内的拖影、紧贴轮廓的一圈"胖边"归零。"""
     out = height.copy()
     if not masks:
         return out
     inside = np.logical_or.reduce(masks)
     peak = cv2.dilate(np.where(inside & np.isfinite(height), height, 0.0).astype(np.float32), np.ones((51, 51), np.uint8))
-    halo = ~inside & np.isfinite(height) & (peak > 0.004) & (height < 0.65 * peak)
+    outside = ~inside & np.isfinite(height) & (peak > 0.004)
+    halo = outside & (height < 0.65 * peak)
+    # 和物体一样高、但只有窄窄一圈的是胖边；成片的才是旁边真有东西
+    high = (outside & ~halo).astype(np.uint8)
+    disc = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))      # noqa: E731
+    solid = cv2.dilate(cv2.morphologyEx(high, cv2.MORPH_OPEN, disc(FAT_EDGE_PX // 2 + 1)), disc(2)) > 0
+    halo |= (high > 0) & ~solid & (cv2.dilate(inside.astype(np.uint8), disc(FAT_EDGE_PX)) > 0)
     out[halo] = ground[halo]
     for m in masks:
         sel = m & np.isfinite(height)

@@ -40,11 +40,11 @@ def setup():
 
 
 def look(K, cfg, chk, base, bg, rng, exam=True):
-    """随机放一个物体、拍照、识别。返回 (名字, 零件, 位姿, 场景, 相机画面)；看不见或放不稳返回 None。"""
+    """随机放一个物体、拍照、识别。返回 (名字, 零件, 位姿, 场景, 相机画面, 有没有被画面切掉)；看不见或放不稳返回 None。"""
     from anygrasp_real import perception as P
 
     name, parts = K.random_object(rng, exam=exam)
-    T = K.settle(parts, rng, rng.uniform([0.22, -0.06], [0.37, 0.07]), bool(rng.random() < 0.5)) if parts else None
+    T = K.settle(parts, rng, K.random_spot(rng), bool(rng.random() < 0.5)) if parts else None
     if T is None:
         return None
     views, masks = K.render_views(cfg, bg, [(parts, T)], base, rng)
@@ -55,7 +55,7 @@ def look(K, cfg, chk, base, bg, rng, exam=True):
         sc = P.perceive_scene(cfg, views, chk, cfg.left_arm.look, 0.095)
     except P.SensingError:
         return None
-    return None if sc.selected is None else (name, parts, T, sc, views)
+    return None if sc.selected is None else (name, parts, T, sc, views, K.is_cut(masks[0]))
 
 
 def run(part: int, n: int, out: str, budget: float) -> None:
@@ -80,7 +80,7 @@ def run(part: int, n: int, out: str, budget: float) -> None:
             got = look(K, cfg, chk, base, bg, rng)
             if got is None:
                 continue
-            name, parts, T, sc, views = got
+            name, parts, T, sc, views, cut = got
             o = sc.selected
             pts = o.surface if o.surface is not None and len(o.surface) >= 30 else o.points
             solid = S.ObjectSolid(pts, hidden=o.hidden, space=sc.space)
@@ -90,7 +90,7 @@ def run(part: int, n: int, out: str, budget: float) -> None:
             t_cgn = time.time() - t0
             Rg = np.array([A[:3, :3] @ np.column_stack([np.cross(g.closing, g.approach), g.closing, g.approach]) for g in raw]).reshape(-1, 3, 3)
             tg = apply(A, np.array([g.tip_left for g in raw])) if raw else np.zeros((0, 3))
-            reach = np.array([gs._reachable(r, t) for r, t in zip(Rg, tg)], dtype=bool)       # 手臂够不着的不算
+            reach = gs.reach(Rg, tg).any(1)          # 手臂够不着的不算
             choice: dict[str, tuple] = {}
 
             def first(key, R, tip):          # 用打分网络或公式排序后的第一个
@@ -111,7 +111,7 @@ def run(part: int, n: int, out: str, budget: float) -> None:
             for g, Ri, ti in zip(raw, Rg, tg):    # GraspNet 自己的排序：第一个手臂够得着的；手指会碰板就沿来路抬高一点
                 low = ti[2] - 0.011 * abs(Ri[2, 0])
                 ti = ti - max(0.0, clear - low) / max(-Ri[2, 2], 0.3) * Ri[:, 2]
-                if gs._reachable(Ri, ti):
+                if gs.reach(Ri[None], ti[None]).any():
                     choice["cgn"] = (Ri, ti, min(g.width_m + 0.030, 0.095), g.score)
                     break
             judge = K.Judge(parts, T)
@@ -123,7 +123,7 @@ def run(part: int, n: int, out: str, budget: float) -> None:
                 T6[:3, :3], T6[:3, 3] = R_, tip_ - 0.143 * R_[:, 2]
                 return judge.run(T6, opening, err=np.append(r.normal(0, [0.0030, 0.0030, 0.0015]), r.normal(0, np.radians(2.0))))["ok"]
 
-            row = {"k": k, "seed": seed, "name": name, "size": np.round((o.high - o.low) * 1000).tolist(), "n_geo": len(R), "n_cgn": len(raw), "n_reach": int(reach.sum()), "t_cgn": round(t_cgn, 1)}
+            row = {"k": k, "seed": seed, "name": name, "cut": cut, "size": np.round((o.high - o.low) * 1000).tolist(), "n_geo": len(R), "n_cgn": len(raw), "n_reach": int(reach.sum()), "t_cgn": round(t_cgn, 1)}
             done: dict[bytes, float] = {}
             for key, (R_, tip_, op, p) in choice.items():
                 tag = np.round(np.r_[R_.ravel(), tip_, op], 4).tobytes()

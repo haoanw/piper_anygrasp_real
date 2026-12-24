@@ -46,7 +46,7 @@ def main() -> None:
             break
         rng = np.random.default_rng([batch, k])
         name, parts = K.random_object(rng, exam=os.environ.get("EXAM") == "1")
-        T = K.settle(parts, rng, rng.uniform([0.22, -0.06], [0.37, 0.07]), bool(rng.random() < 0.5)) if parts else None
+        T = K.settle(parts, rng, K.random_spot(rng), bool(rng.random() < 0.5)) if parts else None
         if T is None:
             continue
         views, masks = K.render_views(cfg, bg, [(parts, T)], base, rng)
@@ -65,7 +65,7 @@ def main() -> None:
         if not len(R):
             continue
         ev = so.evaluate(R, tip)
-        ok = np.flatnonzero(ev.ok)
+        ok = np.flatnonzero(ev.ok & gs.reach(R, ev.tip).any(1))
         if not len(ok):
             continue
         # 一半是打分网络最看好的（它看走眼的往往就是这些），其余按公式分数加权随机挑，好坏都要有
@@ -87,7 +87,7 @@ def main() -> None:
             res.append([r["ok"], r["rise_mm"], r["held_mm"], r["pushed_mm"], r["press_n"]])
         S = K.true_top_points(parts, T)
         rows.append({
-            "obj": name, "batch": batch, "k": k, "mass": K.object_mass(parts), "pieces": len(sc.objects),
+            "obj": name, "batch": batch, "k": k, "mass": K.object_mass(parts), "pieces": len(sc.objects), "cut": K.is_cut(masks[0]),
             "surface": pts.astype(np.float32), "hidden": None if o.hidden is None else np.asarray(o.hidden, np.float32),
             "truth": np.asarray(S, np.float32)[:: max(1, len(S) // 4000)],
             "R": Rs.astype(np.float32), "tip": ev.tip.astype(np.float32), "opening": ev.opening.astype(np.float32), "width": ev.width.astype(np.float32),

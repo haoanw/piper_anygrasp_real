@@ -19,7 +19,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .config import BenchConfig
+from .config import BenchConfig, apply
 from .grasp_net import grasp_net
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
 from .segment import SeenSpace
@@ -341,19 +341,24 @@ class GraspSampler:
         """手指最低点离板面的距离：普通物体 3mm，扁平物体压低到 1.5mm，否则夹不住边。"""
         return float(np.interp(top_m, [0.006, 0.014], [0.0015, 0.003]))
 
-    def _reachable(self, R: np.ndarray, tip: np.ndarray) -> bool:
-        if self.kin is None:
-            return True
-        for s in (1.0, -1.0):
-            T = np.eye(4)
-            T[:3, :3] = R @ np.diag([s, s, 1.0])
-            T[:3, 3] = tip - TIP_Z_M * R[:, 2]
-            T = self.cfg.T_left_board @ T
-            if self.kin.analytic_ik_link6(T):
-                T[:3, 3] -= 0.06 * T[:3, 2]
-                if self.kin.analytic_ik_link6(T):
-                    return True
-        return False
+    def reach(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
+        """(N, 2) 手臂做不做得到：抓取点、沿手指方向退出、直着抬起都够得着，手腕也不用翻。两列对应腕部相机的两个朝向。"""
+        out = np.ones((len(R), 2), dtype=bool)
+        if self.kin is None or not len(R):
+            return out
+        A = self.cfg.T_left_board
+        for j, s in enumerate((1.0, -1.0)):
+            T = np.tile(np.eye(4), (len(R), 1, 1))
+            T[:, :3, :3] = A[:3, :3] @ R @ np.diag([s, s, 1.0])
+            T[:, :3, 3] = apply(A, tip) - TIP_Z_M * T[:, :3, 2]
+            q, ok = self.kin.ik_batch(T, np.tile(self.cfg.left_arm.look, (len(R), 1)))
+            for step in (-0.050 * T[:, :3, 2], 0.065 * A[:3, 2]):
+                T2 = T.copy()
+                T2[:, :3, 3] += step
+                q2, ok2 = self.kin.ik_batch(T2, q)
+                ok = ok & ok2 & (np.abs(q2 - q).max(1) < 1.0)
+            out[:, j] = ok
+        return out
 
     def orientations(self, solid: ObjectSolid) -> list[np.ndarray]:
         occ = np.argwhere(solid.height_map > 0).astype(np.float64)
@@ -363,17 +368,18 @@ class GraspSampler:
             for v in vec.T:     # 物体自身的主轴方向也要试，不受 15° 间隔限制
                 a = float(np.arctan2(v[1], v[0])) % np.pi
                 yaws = [y for y in yaws if abs((y - a + np.pi / 2) % np.pi - np.pi / 2) > np.radians(4)] + [a]
-        out = []
-        target = solid.com.copy()
-        target[2] = max(self.board_z + 0.006, self.board_z + solid.top - 0.035)
+        R = []
         for yaw in yaws:
             close = np.array([np.cos(yaw), np.sin(yaw), 0.0])
             for tilt in self.TILTS_DEG:
                 app = _axis_rot(close, np.radians(tilt)) @ np.array([0.0, 0.0, -1.0])
-                R = np.column_stack([np.cross(close, app), close, app])
-                if self._reachable(R, target):
-                    out.append(R)
-        return out
+                R.append(np.column_stack([np.cross(close, app), close, app]))
+        R = np.array(R)
+        # 高物体的上部往往够不着，下半截却可以：几个高度里有一个行就留下，每个候选自己够不够得着在 rank 里再查
+        ok = np.zeros(len(R), dtype=bool)
+        for z in (solid.top - 0.035, 0.5 * solid.top, 0.015):
+            ok |= self.reach(R, np.tile([solid.com[0], solid.com[1], self.board_z + max(z, 0.006)], (len(R), 1))).any(1)
+        return list(R[ok])
 
     def sample(self, solid: ObjectSolid) -> tuple[np.ndarray, np.ndarray]:
         """返回 (R, tip)：每个朝向下，每个切面里能被跨住的材料段。"""
@@ -432,7 +438,8 @@ class GraspSampler:
     def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int) -> tuple[np.ndarray, Evaluated, np.ndarray]:
         """评估 → 粗选 → 网络打分 → 去重。返回 (R, 评估结果, 预计成功率)，从好到坏。"""
         ev = solid.evaluate(R, tip)
-        pick = np.flatnonzero(ev.ok)
+        ev.camera_ok &= self.reach(R, ev.tip)
+        pick = np.flatnonzero(ev.ok & ev.camera_ok.any(1))
         pick = pick[np.argsort(-ev.score[pick])][:500]
         sub = Evaluated(*(getattr(ev, f.name)[pick] for f in dataclasses.fields(Evaluated)))
         Rk = R[pick]

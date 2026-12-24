@@ -40,7 +40,6 @@ from .segment import (
     register_to_board,
     sam_board_masks,
     surface_points,
-    widen_outlines,
 )
 
 
@@ -300,7 +299,7 @@ def _find_objects(
     if use_sam:
         try:
             masks = drop_flat_noise(v_high, cfg, sam_board_masks(v_high, cfg, blocked), height, blocked)
-            groups = widen_outlines(grow_to_full_height(group_parts(masks, height), height, blocked), height, blocked)
+            groups = grow_to_full_height(group_parts(masks, height), height, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 
