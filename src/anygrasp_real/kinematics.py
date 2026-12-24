@@ -228,6 +228,20 @@ class PiperKinematics:
             J[3:, i] = z_i
         return J
 
+    def nudge(self, q0: np.ndarray, T: np.ndarray) -> np.ndarray:
+        """从 q0 挪几毫米、几度到 link6 位姿 T。指尖的位置要准，姿态允许差一点点：手腕接近伸直时，姿态也要分毫不差的话关节 4、6 会甩开几十度。"""
+        q, free = np.array(q0, dtype=np.float64), np.ones(6, dtype=bool)
+        for _ in range(6):
+            P, J = self.fk_link6(q), self.jacobian_link6(q)
+            lever = TIP_Z_M * P[:3, 2]
+            move = (T[:3, 3] + TIP_Z_M * T[:3, 2]) - (P[:3, 3] + lever)
+            turn = sum(np.cross(P[:3, k], T[:3, k]) for k in range(3)) / 2.0
+            A = np.vstack([(J[:3] + np.cross(J[3:].T, lever).T) / 0.0005, J[3:] / 0.02, np.eye(6) / 0.1])        # 差 0.5 mm、1 度、关节多转 6 度，一样难受
+            q[free] += np.linalg.lstsq(A[:, free], np.concatenate([move / 0.0005, turn / 0.02, (q0 - q) / 0.1]), rcond=None)[0]
+            free &= (q >= self.lower) & (q <= self.upper)        # 到限位的关节停在那里，别的关节接着补
+            q = np.clip(q, self.lower, self.upper)
+        return q
+
     def dls_ik_link6(
         self,
         T_link6: np.ndarray,

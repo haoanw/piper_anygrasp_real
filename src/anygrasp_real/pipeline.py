@@ -18,7 +18,7 @@ from .cameras import CameraView, save_snapshot
 from .collision import CollisionChecker
 from .config import BenchConfig
 from .grasp import propose_grasps
-from .gripper_view import GripperView
+from .gripper_view import USUAL_M, GripperView
 from .kinematics import TIP_Z_M, PiperKinematics
 from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, surroundings
 from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
@@ -428,17 +428,15 @@ class PickPipeline:
             self.log("没看清夹爪，按标定的位置伸下去。")
             return plan.approach_path, plan.lift_path
         off = float(np.linalg.norm(seen.shift))
-        if not seen.normal:
-            self.log(f"⚠️ 照片里夹爪的位置和计算的差 {off * 1000:.0f}mm，标定可能变了（相机被碰过，或者螺丝松了），请检查。")
+        text = f"照片里夹爪比计算的偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°"
+        if not seen.small:
+            self.log(f"⚠️ {text}，太多了，没有补。标定可能变了（相机被碰过，或者螺丝松了），请检查。")
             return plan.approach_path, plan.lift_path
-        path = np.array([*plan.approach_path, *plan.lift_path])
-        moved, ok = self.kin.ik_batch(seen.undo(np.array([self.kin.fk_link6(p) for p in path])), path)
-        if not ok.all() or float(np.abs(moved - path).max()) > 0.15:
-            self.log(f"夹爪偏了 {off * 1000:.1f}mm，但补不过去，按原计划走。")
-            return plan.approach_path, plan.lift_path
-        self.log(f"照片里夹爪比计算的偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°，伸下去时补上。")
+        path = [*plan.approach_path, *plan.lift_path]
+        moved = [self.kin.nudge(p, T) for p, T in zip(path, seen.undo(np.array([self.kin.fk_link6(p) for p in path])))]
+        self.log(f"{text}，伸下去时补上。" + ("⚠️ 偏得比平时多，建议重新标定。" if off > USUAL_M else ""))
         n = len(plan.approach_path)
-        return list(moved[:n]), list(moved[n:])
+        return moved[:n], moved[n:]
 
     def _fingertip_height(self, q: np.ndarray) -> float:
         """指尖最低的地方离板面多高。"""

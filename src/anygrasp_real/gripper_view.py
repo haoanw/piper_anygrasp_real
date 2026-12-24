@@ -22,7 +22,8 @@ FAT_PX = 1.0               # 照片里的轮廓会整体胀一点或缩一点（
 WORTH = 20.0               # 轮廓点彼此不独立，一台相机最多当这么多个独立的点
 MIN_POINTS = 25            # 至少对上这么多个轮廓点才算数
 MAX_MISS_PX = 1.3          # 对好以后轮廓和边缘还差这么多，说明没对准
-MAX_SHIFT_M = np.array([0.012, 0.012, 0.007])      # 差得比这还多，就不是正常的标定误差了；高度方向更严，往下补多了会顶到木板
+MAX_SHIFT_M = np.array([0.020, 0.020, 0.012])      # 差得比这还多就不敢补了
+USUAL_M = 0.010            # 标定误差一般不超过这么多
 COVER_PX = 5               # 手腕相机挡住的地方，连同它的边缘，都不拿来对
 STEPS = [14, 11, 9, 7, 6, 5, 5, 5]                 # 每一轮在轮廓两边找多远（像素）
 
@@ -52,8 +53,8 @@ class Seen:
         return self.points >= MIN_POINTS and self.miss_px <= MAX_MISS_PX
 
     @property
-    def normal(self) -> bool:
-        """差的这点距离像不像正常的标定误差。"""
+    def small(self) -> bool:
+        """差得不太离谱，可以补。"""
         return bool((np.abs(self.shift) <= MAX_SHIFT_M).all())
 
 
