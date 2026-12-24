@@ -495,6 +495,26 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
     return out, masks
 
 
+def paint_gripper(views: dict[str, CameraView], T_board_link6: np.ndarray, opening_m: float, wrist_camera: np.ndarray, rng: np.random.Generator) -> None:
+    """把黑色的夹爪和挡在它上面的手腕相机画进彩色照片（深度不管）。边缘随机胀缩半个像素左右，和真照片一样不会和模型严丝合缝。"""
+    from anygrasp_real.gripper_view import _parts
+
+    for v in views.values():
+        big, shown = np.zeros((v.rgb_bgr.shape[0] * 4, v.rgb_bgr.shape[1] * 4), np.uint8), v.rgb_bgr.shape[1::-1]
+        at = lambda p, v=v: np.round((v.project(p @ T_board_link6[:3, :3].T + T_board_link6[:3, 3]) + 0.5) * 4 - 0.5)       # noqa: E731
+        for vert, face, _, move in _parts():
+            for tri in at(vert + move * opening_m)[face].astype(np.int32):
+                if (np.abs(tri) < 32000).all():
+                    cv2.fillConvexPoly(big, tri, 255)
+        n = int(rng.integers(-3, 4))
+        if n:
+            big = (cv2.dilate if n > 0 else cv2.erode)(big, np.ones((3, 3), np.uint8), iterations=abs(n))
+        box = cv2.fillConvexPoly(np.zeros_like(big), cv2.convexHull(at(wrist_camera).astype(np.int32)), 255)
+        for m, tone in ((big, 35), (box, 165)):
+            a = cv2.GaussianBlur(cv2.resize(m, shown, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0, (0, 0), 0.8)[..., None]
+            v.rgb_bgr[:] = np.clip(v.rgb_bgr * (1 - a) + rng.normal(tone, 6, v.rgb_bgr.shape[:2])[..., None] * a, 0, 255).astype(np.uint8)
+
+
 def true_top_points(parts: list[trimesh.Trimesh], T: np.ndarray, cell: float = 0.0015) -> np.ndarray:
     """从上往下看到的真实表面（每 1.5mm 一格取最高点），相当于完美感知。"""
     s, _ = trimesh.sample.sample_surface(trimesh.util.concatenate(parts), 200000, seed=3)
@@ -764,16 +784,19 @@ class SimArm(Gripping):
 
     def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float:
         self.active = True
-        way = [self.q, *waypoints]
+        self._way = [self.q, *waypoints]
         self.move_path(waypoints, max_joint_speed_rad_s=max_joint_speed_rad_s)
         w, end = self.world, self.q
-        hand = w.d.qpos[w.h : w.h + 3].copy()
-        gap = float(np.linalg.norm(hand - self._pose(end)[:3, 3]))
+        gap = float(np.linalg.norm(w.d.qpos[w.h : w.h + 3] - self._pose(end)[:3, 3]))
         if gap < 0.004:
             return 0.0
-        # 手指顶在东西上：卸掉压力，停在手现在的位置，关节读数也是那里的（相当于真机的 hold_here）
-        dense = [a + (b - a) * k / 5 for a, b in zip(way[:-1], way[1:]) for k in range(6)]
+        self.hold_here()
+        return max(gap / 0.45, float(np.abs(self.q - end).max()))
+
+    def hold_here(self) -> None:
+        """手指顶在东西上时卸掉压力：停在手现在的位置，关节读数也是那里的。"""
+        hand = self.world.d.qpos[self.world.h : self.world.h + 3].copy()
+        dense = [a + (b - a) * k / 5 for a, b in zip(self._way[:-1], self._way[1:]) for k in range(6)]
         self.q = min(dense, key=lambda q: float(np.linalg.norm(self._pose(q)[:3, 3] - hand)))
         self.err = self.err.copy()
         self.err[:3, 3] += hand - self._pose(self.q)[:3, 3]
-        return max(gap / 0.45, float(np.abs(self.q - end).max()))

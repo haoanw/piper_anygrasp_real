@@ -14,7 +14,7 @@
     "z_max_m": 0.36,
     "cluster_radius_m": 0.012,
     "min_cluster_points": 60,
-    "min_graspable_height_m": 0.0035,
+    "min_graspable_height_m": 0.0025,
     "centre_xy_m": [
       0.2937,
       0.0027

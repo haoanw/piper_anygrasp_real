@@ -84,18 +84,13 @@ def main() -> None:
             T6[:3, :3], T6[:3, 3] = R, tip - 0.143 * R[:, 2]
             return judge.run(T6, opening, err=K.random_error(rng))["ok"]
 
-        # 几何方法的抓法：成功的拿来教方向和宽度
+        # 几何方法找到、打分网络看好的抓法（互不重复）：真抓成功的拿来教方向和宽度
         R, tip = gs.sample(solid)
         good = []
         if len(R):
-            ev = solid.evaluate(R, tip)
-            ok = np.flatnonzero(ev.ok)
-            if len(ok):
-                w = 0.1 + ev.score[ok]
-                for i in rng.choice(ok, min(FROM_GEO, len(ok)), replace=False, p=w / w.sum()):
-                    if attempt(R[i], ev.tip[i], float(ev.opening[i])):
-                        good.append(np.r_[R[i].ravel(), ev.tip[i], ev.width[i]])
-        out = {"name": name, "batch": batch, "k": k, "good": np.array(good, np.float32).reshape(-1, 13), "views": []}
+            R, ev, _ = gs.rank(solid, R, tip, FROM_GEO)
+            good = [np.r_[R[i].ravel(), ev.tip[i], ev.width[i]] for i in range(len(R)) if attempt(R[i], ev.tip[i], float(ev.opening[i]))]
+        out = {"name": name, "batch": batch, "k": k, "clear": clear, "good": np.array(good, np.float32).reshape(-1, 13), "views": []}
         lo, hi = o.low - [0.028, 0.028, 0.015], o.high + [0.028, 0.028, 0.025]
         for cam in views:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -115,7 +110,7 @@ def main() -> None:
             Rg = np.stack([np.cross(G[:, :3, 0], G[:, :3, 2]), G[:, :3, 0], G[:, :3, 2]], axis=2)
             tg = G[:, :3, 3] + (0.1034 + 0.015) * G[:, :3, 2]
             width = 2.0 * np.linalg.norm(G[:, :3, 3] + 0.1034 * G[:, :3, 2] - pts, axis=1)
-            on = np.all((pts > lo) & (pts < hi) & (pts[:, 2:] > 0.004), axis=1) & (Rg[:, 2, 2] < 0.15)
+            on = np.all((pts > lo) & (pts < hi) & (pts[:, 2:] > min(0.004, 0.4 * solid.top)), axis=1) & (Rg[:, 2, 2] < 0.15)
             low = tg[:, 2] - 0.011 * np.abs(Rg[:, 2, 0])
             tg = tg - (np.maximum(0.0, clear - low) / np.maximum(-Rg[:, 2, 2], 0.3))[:, None] * Rg[:, :, 2]
             idx = np.flatnonzero(on)

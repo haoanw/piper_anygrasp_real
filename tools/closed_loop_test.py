@@ -3,6 +3,7 @@
 用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many]
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
+AIM=0 时抓之前不看夹爪，用来比较这一步有没有用。
 CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准差）改成 5 mm，用来看成功率对标定有多敏感。
 物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，OBJECTS=flat 时用随机的薄片和细杆，ONLY="名字 名字 ..." 时只用这些。
 """
@@ -106,6 +107,8 @@ class Bench:
             on = world.on_board()
             bg = self.bg_arm if np.abs(arm.q - cfg.left_arm.park).max() < 0.08 else self.bg_clear
             views, masks = K.render_views(cfg, bg, on, base, rng)
+            if np.abs(arm.q - cfg.left_arm.park).max() > 0.08 and np.abs(arm.q - cfg.left_arm.look).max() > 0.08:      # 手在物体上方，相机看得到
+                K.paint_gripper(views, arm._pose(arm.q), arm.read()[1], pipe.checker.camera_body, rng)
             if not cut:
                 cut.extend(K.is_cut(m) for m in masks)
             if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
@@ -118,6 +121,8 @@ class Bench:
             d.mkdir()
             return d
 
+        if os.environ.get("AIM") == "0":         # 不看夹爪，直接按标定的位置伸下去，用来比较
+            PickPipeline._aim = lambda self, arm, plan: (plan.approach_path, plan.lift_path)
         pipe = PickPipeline(cfg, capture=capture, read_pose=arm.read, open_arm=lambda speed: arm, new_run_dir=new_dir, log=lines.append, save_photos=False)
         t0, trouble = time.time(), ""
         try:

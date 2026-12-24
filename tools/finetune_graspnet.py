@@ -28,23 +28,23 @@ NEAR_M, K_POS = 0.010, 8
 
 
 def targets(row: dict, v: dict) -> dict[str, np.ndarray]:
-    """把木板坐标系里的成功抓法，换成每个点该学的方向和宽度（网络坐标系，最多 K_POS 个备选）。"""
+    """每个点该学的方向和宽度（网络坐标系，最多 K_POS 个备选）：从这一点按那个成功抓法的方向和宽度去抓，指尖正好落在它的位置。"""
     n = len(v["points"])
     b, a, w, m = np.zeros((n, K_POS, 3), np.float32), np.zeros((n, K_POS, 3), np.float32), np.zeros((n, K_POS), np.float32), np.zeros((n, K_POS), bool)
-    good = row["good"]
+    good = row["good"].astype(np.float64)
     if len(good):
         Tb = v["T_board_net"].astype(np.float64)
-        R, tip, width = good[:, :9].reshape(-1, 3, 3), good[:, 9:12], good[:, 12]
-        mid = tip - 0.015 * R[:, :, 2]
-        c = np.concatenate([mid + s * width[:, None] / 2 * R[:, :, 1] for s in (1, -1)])          # 两侧接触点
-        base = np.concatenate([-s * R[:, :, 1] for s in (1, -1)]) @ Tb[:3, :3]                    # 从接触点指向对侧
-        app, ww = np.tile(R[:, :, 2], (2, 1)) @ Tb[:3, :3], np.tile(width, 2)
-        c = (c - Tb[:3, 3]) @ Tb[:3, :3] - v["mean"]
-        d = np.linalg.norm(v["points"].astype(np.float64)[:, None] - c[None], axis=2)
+        p = (v["points"].astype(np.float64) + v["mean"]) @ Tb[:3, :3].T + Tb[:3, 3]
+        R, tip, width = good[:, :9].reshape(-1, 3, 3), np.tile(good[:, 9:12], (2, 1)), np.tile(good[:, 12], 2)
+        app, base = np.tile(R[:, :, 2], (2, 1)), np.concatenate([R[:, :, 1], -R[:, :, 1]])       # base: 从接触点指向对侧，两侧都行
+        at = p[:, None] + width[:, None] / 2 * base + 0.015 * app
+        low = at[..., 2] - np.tile(0.011 * np.abs(R[:, 2, 0]), 2)
+        at = at - (np.maximum(0.0, row["clear"] - low) / np.maximum(-app[:, 2], 0.3))[..., None] * app        # 会碰板的沿来路抬高，和使用时一样
+        d = np.linalg.norm(at - tip, axis=2)
         o = np.argsort(d, axis=1)[:, :K_POS]
         k = o.shape[1]
         m[:, :k] = np.take_along_axis(d, o, axis=1) < NEAR_M
-        b[:, :k], a[:, :k], w[:, :k] = base[o], app[o], ww[o]
+        b[:, :k], a[:, :k], w[:, :k] = (base @ Tb[:3, :3])[o], (app @ Tb[:3, :3])[o], width[o]
     y = np.full(n, -1.0, np.float32)           # -1 = 没试过
     t = v["tried"]
     y[t[:, 0].astype(int)] = np.maximum(t[:, 1], 0.0)

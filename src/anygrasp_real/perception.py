@@ -280,7 +280,7 @@ def _make_object(cfg: BenchConfig, pts: np.ndarray, mask: np.ndarray, valid_rati
     obj = DetectedObject(0, "", float(min(1.0, len(pts) / 1500.0)), pts, mask, bbox, cfg.T_left_board)
     if valid_ratio < 0.35:
         obj.graspable, obj.reason = False, "没有可靠深度（透明、反光或纯黑）"
-    elif obj.height_m < float(cfg.board.get("min_graspable_height_m", 0.0035)):
+    elif obj.height_m < float(cfg.board.get("min_graspable_height_m", 0.0025)):
         obj.graspable, obj.reason = False, f"太薄（约 {obj.height_m * 1000:.0f}mm），或透明导致测不到高度"
     return obj
 

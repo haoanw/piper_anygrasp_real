@@ -18,6 +18,7 @@ from .cameras import CameraView, save_snapshot
 from .collision import CollisionChecker
 from .config import BenchConfig
 from .grasp import propose_grasps
+from .gripper_view import GripperView
 from .kinematics import TIP_Z_M, PiperKinematics
 from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, surroundings
 from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
@@ -29,6 +30,7 @@ TRIES_PER_OBJECT = 3
 SURE = 0.90                     # 预计成功率到这么高就不再比较别的物体，直接抓
 AT_POSE_RAD = 0.08              # 离停靠位/拍照位这么近就算在那里
 FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
+TOUCH_DOWN_M = 0.001            # 计划里指尖离板面不到这么高，就是要贴着板面抓
 ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么高，顶着的就是木板
 EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里就是空的（空手合到底读数是 1.5~4.5 mm）
 
@@ -40,6 +42,7 @@ class Arm(Protocol):
     def move_to(self, q_target: np.ndarray, *, max_joint_speed_rad_s: float, label: str = "") -> Any: ...
     def move_path(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float, label: str = "") -> Any: ...
     def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float: ...
+    def hold_here(self) -> None: ...
     def set_gripper(self, width_m: float, *, wait_s: float = 0.8) -> float: ...
     def close_on_object(self, width_m: float) -> float | None: ...
     def squeeze(self, touched_m: float) -> None: ...
@@ -153,6 +156,7 @@ class PickPipeline:
         self.capture, self.read_pose, self.open_arm, self.new_run_dir = capture, read_pose, open_arm, new_run_dir
         self.log, self.step, self.publish, self.stopped = log, step, publish, stopped
         self.save_photos = save_photos
+        self.gripper_view = GripperView(cfg, self.kin, self.checker.camera_body)
 
     def _check_stop(self) -> None:
         if self.stopped():
@@ -362,16 +366,19 @@ class PickPipeline:
                     raise RobotError(f"夹爪没有张开（要 {plan.open_width_m * 1000:.0f}mm，只到 {got * 1000:.0f}mm），请检查夹爪")
             arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed, label="到物体上方")
             arm.move_to(wp["pregrasp"], max_joint_speed_rad_s=speed * 0.85, label="预抓位")
-            short = arm.approach(plan.approach_path, max_joint_speed_rad_s=speed * 0.55)
+            down, up = self._aim(arm, plan)
+            short = arm.approach(down, max_joint_speed_rad_s=speed * 0.55)
             touched, note = None, "合到底也没夹到东西"
             if short and self._fingertip_height(arm.read()[0]) > ON_BOARD_M:
                 note = "手指提前碰到了东西，没有硬抓"       # 顶着物体合爪，仿真里 9 次只成 1 次，还可能把手指卡进去
             else:
+                if self._fingertip_height(plan.approach_path[-1]) < TOUCH_DOWN_M:
+                    arm.hold_here()        # 抓薄片时手指是贴着板面的：先卸掉压力再合，免得手指被板面拖住
                 touched = arm.close_on_object(float(plan.candidate.width_m))
             if touched is None:
                 self.step("approach", "error")
                 arm.set_gripper(plan.open_width_m, wait_s=0.6)
-                way = [wp["pregrasp"], *plan.approach_path]
+                way = [wp["pregrasp"], *down]
                 here = int(np.argmin([np.abs(arm.read()[0] - q).max() for q in way]))      # 可能停在半路，只往回走，不再往下压
                 arm.move_path(way[: max(here, 1)][::-1], max_joint_speed_rad_s=speed * 0.55, label="原路退出")
                 arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed * 0.75, label="退回物体上方")
@@ -383,7 +390,7 @@ class PickPipeline:
             self.step("approach", "done")
 
             self.step("lift", "running")
-            arm.move_path(plan.lift_path, max_joint_speed_rad_s=speed * 0.65, label="抬起")
+            arm.move_path(up, max_joint_speed_rad_s=speed * 0.65, label="抬起")
             holding, note = arm.still_holding(), "抬起时滑掉了"
             for q in (*plan.carry_via, wp["above_basket"]):
                 arm.move_to(q, max_joint_speed_rad_s=speed * 0.75, label="到竹篮上方")
@@ -405,6 +412,35 @@ class PickPipeline:
                 self._check_empty(arm)
             self.step("park", "done")
         return Attempt(holding, note, touched)
+
+    def _aim(self, arm: Arm, plan: PlannedPickAndPlace) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """停在物体上方时看一眼夹爪：实际位置和计算的差多少，伸下去和抬起时就补多少。看不清就按原计划走。"""
+        q, w = arm.read()
+        try:
+            seen = self.gripper_view.look(self.capture(), q, w)
+        except OperatorStopped:
+            raise
+        except Exception as exc:        # 相机没出图不耽误抓，手臂不能因此停在半路
+            self.log(f"看夹爪的照片没拍成（{exc}）。")
+            seen = None
+        self._check_stop()
+        if seen is None or not seen.clear:
+            self.log("没看清夹爪，按标定的位置伸下去。")
+            return plan.approach_path, plan.lift_path
+        off = float(np.linalg.norm(seen.shift))
+        if not seen.normal:
+            self.log(f"⚠️ 照片里夹爪的位置和计算的差 {off * 1000:.0f}mm，标定可能变了（相机被碰过，或者螺丝松了），请检查。")
+            return plan.approach_path, plan.lift_path
+        path = np.array([*plan.approach_path, *plan.lift_path])
+        T = np.array([self.kin.fk_link6(p) for p in path])
+        T[:, :3, 3] -= seen.shift
+        moved, ok = self.kin.ik_batch(T, path)
+        if not ok.all() or float(np.abs(moved - path).max()) > 0.15:
+            self.log(f"夹爪偏了 {off * 1000:.1f}mm，但补不过去，按原计划走。")
+            return plan.approach_path, plan.lift_path
+        self.log(f"照片里夹爪比计算的偏 {off * 1000:.1f}mm，伸下去时补上。")
+        n = len(plan.approach_path)
+        return list(moved[:n]), list(moved[n:])
 
     def _fingertip_height(self, q: np.ndarray) -> float:
         """指尖最低的地方离板面多高。"""
