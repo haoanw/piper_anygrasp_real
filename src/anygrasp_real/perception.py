@@ -570,7 +570,7 @@ def perceive_scene(
     # 2. 画面是否可信
     free, depth_ok = board_visibility(v_high, cfg, blocked)
     if free < 0.55:
-        raise SensingError(f"左臂挡住了木板（只看得到 {free * 100:.0f}%）。请先点「回停靠位」再规划。")
+        raise SensingError(f"左臂挡住了木板（只看得到 {free * 100:.0f}%）。请先点「左臂回原位」再规划。")
     if depth_ok < 0.60:
         raise SensingError(f"cam_high 板面深度只有 {depth_ok * 100:.0f}% 有效（相机刚启动，或被遮挡、反光），需要重拍。")
     pts_h, uv_h = pts_h[keep_h], uv_h[keep_h]

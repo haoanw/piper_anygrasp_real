@@ -146,7 +146,7 @@ class Photographer:
     def __init__(self, bench: "Bench", world, arm, rng: np.random.Generator, checker) -> None:
         self.bench, self.world, self.arm, self.rng, self.checker = bench, world, arm, rng, checker
         self.scene = int(rng.integers(1 << 30))
-        self.last: dict = {}              # 最近拍的一张
+        self.masks: dict[int, np.ndarray] = {}       # 最近那张照片里，仿真里第几个物体占哪些像素
         self.cut: list[bool] = []         # 第一张照片里，物体有没有被画面边缘切掉一部分
 
     def __call__(self) -> dict:
@@ -163,8 +163,8 @@ class Photographer:
         if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
             grow = K.jitter_masks(masks, self.rng)
             P.sam_outlines = lambda *a, **k: K.outlines(grow)
-        self.last = {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
-        return self.last
+        self.masks = dict(zip([j for j, w in enumerate(self.world.where) if w == "board"], masks))
+        return {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
     def snap(self, frames: int) -> AfterAWhile:
         """30 帧/秒，加上传输的 0.05 秒。"""

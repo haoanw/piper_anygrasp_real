@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import closed_loop_test as C  # noqa: E402
 
-from anygrasp_real.config import apply  # noqa: E402
 from anygrasp_real.mind import Ready, SameProcess  # noqa: E402
 from anygrasp_real.web.server import GraspController, Handler  # noqa: E402
 
@@ -99,10 +98,9 @@ def main() -> None:
 
     def under(o: dict) -> int | None:
         """网页上的这个物体，是仿真里的第几个。"""
-        at = [apply(world.pose(j), np.concatenate([p.vertices for p in world.parts[j]]).mean(0)[None])[0][:2] if w == "board" else np.full(2, 9.0) for j, w in enumerate(world.where)]
-        v = photographer.last["cam_high"]
-        px = [np.hypot(*(v.project(apply(bench.cfg.T_left_board, np.array([[*a, 0.02]])))[0] - o["at"])) for a in at]
-        return int(np.argmin(px)) if min(px) < 45 else None
+        inside = cv2.fillPoly(np.zeros((480, 640), np.uint8), [np.array(o["outline"], np.int32)], 1) > 0
+        share = {j: float((m & inside).sum()) for j, m in photographer.masks.items()}
+        return max(share, key=share.get)
 
     t0 = time.time()
     with urllib.request.urlopen(base + "/") as r:

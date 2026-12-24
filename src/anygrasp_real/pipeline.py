@@ -230,7 +230,7 @@ class PickPipeline:
         elif self._near(here, self.cfg.left_arm.park):
             ok, why, _ = self.checker.check_segment(here, look, open_all)
             if not ok:
-                raise RobotError(f"从停靠位转到拍照位的路上不安全（{why}）")
+                raise RobotError(f"从原位转到拍照位的路上不安全（{why}）")
             arm.fingers(open_all)
             arm.move(np.array([here, look]), self.speed, self.accel, label="转到拍照位")
         elif plan is not None:              # 停在木板上方：现找一条路提起来再转过去

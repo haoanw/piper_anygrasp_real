@@ -171,6 +171,7 @@ class Brain:
         self._ahead: tuple[int, ScenePerception] | None = None      # (正被拿走的物体, 假设它已经不在的场景)
         self._taken = 0                                   # 上次认完以后拿走了几个
         self._tall: np.ndarray | None = None              # 上一眼看到有东西伸进来时的高度，比一比就知道它动不动
+        self._coming: int | None = None                   # 提前算好的下一个是谁：松手时那一眼要看它还在不在、动没动
         self._still = 0                                   # 它连着几眼没动了
 
     def warm_up(self) -> bool:
@@ -289,7 +290,7 @@ class Brain:
 
         start: 从哪出发（几个点依次经过）。wanted: 只抓这些，按这个顺序；None 是都要。leaving: 正被拿走的那个，按它已经不在了来算。
         """
-        scene = self._after(leaving)
+        scene, self._coming = self._after(leaving), None
         there = [t for t in self.things if not t.gone and t.id != leaving]
         why = {t.id: t.why for t in there if t.why}
         todo = [t for t in there if not t.why and (wanted is None or t.id in wanted)]
@@ -308,6 +309,7 @@ class Brain:
                 text = f"{name}：预计成功率 {c.score * 100:.0f}%，夹宽 {c.width_m * 1000:.0f}mm，规划 {time.monotonic() - t1:.1f}s"
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
+                self._coming = t.id if leaving is not None else None
                 return Next(t.id, name, plan, why, text, summary)
         return Next(None, "", None, why, "", {"ok": False, "why": list(why.values())})
 
@@ -365,7 +367,8 @@ class Brain:
 
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
-        """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming 和它旁边的东西动没动，有没有多出什么。"""
+        """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。"""
+        upcoming = self._coming if upcoming is None and taken is not None else upcoming
         view = dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam)
         now = self.before.after(view, self._hidden_from(q, opening_m))
         there = [t for t in self.things if not t.gone]
