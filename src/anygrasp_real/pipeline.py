@@ -419,7 +419,7 @@ class PickPipeline:
         else:
             if self._fingertip_height(plan.approach_path[-1]) < TOUCH_DOWN_M:
                 arm.hold_here()        # 抓薄片时手指是贴着板面的：先卸掉压力再合，免得手指被板面拖住
-            touched = arm.close_on_object(float(plan.candidate.width_m))
+            touched = self._close(arm, float(plan.candidate.width_m))
         self._mark(arm, "close")
         if touched is None:
             self.step("approach", "error")
@@ -583,7 +583,7 @@ class PickPipeline:
         self.speed, self.accel = pace(speed_percent)
         self.share = speed_percent / 100.0
         q, _ = self.read_pose()              # 读不到关节角就别往下走了
-        check_light(self._wait(self.snap(QUICK_FRAMES))["cam_high"])          # 黑着灯什么都认不出来，手臂先别动
+        self._check_light()
         rig, out = self.cfg.left_arm, None
         if not self._near(q, rig.look) and not self._near(q, rig.park):          # 断电趴着，或者上次停在了半路
             self.step("park", "running")
@@ -598,6 +598,15 @@ class PickPipeline:
         each = f"，平均 {res.seconds:.1f} 秒一个" if res.placed > 1 else ""
         self.log(f"结束：{res.message}。抓了 {res.attempts} 次，放进竹篮 {res.placed} 个{each}。" + "".join(f"\n  没抓：{w}" for w in res.left))
         return res
+
+    def _check_light(self) -> None:
+        """黑着灯什么都认不出来，手臂先别动。"""
+        check_light(self._wait(self.snap(QUICK_FRAMES))["cam_high"])
+
+    @staticmethod
+    def _close(arm: Arm, width_m: float) -> float | None:
+        """合上手指，返回碰到物体时的读数；没碰到是 None。"""
+        return arm.close_on_object(width_m)
 
     def _unchanged(self, arm: Arm, known: Stage | None) -> bool:
         """木板和网页上看着的那次识别比，有没有变过。那次手臂要是挡着木板，底下有什么不知道，也得重新认。"""

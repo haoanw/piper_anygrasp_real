@@ -43,6 +43,7 @@ SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
 MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的就不算数了
 SAME_COLOR = 40.0          # 主要颜色只差这么点，就算同一种颜色（真实照片里，同一个物体前后两张差 2~15）
+PRETEND_M = 0.040          # 空跑时指尖离板面至少这么高
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
 
 
@@ -198,6 +199,7 @@ class Brain:
         self.number, self._ids = 0, 0
         self.things: list[Thing] = []
         self.unseen: list[Thing] = []                # 没抓走，却不见了的
+        self.pretend = False                         # 正在空跑：要抓的是假想的盒子
         self.scene: ScenePerception | None = None        # 拿走的物体已经去掉了
         self.before: Before | None = None
         self.views: dict[str, CameraView] = {}
@@ -223,12 +225,29 @@ class Brain:
 
         tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
-        t0 = time.monotonic()
+        t0, self.pretend = time.monotonic(), False
         scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, empty=self.empty)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
-        fate, back, missing = self._who_is_who([*scene.objects, *scene.skipped], tried, idle)
+        return self._stage(q, t0, *self._who_is_who([*scene.objects, *scene.skipped], tried, idle), prompt)
+
+    def imagine(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, boxes: list[tuple[float, ...]]) -> Stage:
+        """空跑用：要抓的换成假想的盒子（木板坐标 x、y、朝向、长、宽、高），避障还是按真的点云。黑着灯也行。"""
+        t0, self.pretend = time.monotonic(), True
+        self.scene = scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, use_sam=False, dark=True)
+        self.number += 1
+        self.views, self._ahead, self._taken, self.unseen = views, None, 0, []
+        view = scene.views_board["cam_high"]
+        self.before = Before(view, scene.board_fits["cam_high"], scene.robot_mask_high)
+        self.things = []
+        for x, y, turn, *size in boxes:
+            self._ids += 1
+            self.things.append(Thing(self._ids, _box(self.cfg, view, self._ids, (x, y), turn, size), np.array([60.0, 60.0, 60.0])))
+        return self._stage(q, t0, "", [], [])
+
+    def _stage(self, q: np.ndarray, t0: float, fate: str, back: list[int], missing: list[int], prompt: str = "") -> Stage:
+        scene = self.scene
         if prompt:
             want = scene.selected if scene.prompt_found else None
             for t in self.things:
@@ -412,6 +431,8 @@ class Brain:
         def ready(t: Thing, obj: DetectedObject) -> bool:
             t.target = retarget(self.cfg, scene, obj)
             t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
+            if self.pretend:                   # 空跑：手指离木板远一点，别碰到板上的东西
+                t.grasps.candidates = [c for c in t.grasps.candidates if float(self.cfg.height_above_board(np.asarray(c.tip_left)[None])[0]) > PRETEND_M]
             if not t.grasps.candidates:
                 why[t.id] = t.grasps.reason + _cut_hint(t.obj)
             return bool(t.grasps.candidates)
@@ -466,7 +487,17 @@ class Brain:
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
         """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。"""
+        if self.pretend:                       # 照样比一遍，只为了花掉一样的时间
+            look = self._compare(view, q, opening_m, taken, upcoming)
+            t = next((t for t in self.things if t.id == taken and not t.gone), None)
+            if t is not None:
+                t.gone, self.scene, self._ahead = True, self._after(t.id), None
+                self._taken += 1
+            return look if look.hand else Glance(True, True)
         check_light(view)
+        return self._compare(view, q, opening_m, taken, upcoming)
+
+    def _compare(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None, upcoming: int | None) -> Glance:
         upcoming = self._coming if upcoming is None and taken is not None else upcoming
         view = dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam)
         now = self.before.after(view, self._hidden_from(q, opening_m))
@@ -554,6 +585,18 @@ class Brain:
         (out / "plan_summary.json").write_text(json.dumps(summary or {"ok": plan is not None}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         scene = self.scene if plan is None else dataclasses.replace(self.scene, selected=plan.obj)
         return render_overview(self.cfg, self.views, scene, plan, out / "overview.png")
+
+
+def _box(cfg: BenchConfig, view: CameraView, number: int, xy: tuple[float, float], turn: float, size: list[float]) -> DetectedObject:
+    """木板上一个假想的盒子，点云和照片里的轮廓都照着算出来。"""
+    n, half = 14, np.array(size) / 2.0
+    grid = np.stack(np.meshgrid(*[np.linspace(-1.0, 1.0, n)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    skin = grid[(np.abs(grid) > 0.999).any(1) & (grid[:, 2] > -0.999)] * half
+    c, s = np.cos(turn), np.sin(turn)
+    pts = skin @ np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]) + [*xy, half[2]]
+    mask = polygon_mask(view.depth_m.shape, cv2.convexHull(np.round(view.project(pts)).astype(np.int32))[:, 0])
+    ys, xs = np.nonzero(mask)
+    return DetectedObject(number, "", 1.0, pts, mask, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())), cfg.T_left_board)
 
 
 def _gap(a: DetectedObject, b: DetectedObject) -> float:

@@ -417,6 +417,7 @@ function situation() {
     if (s.mode === "planning") return { title: "正在看木板", hint: "左臂不动。" };
     if (s.mode === "parking") return { title: "左臂正在回原位", hint: CLEAR };
     const now = Math.min((s.run.placed || 0) + 1, s.goal || 1);
+    if (s.dry) return { title: `空跑第 ${now} 个，共 ${s.goal} 个`, hint: "不夹东西，只测速度。" + CLEAR, act: s.ending ? "" : "finish" };
     return { title: s.goal > 1 ? `第 ${now} 个，共 ${s.goal} 个` : "正在抓", hint: s.ending ? "放好手上这个就停。" : CLEAR, act: s.ending ? "" : "finish" };
   }
   for (const [cam, name] of [["cam_high", "俯视相机"], ["cam_low", "侧面相机"]])

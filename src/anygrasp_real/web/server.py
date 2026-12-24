@@ -22,6 +22,7 @@ from .. import RUNS_DIR
 from ..brain import Stage
 from ..config import load_bench_config
 from ..mind import OtherProcess
+from ..dryrun import DryRun
 from ..pipeline import FULL_FRAMES, QUICK_FRAMES, SHADED, Arm, PickPipeline
 from ..robot_left import OperatorStopped, RobotError, SafeLeftArm
 from ..segment import SensingError
@@ -86,8 +87,8 @@ class GraspController:
         self._last_run_id: str = ""
         self._cycle_count: int = 0
         self._history: tuple[float, list[dict[str, str]]] = (-1e9, [])
-        self.pipe = PickPipeline(
-            self.cfg,
+        self._dry = False                                 # 正在空跑测速：没有真的抓东西，不算进竹篮的数目
+        doing = dict(
             snap=self.cameras.snap,
             mind=self.mind,
             read_pose=self._current_pose,
@@ -99,6 +100,7 @@ class GraspController:
             stopped=self._stop_event.is_set,
             enough=self._ending.is_set,
         )
+        self.pipe, self.dry = PickPipeline(self.cfg, **doing), DryRun(self.cfg, **doing)
         self._log("准备好了。")
         self._watcher = threading.Thread(target=self._watch_board, name="board-watch", daemon=True)
         if watch:
@@ -163,7 +165,7 @@ class GraspController:
             if "goal" in info:
                 self._goal = info["goal"]
             if "placed" in info:
-                self._cycle_count += info["placed"] - self._run["placed"]
+                self._cycle_count += 0 if self._dry else info["placed"] - self._run["placed"]
                 self._run["placed"] = info["placed"]
             if "seconds" in info:
                 self._run["seconds"] = round(info["seconds"], 2)
@@ -229,6 +231,7 @@ class GraspController:
                 "trouble": trouble,             # 左臂现在为什么不能动、该怎么办；能动是 null
                 "board": self._board,
                 "ending": self._ending.is_set() and self._busy,
+                "dry": self._dry and self._busy,
                 "held": self._held,             # 已经回了原位，但手里可能还夹着东西：再回一次原位就会松开
                 "holding": holding and not self._busy,          # 停在半路，手里可能夹着东西
                 "page": page,                   # 网页文件变了，开着的网页就自己刷新
@@ -411,6 +414,23 @@ class GraspController:
 
         return self._start_job("executing" if only_one else "looping", job)
 
+    def start_dry(self, speed: int, count: int) -> tuple[bool, str]:
+        """空跑测速：左臂真的动，抓的是假想的盒子。"""
+        if (bad := self.watcher.trouble()) is not None:
+            return False, f"{bad['title']}。{bad['todo']}"
+
+        def job() -> None:
+            self._begin()
+            self._dry = True
+            try:
+                self._log(f"空跑测速：假想 {count} 个盒子，速度 {speed}%，不夹东西。")
+                self.dry.measure(speed, count)
+            finally:
+                self._publish(placed=0, lost=0)
+                self._dry = False
+
+        return self._start_job("looping", job)
+
     def start_park(self, speed: int) -> tuple[bool, str]:
         if (bad := self.watcher.trouble()) is not None:
             return False, f"{bad['title']}。{bad['todo']}"
@@ -535,6 +555,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/run":
             picks = [int(v) for v in body.get("picks") or []]
             ok, msg = self.ctrl.start_run(picks or None, str(body.get("look", "")), speed, prompt=prompt, use_sam=use_sam)
+            self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif path == "/api/dry":
+            ok, msg = self.ctrl.start_dry(speed, int(np.clip(int(body.get("count", 5)), 1, 5)))
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path in ("/api/execute", "/api/loop"):          # 旧接口：抓走一个；清空木板
             ok, msg = self.ctrl.start_run(None, "", speed, prompt=prompt, use_sam=use_sam, max_attempts=int(body.get("max_cycles", 30)), only_one=path == "/api/execute")

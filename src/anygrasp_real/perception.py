@@ -573,8 +573,9 @@ def perceive_scene(
     prompt: str = "",
     use_sam: bool = True,
     empty: EmptyBoard | None = None,
+    dark: bool = False,
 ) -> ScenePerception:
-    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。empty: 空木板的样子，记过才有。
+    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。empty: 空木板的样子，记过才有。dark: 黑着灯也不管，只看点云。
 
     画面不可靠时抛 SensingError（手臂挡住木板、深度缺失、篮子上方有人手），由调用方重拍或提示。
     """
@@ -582,7 +583,8 @@ def perceive_scene(
     views = {n: dataclasses.replace(v, T_left_cam=cfg.T_board_left @ v.T_left_cam) for n, v in views.items()}
     v_high = views["cam_high"]
     v_low = views.get("cam_low")
-    check_light(v_high)
+    if not dark:
+        check_light(v_high)
 
     # 1. 剔除机械臂自身点云
     arm_cloud = apply(cfg.T_board_left, checker.all_arm_cloud(q_cur, opening_m))
