@@ -338,8 +338,8 @@ class GraspSampler:
         self.board_z = 0.0
 
     def clearance(self, top_m: float) -> float:
-        """手指最低点离板面的距离：普通物体 3 mm；扁平的要轻轻贴住板面，否则高度差 1~2 mm 就从上面滑过去了。"""
-        return float(np.interp(top_m, [0.005, 0.014], [-0.001, 0.003]))
+        """手指最低点离板面的距离：普通物体 3 mm；矮的要更低，扁平的轻轻贴住板面，否则高度差 1~2 mm 就从上面滑过去了。"""
+        return float(np.interp(top_m, [0.005, 0.015, 0.025], [-0.001, 0.0015, 0.003]))
 
     def reach(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
         """(N, 2) 手臂做不做得到：抓取点、沿手指方向退出、直着抬起都够得着，手腕也不用翻。两列对应腕部相机的两个朝向。"""

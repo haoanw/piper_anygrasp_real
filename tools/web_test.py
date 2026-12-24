@@ -44,12 +44,15 @@ class StoppableArm(K.SimArm):
 class FakeCameras:
     def __init__(self, bench: C.Bench, world, arm, rng) -> None:
         self.bench, self.world, self.arm, self.rng = bench, world, arm, rng
+        self.wrist_camera = None         # 手腕相机的形状，有了它才把夹爪画进照片
 
     def capture_views(self, num_depth_frames: int = 7, timeout_s: float = 6.0):
         b = self.bench
         bg = b.bg_arm if np.abs(self.arm.q - b.cfg.left_arm.park).max() < 0.08 else b.bg_clear
         views, masks = K.render_views(b.cfg, bg, self.world.on_board(), b.base, self.rng)
         P.sam_board_masks = lambda *a, m=K.jitter_masks(masks, self.rng), **k: [x for x in m if x.sum() >= 50]
+        if self.wrist_camera is not None and min(np.abs(self.arm.q - q).max() for q in (b.cfg.left_arm.park, b.cfg.left_arm.look)) > 0.08:
+            K.paint_gripper(views, self.arm._pose(self.arm.q), self.arm.read()[1], self.wrist_camera, self.rng)
         return {n: dataclasses.replace(v, T_left_cam=b.cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
     def status(self):
@@ -84,7 +87,9 @@ def main() -> None:
     items, world, arm, rng, _ = bench.scene(k, True)
     arm.__class__ = StoppableArm
     watcher = FakeWatcher(arm, bench.cfg.left_arm.park)
-    ctrl = GraspController(cameras=FakeCameras(bench, world, arm, rng), watcher=watcher, open_arm=lambda speed: arm)
+    cameras = FakeCameras(bench, world, arm, rng)
+    ctrl = GraspController(cameras=cameras, watcher=watcher, open_arm=lambda speed: arm)
+    cameras.wrist_camera = ctrl.pipe.checker.camera_body
     arm.stop_event = ctrl._stop_event
     ctrl.pipe.save_photos = False
     Handler.ctrl = ctrl
@@ -102,7 +107,7 @@ def main() -> None:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
-    def wait(until=lambda s: not s["busy"], limit: float = 60.0) -> dict:
+    def wait(until=lambda s: not s["busy"], limit: float = 150.0) -> dict:
         end = time.time() + limit
         while time.time() < end:
             s = call("/api/state")[1]

@@ -157,7 +157,6 @@ class PickPipeline:
         self.log, self.step, self.publish, self.stopped = log, step, publish, stopped
         self.save_photos = save_photos
         self.gripper_view = GripperView(cfg, self.kin, self.checker.camera_body)
-        self._last_views: dict[str, CameraView] | None = None        # 手臂让开时拍的最近一张，看夹爪时用来分辨哪些是新出现的
 
     def _check_stop(self) -> None:
         if self.stopped():
@@ -251,7 +250,6 @@ class PickPipeline:
                     raise
                 self.log(f"这张照片不可靠，重拍一次：{exc}")
                 time.sleep(0.5)
-        self._last_views = views
         seen = "、".join(f"{o.label} {self._size_text(o)}" for o in scene.objects) or "没有可抓的物体"
         self.log(f"识别完成（{time.monotonic() - t0:.1f}s），木板上：{seen}。")
         for o in scene.skipped:
@@ -419,7 +417,7 @@ class PickPipeline:
         """停在物体上方时看一眼夹爪：实际位置和计算的差多少，伸下去和抬起时就补多少。看不清就按原计划走。"""
         q, w = arm.read()
         try:
-            seen = self.gripper_view.look(self.capture(), q, w, self._last_views)
+            seen = self.gripper_view.look(self.capture(), q, w)
         except OperatorStopped:
             raise
         except Exception as exc:        # 相机没出图不耽误抓，手臂不能因此停在半路
@@ -434,13 +432,11 @@ class PickPipeline:
             self.log(f"⚠️ 照片里夹爪的位置和计算的差 {off * 1000:.0f}mm，标定可能变了（相机被碰过，或者螺丝松了），请检查。")
             return plan.approach_path, plan.lift_path
         path = np.array([*plan.approach_path, *plan.lift_path])
-        T = np.array([self.kin.fk_link6(p) for p in path])
-        T[:, :3, 3] -= seen.shift
-        moved, ok = self.kin.ik_batch(T, path)
+        moved, ok = self.kin.ik_batch(seen.undo(np.array([self.kin.fk_link6(p) for p in path])), path)
         if not ok.all() or float(np.abs(moved - path).max()) > 0.15:
             self.log(f"夹爪偏了 {off * 1000:.1f}mm，但补不过去，按原计划走。")
             return plan.approach_path, plan.lift_path
-        self.log(f"照片里夹爪比计算的偏 {off * 1000:.1f}mm，伸下去时补上。")
+        self.log(f"照片里夹爪比计算的偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°，伸下去时补上。")
         n = len(plan.approach_path)
         return list(moved[:n]), list(moved[n:])
 

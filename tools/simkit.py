@@ -37,6 +37,7 @@ NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018
 OBJ_DIR = Path("/home/phl/workspace/RoboTwin/assets/objects")
 GSO_DIR = Path(__file__).resolve().parents[1] / "assets_web/gso/models"      # 谷歌扫描的 1030 件日用品，下载方法见 README
 CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
+MIN_HELD_M = 0.003          # 手指合到这么近还"夹着"的不算抓住：真夹爪空手合到底的读数也有 1.5~4.5 mm，分不出来
 GRIP_N = 6.0
 # 接触硬度：每 10 N 约陷进去 0.3 mm，像指尖的橡胶垫。MuJoCo 默认的软得多（陷进 2.5 mm），薄片会被挤飞，轻的东西也夹不牢
 STIFF = '<default><geom solref="0.005 1"/></default>'
@@ -606,7 +607,7 @@ class Judge:
                 step(150, up, up, -0.004, -0.004)
             touch = touching()
         rise = float(d.xpos[self.obj][2] - z0)
-        return {"ok": bool(rise > 0.05 and touch), "rise_mm": rise * 1000, "held_mm": held * 1000, "press_n": press, "pushed_mm": pushed * 1000}
+        return {"ok": bool(rise > 0.05 and touch and held >= MIN_HELD_M), "rise_mm": rise * 1000, "held_mm": held * 1000, "press_n": press, "pushed_mm": pushed * 1000}
 
 
 # ---------------------------------------------------------------- 闭环仿真
