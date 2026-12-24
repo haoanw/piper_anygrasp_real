@@ -16,10 +16,12 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from . import RUNS_DIR
 from .cameras import CameraView
 from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
 from .collision import CollisionChecker
 from .config import BenchConfig, apply
+from .empty_board import EmptyBoard
 from .grasp import Proposals, propose_grasps
 from .kinematics import PiperKinematics
 from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, without
@@ -177,6 +179,7 @@ class Brain:
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
+        self.empty = EmptyBoard(RUNS_DIR / "empty_board.npz")
         self.number, self._ids = 0, 0
         self.things: list[Thing] = []
         self.scene: ScenePerception | None = None        # 拿走的物体已经去掉了
@@ -202,7 +205,7 @@ class Brain:
     def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None) -> Stage:
         """认一遍木板上的全部物体，和原来的对上号。tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西)。画面不可靠时抛 SensingError。"""
         t0 = time.monotonic()
-        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam)
+        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, empty=self.empty)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
@@ -223,6 +226,13 @@ class Brain:
         board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
         hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
         return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q))
+
+    def remember_empty(self) -> bool:
+        """木板现在是空的：记住它的样子，以后凹槽、花纹就不会当成东西。"""
+        if self.scene is None:
+            return False
+        self.empty.remember(self.scene.views_board["cam_high"].rgb_bgr, self.scene.robot_mask_high)
+        return True
 
     def listed(self) -> list[dict[str, Any]]:
         out = []

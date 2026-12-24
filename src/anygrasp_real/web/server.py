@@ -364,6 +364,15 @@ class GraspController:
 
         return self._start_job("planning", job)
 
+    def start_empty(self) -> tuple[bool, str]:
+        """人说木板现在是空的：记住它的样子，再认一遍。"""
+        def job() -> None:
+            if self.mind.ask("remember_empty").result():
+                self._log("记住了空木板的样子，凹槽和花纹以后不会当成东西。")
+            self.pipe.see()
+
+        return self._start_job("planning", job)
+
     def start_run(self, picks: list[int] | None, look: str, speed: int, *, prompt: str = "", use_sam: bool = True, max_attempts: int = 60, only_one: bool = False) -> tuple[bool, str]:
         """像流水线一样抓。picks: 按这个顺序只抓这几个，None 是全部抓走。look: 这些编号是哪张照片上的。"""
         with self._lock:
@@ -492,6 +501,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
         elif path == "/api/plan":
             ok, msg = self.ctrl.start_plan(prompt, use_sam)
+            self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif path == "/api/empty":
+            ok, msg = self.ctrl.start_empty()
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/run":
             picks = [int(v) for v in body.get("picks") or []]
