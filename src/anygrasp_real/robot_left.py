@@ -34,6 +34,7 @@ APPROACH_TOL_RAD = 0.15     # 伸下去的途中落后指令这么多，说明�
 PRESSED_RAD = 0.008         # 到了终点还差这么多，说明手指顶在了东西上
 GRIP_LAG_M = 0.0015         # 合爪时读数比目标大这么多，说明手指碰到了东西（咖啡程序在这只夹爪上验证过）
 SQUEEZE_M = 0.005           # 碰到以后再收这么多，把东西夹紧
+QUICK_M = 0.006             # 合爪的第一下收到比预计宽度窄这么多
 
 
 class RobotError(RuntimeError):
@@ -75,9 +76,11 @@ class Gripping:
         self._holding = True
 
     def close_on_object(self, width_m: float) -> float | None:
-        """先快速收到比物体略宽，再一点点收，直到手指被挡住，然后夹紧。返回碰到时的读数；收到底都没碰到返回 None。"""
-        if self._grip_target_m > width_m + 0.012:
-            self._send_gripper(width_m + 0.012)
+        """第一下快速收到比物体略窄，两根手指几乎同时碰到它；没碰到再一点点收，直到手指被挡住，然后夹紧。
+
+        不能从宽处慢慢收：先碰到的那根手指会把又高又窄的东西推倒。返回碰到时的读数；收到底都没碰到返回 None。
+        """
+        self._send_gripper(min(self._grip_target_m, max(0.0, width_m - QUICK_M)))
         while True:
             w, blocked = self._wait_fingers()
             if blocked:
