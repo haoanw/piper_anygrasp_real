@@ -48,7 +48,7 @@
 
 用以前存下的照片离线规划，不开相机也不读手臂：
 ```bash
-.venv/bin/python scripts/run_pick_to_basket.py --mode observe --snapshot runs/<某次运行>
+.venv/bin/python scripts/run_pick_to_basket.py --mode observe --snapshot runs/<某次运行>/snapshot
 ```
 
 ## 成绩（物理仿真，物体都没参与过训练）
