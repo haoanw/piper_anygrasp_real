@@ -32,7 +32,7 @@ def _inputs(path: str) -> list[tuple]:
     for r in pickle.load(open(path, "rb")):
         so = ObjectSolid(r["surface"].astype(np.float64), hidden=r["hidden"])
         R, tip, opening = r["R"].astype(np.float64), r["tip"].astype(np.float64), r["opening"].astype(np.float64)
-        out.append((r["obj"], np.round(so.patch(R, tip) * 127).astype(np.int8), so.context(R, tip, opening), r["feat"], r["score"], r["result"][:, 0] * (r["result"][:, 2] >= 3.0)))       # 第 2 列是夹住时的开度（mm），太小的不算
+        out.append((r["obj"], np.round(so.patch(R, tip) * 127).astype(np.int8), so.context(R, tip, opening), r["feat"], r["score"], r["result"][:, 0] * (r["result"][:, 2] >= 1.5)))       # 第 2 列是夹住时的开度（mm），太小的不算
     return out
 
 
