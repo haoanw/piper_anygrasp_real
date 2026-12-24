@@ -394,7 +394,7 @@ function draw() {
   });
   $("tally").hidden = !s.cycle_count && !s.run.lost;
   if (!same($("tally"), [s.cycle_count, s.run]))
-    $("tally").replaceChildren("已放进竹篮", el("b", { textContent: s.cycle_count }), "个", ...(s.run.placed > 1 ? ["，平均", el("b", { textContent: s.run.seconds.toFixed(1) }), "秒一个"] : []), ...(s.run.lost ? [`。有 ${s.run.lost} 个可能掉在木板旁边了，请捡一下`] : []));
+    $("tally").replaceChildren("已放进竹篮", el("b", { textContent: s.cycle_count }), "个", ...(s.run.placed > 1 ? ["，平均", el("b", { textContent: s.run.seconds.toFixed(1) }), "秒一个"] : []), ...(s.run.lost ? [`。有 ${s.run.lost} 个不见了，可能掉在木板旁边，请看一下`] : []));
   const a = s.arm, bad = !a.seen || !!s.trouble;
   $("arm").classList.toggle("bad", bad);
   put($("arm").lastElementChild, moving ? "左臂在动" : bad ? s.trouble?.title || POSES.none : POSES[a.pose] || "左臂正常");

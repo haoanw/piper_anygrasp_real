@@ -1,4 +1,4 @@
-"""离线验证：一个物体试够 3 次就先跳过，说清楚原因；人再点一次开始、或者把它挪了地方，就重新给机会。"""
+"""离线验证：一个物体试够 3 次就先跳过，说清楚原因；人再点一次开始、或者把它挪了地方，就重新给机会。没抓走却不见了的，也要记着。"""
 
 import sys
 from pathlib import Path
@@ -15,12 +15,12 @@ from anygrasp_real.perception import DetectedObject  # noqa: E402
 RNG = np.random.default_rng(1)
 
 
-def thing_at(x: float, y: float, cut: bool = False) -> DetectedObject:
-    """木板坐标 (x, y) 处一个 6×4×5 厘米的盒子；画面上 1 像素当 1 毫米。cut: 有一部分在画面外。"""
-    pts = RNG.uniform([-0.03, -0.02, 0.0], [0.03, 0.02, 0.05], (800, 3)) + [x, y, 0.0]
+def thing_at(x: float, y: float, cut: bool = False, size: float = 1.0) -> DetectedObject:
+    """木板坐标 (x, y) 处一个 6×4×5 厘米的盒子；画面上 1 像素当 1 毫米。cut: 有一部分在画面外。size: 只看得见这么大一块。"""
+    pts = RNG.uniform([-0.03 * size, -0.02 * size, 0.0], [0.03 * size, 0.02 * size, 0.05 * size], (800, 3)) + [x, y, 0.0]
     mask = np.zeros((480, 640), bool)
-    u, v = int(x * 1000), int(y * 1000)
-    mask[v - 20 : v + 20, 0 if cut else u - 30 : u + 30] = True
+    u, v, a, b = int(x * 1000), int(y * 1000), int(30 * size), int(20 * size)
+    mask[v - b : v + b, 0 if cut else u - a : u + a] = True
     return DetectedObject(0, "", 1.0, pts, mask, (u - 30, v - 20, u + 30, v + 20), np.eye(4))
 
 
@@ -31,10 +31,10 @@ class Bench:
         self.brain = b = Brain.__new__(Brain)
         view = SimpleNamespace(rgb_bgr=np.full((480, 640, 3), 90, np.uint8))
         b.scene = SimpleNamespace(views_board={"cam_high": view}, robot_mask_high=np.zeros((480, 640), bool))
-        b.things, b._ids, b._taken, b._ahead, b._coming = [], 0, 0, None, None
+        b.things, b.unseen, b._ids, b._taken, b._ahead, b._coming = [], [], 0, 0, None, None
 
     def look(self, *objects: DetectedObject, tried=None, idle=False) -> list[dict]:
-        self.brain._who_is_who(list(objects), tried, idle)
+        self.fate, _, self.missing = self.brain._who_is_who(list(objects), tried, idle)
         return self.brain.listed()
 
     def miss(self, number: int, times: int = TRIES_PER_OBJECT) -> int:
@@ -79,3 +79,50 @@ def test_knocked_over_by_the_arm_still_counts():
     bench.miss(one["id"], 2)
     (now,) = bench.look(thing_at(0.25, 0.22), tried=(one["id"], False))
     assert now["id"] == one["id"] and bench.miss(one["id"], 1) == TRIES_PER_OBJECT
+
+
+def test_rolled_to_the_edge_is_known_by_its_color():
+    for color, same in ((90, True), (200, False)):
+        bench = Bench()
+        (one,) = bench.look(thing_at(0.20, 0.20), idle=True)
+        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = color
+        (now,) = bench.look(thing_at(0.36, 0.25, size=0.4), tried=(one["id"], False))         # 离得远，又只露出一小块
+        assert (now["id"] == one["id"]) == same
+
+
+def test_knocked_off_the_board_is_missed():
+    bench = Bench()
+    one, two = bench.look(thing_at(0.16, 0.20), thing_at(0.30, 0.20))
+    assert not bench.missing
+    bench.look(thing_at(0.16, 0.20))
+    assert bench.missing == [two["id"]]
+    again = bench.look(thing_at(0.16, 0.20), thing_at(0.30, 0.20))            # 只是一次没认出来：还是原来的编号
+    assert [o["id"] for o in again] == [one["id"], two["id"]] and not bench.missing
+    bench.look(thing_at(0.16, 0.20), idle=True)                               # 不在抓的时候少了，是人拿走的
+    assert not bench.missing
+
+
+def test_hidden_or_covered_is_not_missed():
+    bench = Bench()
+    bench.look(thing_at(0.16, 0.20), thing_at(0.30, 0.20))
+    bench.brain.scene.robot_mask_high[:, 260:] = True
+    bench.look(thing_at(0.16, 0.20))
+    assert not bench.missing
+
+
+def test_slipped_away_or_landed_somewhere_else():
+    for color, seen, fate in ((90, None, "gone"), (200, thing_at(0.36, 0.25, size=0.4), "new"), (200, thing_at(0.36, 0.25, size=2.0), "gone")):      # 大得多的，是别的东西
+        bench = Bench()
+        (one,) = bench.look(thing_at(0.20, 0.20))
+        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = color
+        bench.look(*([seen] if seen else []), tried=(one["id"], False))
+        assert bench.fate == fate and bench.missing == ([one["id"]] if fate == "gone" else [])
+
+
+def test_landed_on_top_of_another():
+    bench = Bench()
+    one, two = bench.look(thing_at(0.16, 0.20), thing_at(0.30, 0.20, size=0.3))
+    (now,) = bench.look(thing_at(0.30, 0.20), tried=(one["id"], False))         # 大的滑下来，压在小的上面
+    assert now["id"] == one["id"] and bench.fate == "left" and not bench.missing
+    (now,) = bench.look(thing_at(0.31, 0.20, size=0.3), tried=(one["id"], True))         # 大的拿走了，小的露出来，还是原来的编号
+    assert now["id"] == two["id"] and bench.fate == "gone" and not bench.missing

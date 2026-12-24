@@ -42,6 +42,7 @@ ARM_DOTS_M = 0.014         # 手臂表面的点大约隔这么远
 SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
 MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的就不算数了
+SAME_COLOR = 40.0          # 主要颜色只差这么点，就算同一种颜色（真实照片里，同一个物体前后两张差 2~15）
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
 
 
@@ -81,10 +82,11 @@ class Stage:
     number: int                        # 第几次认的
     objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、note、part_of、also
     info: dict[str, Any]               # 给网页看的数
-    fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在
+    fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在 | new 没夹住，木板上又多出了认不准的东西，多半就是它
     back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
     hidden: float = 0.0                # 拍照时手臂挡住了木板的多少（0 到 1）：挡着的地方有没有东西，不知道
     seen_from: np.ndarray | None = None      # 拍照时手臂的关节角
+    missing: list[int] = dataclasses.field(default_factory=list)   # 没抓走，却不在木板上了的
 
     def renumber(self, ids: list[int]) -> list[int]:
         """手臂挡着时被看成好几块的，换成现在的编号，顺序不变。"""
@@ -103,6 +105,7 @@ class Next:
     notes: dict[int, str]              # 这一轮试够了、先跳过的
     text: str
     summary: dict[str, Any]
+    others: list[int] = dataclasses.field(default_factory=list)    # 挨在一起、这次一起抓的另外几个
 
 
 @dataclasses.dataclass
@@ -194,6 +197,7 @@ class Brain:
         self.empty = EmptyBoard(RUNS_DIR / "empty_board.npz")
         self.number, self._ids = 0, 0
         self.things: list[Thing] = []
+        self.unseen: list[Thing] = []                # 没抓走，却不见了的
         self.scene: ScenePerception | None = None        # 拿走的物体已经去掉了
         self.before: Before | None = None
         self.views: dict[str, CameraView] = {}
@@ -224,7 +228,7 @@ class Brain:
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
-        fate, back = self._who_is_who([*scene.objects, *scene.skipped], tried, idle)
+        fate, back, missing = self._who_is_who([*scene.objects, *scene.skipped], tried, idle)
         if prompt:
             want = scene.selected if scene.prompt_found else None
             for t in self.things:
@@ -240,7 +244,7 @@ class Brain:
         }
         board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
         hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
-        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q))
+        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing)
 
     def remember_empty(self) -> bool:
         """木板现在是空的：记住它的样子，以后凹槽、花纹就不会当成东西。"""
@@ -259,8 +263,8 @@ class Brain:
             })
         return out
 
-    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None, idle: bool = False) -> tuple[str, list[int]]:
-        """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的)。"""
+    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None, idle: bool = False) -> tuple[str, list[int], list[int]]:
+        """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的, 没抓走却不见了的)。"""
         rgb = self.scene.views_board["cam_high"].rgb_bgr
         color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
         edge = np.ones((2 * ARM_EDGE_PX + 1,) * 2, np.uint8)
@@ -268,7 +272,7 @@ class Brain:
         cut = {id(o): bool((o.mask_high & arm).any()) for o in found}
         old = [t for t in self.things if not t.gone]
         last = next((t for t in old if tried is not None and t.id == tried[0]), None)
-        rest, kept, back = [t for t in old if t is not last], [], []
+        rest, away, kept, back = [t for t in old if t is not last], list(self.unseen), [], []
 
         def keep(t: Thing, o: DetectedObject) -> None:
             found.remove(o)
@@ -284,14 +288,16 @@ class Brain:
             cost = np.array([[1e6 if (c := fits(t, o)) is None else c for o in found] for t in things])
             for t, o in [(things[i], found[j]) for i, j in zip(*linear_sum_assignment(cost)) if cost[i, j] < 1e6]:
                 keep(t, o)
-                if t in rest:
-                    rest.remove(t)
+                for pool in (rest, away):
+                    if t in pool:
+                        pool.remove(t)
 
         looks = lambda t, o: float(np.linalg.norm(t.color - color[id(o)]))        # noqa: E731
         # 先认没动过的，再认被碰动了的
         here = lambda t, o: _apart(t.obj, o) + looks(t, o) / 5000 if _apart(t.obj, o) < 0.025 and (_same_size(t.obj, o) or min(_covers(o, t.obj), _covers(t.obj, o)) > 0.6) else None        # noqa: E731
         pair(list(rest), here)
         pair([t for t in self.things if t.gone and not t.sure and t is not last], here)
+        pair(list(away), here)
         # 上次只认出一部分（手臂挡着，或者轮廓没圈全）：大小、中心都不一样了，看原来那块现在是不是它身上的
         shows = lambda t, o: max(_covers(o, t.obj), _covers(t.obj, o) if cut[id(o)] else 0.0)        # noqa: E731
         enough = lambda t, o: 0.5 if t.cut or cut[id(o)] else 0.7        # noqa: E731
@@ -301,7 +307,7 @@ class Brain:
             if whole is not None:
                 whole.also.append(t.id)
                 rest.remove(t)
-        pair(list(rest), lambda t, o: _apart(t.obj, o) + looks(t, o) / 500 if _apart(t.obj, o) < 0.15 and _same_size(t.obj, o) and looks(t, o) < 60 else None)
+        pair([*rest, *away], lambda t, o: _apart(t.obj, o) + looks(t, o) / 500 if _apart(t.obj, o) < 0.15 and _same_size(t.obj, o) and looks(t, o) < 60 else None)
 
         fate = "gone"
         if last is not None:
@@ -312,17 +318,31 @@ class Brain:
                 same = [o for o in here if _covers(o, last.obj) > 0.6 and _same_size(last.obj, o)]
                 fate = "left" if same else "part" if here else "gone"
                 again = max(same or here, key=lambda o: _covers(o, last.obj), default=None)
-            else:                  # 没夹住：可能倒了、滚开了，找大小一样的，或者原地附近多出来的
-                same = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60] or here or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)]
+            else:                  # 没夹住：可能倒了、滚开了，找大小一样的，或者原地附近多出来的；滚到画面边上只露出一块的，大小对不上，看颜色
+                same = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60] or here
+                same = same or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)] or [o for o in found if looks(last, o) < SAME_COLOR]
                 again = min(same, key=lambda o: _apart(last.obj, o), default=None)
-                fate = "left" if again is not None else "gone"
+                if again is None:      # 滑下来压在别的物体上，会被当成那一个。看大小更像谁；被压住的先记着，露出来了再认
+                    was, off = {t.id: t for t in old}, lambda a, b: float(np.abs(_sizes(a) - _sizes(b)).sum())
+                    t = next((t for t in kept if t.id in was and _same_size(last.obj, t.obj) and looks(last, t.obj) < 60 and off(was[t.id].obj, t.obj) > off(last.obj, t.obj) + 0.03), None)
+                    if t is not None:
+                        again = t.obj
+                        kept.remove(t)
+                        found.append(again)
+                        rest.append(was[t.id])
+                new = [o for o in found if (_sizes(o) <= 0.012 + 1.3 * _sizes(last.obj)).all()]
+                fate = "left" if again is not None else "new" if new else "gone"
             if again is not None:
                 if fate == "part":
                     last.failed, last.tries = [], 0
                 keep(last, again)
-            else:
-                last.gone = True
+            elif fate == "gone" and not tried[1]:
+                rest.append(last)
 
+        # 没抓走却找不到的先记着：下次又看见了，还是原来的编号。被手臂挡着、被别的东西压着的，不算不见了
+        self.unseen = [] if idle else [*away, *rest]
+        shut = lambda t: any(_covers(o, t.obj) > 0.5 for o in [*found, *(x.obj for x in kept)]) or (self.scene.robot_mask_high & t.obj.mask_high).sum() >= HIDDEN * t.obj.mask_high.sum()        # noqa: E731
+        missing = [t.id for t in self.unseen if not shut(t)]
         for o in found:
             whole = next((t for t in old if _covers(t.obj, o) > 0.6), None)        # 原来和别的看成了一个，现在分开了
             self._ids += 1
@@ -331,7 +351,7 @@ class Brain:
             if not t.obj.graspable:
                 t.why = t.obj.reason
         self.things = sorted(kept, key=lambda t: t.id)
-        return fate if last is not None else "", back
+        return fate if last is not None else "", back, missing
 
     # ---------------------------------------------------------------- 选下一个
     def next(self, start: list[np.ndarray], wanted: list[int] | None = None, leaving: int | None = None) -> Next:
@@ -362,7 +382,7 @@ class Brain:
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
                 self._coming = t.id if leaving is not None else None
-                return Next(t.id, name, plan, why, notes, text, summary)
+                return Next(t.id, name, plan, why, notes, text, summary, [x.id for x in things[1:]])
         return Next(None, "", None, why, notes, "", {"ok": False, "why": [*why.values(), *notes.values()]})
 
     def _after(self, leaving: int | None) -> ScenePerception:
@@ -502,6 +522,7 @@ class Brain:
     # ---------------------------------------------------------------- 记事
     def again(self) -> None:
         """人又点了一次开始：上一轮试够了、跳过的，重新给它机会。没抓住的抓法还记着，先试别的。"""
+        self.unseen = []
         for t in self.things:
             t.tries = 0
 

@@ -115,9 +115,12 @@ class AfterAWhile:
     """仿真时间到了才有的结果。"""
 
     def __init__(self, arm, at: float, make) -> None:
-        self.arm, self.at, self.make = arm, at, make
+        self.arm, self.at, self.make, self._asked = arm, at, make, None
 
     def done(self) -> bool:
+        if self.arm.clock == self._asked:             # 连着问两次，时间都没动：还没接管手臂，没人让时间往前走，这里自己走
+            self.arm.rest(0.02)
+        self._asked = self.arm.clock
         return self.arm.clock >= self.at - 1e-9
 
     def result(self):
@@ -221,9 +224,8 @@ class Bench:
         phases: list[dict] = []
         note = pipe._note
         pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))
-        t0, trouble = time.time(), ""
+        t0, trouble, stage, picks = time.time(), "", None, None
         try:
-            stage, picks = None, None
             if os.environ.get("PICKS") == "1":            # 像人在网页上点选一样：先看一眼，再按随便的顺序全点上
                 stage = pipe.see(arm)
                 picks = [int(i) for i in rng.permutation([o["id"] for o in stage.objects if o["state"] == "free"])]
@@ -236,7 +238,7 @@ class Bench:
         return {
             "k": k, "objects": [n for n, _, _ in items], "sizes": [size(p, T) for _, p, T in items], "where": world.where, "cut": camera.cut,
             "load": [round(v, 2) for v in need],      # 重量 ÷ 最大摩擦力，接近或超过 1 就是物理上夹不住
-            "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
+            "chosen": None if picks is None else len(picks), "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
             "clock": round(arm.clock, 1), "each": round(res.seconds, 2) if res else None, "looks": res.looks if res else 0, "phases": phases, "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),
         }
 

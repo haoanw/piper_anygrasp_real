@@ -82,6 +82,7 @@ class PlannedPickAndPlace:
     carry: list[np.ndarray]             # 抬起以后 → … → 篮子上方 → 松手
     carry_corners: list[float]          # 第一个是抬起的终点那个拐角
     inside_basket: float                # 松手时物体有多少比例在篮口范围内
+    basket: tuple[np.ndarray, float, float]     # 照片里量到的篮口：中心 xy、半径、篮沿多高（left_base）
     clear_at: float                     # 搬运走到几成（0~1）以后，手臂不再挡着相机看木板
     hides: float                        # 停在篮子上方时，手臂挡住木板的比例
     home_corner: float = 0.0            # 从松手的地方直接回拍照位时，在篮子上方那个拐角磨多圆
@@ -622,7 +623,7 @@ class PickToBasketPlanner:
                 obj=obj, candidate=cand, candidate_index=i, flip_sign=flip, T_left_link6_grasp=T, open_width_m=opening, drop_xyz_m=drop["xyz"],
                 ik_pos_err_mm=pe * 1000.0, ik_rot_err_deg=float(np.degrees(re)), min_obs_clearance_mm=worst * 1000.0 if worst < 900 else 999.0,
                 go=route[0], go_corners=route[1], approach_path=[*reversed(back[:-1]), q_grasp], lift_path=lift, carry=drop["carry"], carry_corners=drop["corners"],
-                inside_basket=drop["inside"], clear_at=1.0, hides=drop["hides"], home_corner=drop["home_corner"],
+                inside_basket=drop["inside"], basket=(scene.basket.center_xy_m, scene.basket.radius_m, scene.basket.rim_z_m), clear_at=1.0, hides=drop["hides"], home_corner=drop["home_corner"],
             )
             plan.clear_at = self._clear_at(plan, sight, carried)
             return plan, dict(stats)

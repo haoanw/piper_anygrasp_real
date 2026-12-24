@@ -26,7 +26,7 @@ from .mind import Later
 from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
-from .robot_left import STOPPED, OperatorStopped, RobotError, pace
+from .robot_left import HZ, STOPPED, OperatorStopped, RobotError, pace
 from .segment import SensingError, check_light
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
@@ -34,6 +34,10 @@ FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
 TOUCH_DOWN_M = 0.001            # 计划里指尖离板面不到这么高，就是要贴着板面抓
 ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么高，顶着的就是木板
 EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里就是空的（空手合到底读数是 1.5~4.5 mm）
+SLIP_M, SLIP_MPS = 0.012, 0.020 # 搬的时候手指比刚夹住时又窄了这么多，而且收得这么快：东西正在滑出去
+DOUBT_M = 0.006                 # 到了篮子上方，手指窄了这么多，就再合一下，确认手里还有没有东西
+INSIDE_M = 0.015                # 半路滑掉的东西，估计的落点在篮口里面、离边至少这么远，就是掉进竹篮了
+TURN_BACK = 0.35                # 路走了不到这么多就掉了，不用再去篮子，直接回去重新看
 APPROACH_MPS = 0.16             # 速度 100% 时，伸下去的指尖最快这么快
 RELEASE_M, FREE_M = 0.024, 0.009       # 松手时比夹着张开这么多；张开到这么多，东西就算松开了
 STEADY_RAD = 0.01               # 离目标不到这么多（0.6°，手上约 5 mm），拍的照片就不糊，也对得上读到的关节角
@@ -72,6 +76,7 @@ class Got:
     note: str
     touched_m: float | None = None     # 碰到物体时手指的读数
     at_basket: bool = False            # 现在停在篮子上方松手的地方
+    sure: bool = True                  # 手指合得太拢时，读数分不出手里有没有东西：重新认一遍才算数
     glance: Glance | None = None       # 松手时看的那一眼
     following: Next | None = None      # 提前算好的下一个
 
@@ -330,8 +335,7 @@ class PickPipeline:
         cloud = Cloud(around)
         if real and all(self.checker.check_segment(q, goal, w, step_rad=0.03, cloud=cloud)[0] for w in {width, out.open_m}):
             return out
-        T = self.kin.fk_link6(q)
-        tip = T[:3, :3] @ [0.0, 0.0, TIP_Z_M] + T[:3, 3]
+        tip = self._tip(q)
         route = self.planner.way_home(q, out.open_m, goal, around[np.linalg.norm(around - tip, axis=1) > 0.10])
         if route is None:
             raise RobotError("没找到安全的路线。扶住左臂，用示教模式把它挪到木板上方空旷的地方，再点一次")
@@ -343,8 +347,7 @@ class PickPipeline:
         rig, b = self.cfg.left_arm, self.cfg.basket
         if width >= float(self.cfg.safety["gripper_open_m"]) - 0.008 or self._near(q, rig.park) or rig.folded(q):
             return False
-        T = self.kin.fk_link6(q)
-        tip = T[:3, :3] @ [0.0, 0.0, TIP_Z_M] + T[:3, 3]
+        tip = self._tip(q)
         in_basket = float(np.linalg.norm(tip[:2] - b["center_xy_m"])) < float(b["radius_m"]) and tip[2] < float(b["rim_z_m"]) + 0.03
         return not in_basket and float(self.cfg.height_above_board(tip[None])[0]) >= 0.04
 
@@ -395,7 +398,12 @@ class PickPipeline:
         held = last.touched_m if last is not None and last.carried else None
         self._swing(arm, plan.go, plan.go_corners, plan.open_width_m, held, back_to_drop=True)
         if arm.spread(plan.open_width_m) < plan.open_width_m - 0.006 and arm.spread(plan.open_width_m, timeout_s=1.5) < plan.open_width_m - 0.006:
-            raise RobotError(f"夹爪没有张开。看看它是不是卡住了（要张到 {plan.open_width_m * 1000:.0f}mm，只到 {arm.read()[1] * 1000:.0f}mm）")
+            if self._jammed:
+                raise RobotError(f"夹爪张不开。看看它是不是卡住了（要张到 {plan.open_width_m * 1000:.0f}mm，只到 {arm.read()[1] * 1000:.0f}mm）")
+            self._jammed = True
+            self.step("approach", "error")
+            return Got(False, "手指碰到了旁边的东西，张不开")
+        self._jammed = False
         self._mark(arm, "go")
         arm.settle()
         shift = last.glance.shift_m if last is not None and last.glance is not None else np.zeros(3)
@@ -423,31 +431,61 @@ class PickPipeline:
         self.step("approach", "done")
         return Got(True, "", touched)
 
+    def _carry(self, arm: Arm, plan: PlannedPickAndPlace, touched: float) -> tuple[bool, bool]:
+        """抬起，搬到篮子上方。返回 (走到了没有, 东西是不是掉在了竹篮外面)。
+
+        只看手指：东西滑出去的时候手指一下子收进去一截。软的东西只会慢慢瘪下去，在手里转了一下的会停住，所以拿不准就再合一下确认。
+        """
+        path, n = rounded([arm.target(), *plan.way_to_basket[1:]], plan.way_corners), round(0.12 * HZ)
+        seen: list[float] = []               # 每个控制周期手指的读数
+        slip, early = None, False            # 第几个读数的时候认定东西滑出去了；是不是刚抬起来就掉了
+
+        def closing(i: int) -> bool:
+            """到第 i 个读数为止的 0.12 秒里，手指收得很快。"""
+            return i >= n and seen[i - n] - seen[i] > SLIP_MPS * n / HZ
+
+        def watch(t: float, w: float, left: float) -> bool:
+            nonlocal slip, early
+            seen.append(w)
+            if slip is None and (w < min(EMPTY_M, touched - 0.003) or (touched - w > SLIP_M and closing(len(seen) - 1))):
+                slip, early = len(seen) - 1, t < TURN_BACK * (t + left)
+            return early
+
+        gone = lambda: not arm.still_holding() or arm.read()[1] < min(EMPTY_M, touched - 0.003)        # noqa: E731
+        while True:
+            begin = len(arm.trace)
+            arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮")
+            if not early:
+                break
+            if gone():
+                return False, True
+            path = path[int(np.argmin(np.abs(path - arm.target()).max(1))) :]           # 只是在手里转了一下，变窄了：接着搬
+            touched, slip, early = arm.read()[1], None, False
+            seen.clear()
+        if (slip is None and touched - arm.read()[1] < DOUBT_M) or not gone():
+            return True, False
+        # 往回找到手指开始收的那一刻：东西就从那时手在的地方，照手当时的速度飞出去，看落到篮沿那么高的时候在不在篮口里
+        i = len(seen) - 1 if slip is None else slip
+        while closing(i):
+            i -= 1
+        tips = np.array([self._tip(row[6:12].astype(np.float64)) for row in arm.trace[begin + max(0, i - 3) : begin + i + 1]])
+        centre, radius, rim = plan.basket
+        v, fall = (tips[-1] - tips[0]) * HZ / max(1, len(tips) - 1), max(0.0, tips[-1, 2] - rim)
+        return True, float(np.linalg.norm((tips[-1] + v * np.sqrt(2.0 * fall / 9.81))[:2] - centre)) > radius - INSIDE_M
+
     def _deliver(self, arm: Arm, nxt: Next, touched: float, ahead: Later | None, run_dir: Path) -> Got:
         """抬起 → 搬到篮子 → 松手，松手的同时拍一张，看能不能接着抓下一个。"""
         plan = nxt.plan
         self.step("lift", "running")
-        path = rounded([arm.target(), *plan.way_to_basket[1:]], plan.way_corners)
-        slipped, total = min(EMPTY_M, touched - 0.003), 0.0
-        lost: list[float] = []
-
-        def watch(t: float, w: float, left: float) -> bool:
-            """手指一直收下去，就是东西掉了。刚抬起来就掉了的话，不白跑一趟。"""
-            nonlocal total
-            total = max(total, t + left)
-            if w < slipped and not lost:
-                lost.append(t / total)
-            return bool(lost) and lost[0] < 0.35
-
-        arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮")
+        there, lost = self._carry(arm, plan, touched)
         self._mark(arm, "carry")
-        if lost and lost[0] < 0.35:
+        if not there:
             self.step("lift", "error")
             return Got(False, "抬起时滑掉了", touched)
         self.step("lift", "error" if lost else "done")
         self.step("drop", "running")
         w = arm.read()[1]
-        got = Got(not lost, "搬运途中掉了" if lost else "已在竹篮里松手", min(touched, w), at_basket=True)
+        got = Got(not lost, "搬运途中掉了" if lost else "已在竹篮里松手", min(touched, w), at_basket=True, sure=min(touched, w) >= EMPTY_M)
         release = min(float(self.cfg.safety["gripper_open_m"]), w + RELEASE_M)
         if not lost:
             arm.fingers(release)
@@ -456,7 +494,7 @@ class PickPipeline:
         q, opening = arm.read()
         if not lost:
             arm.spread(release, enough_m=w + FREE_M)
-        if not lost:
+        if not lost and got.sure:
             try:
                 views = self._wait(photo, arm)
                 self._save(save_snapshot, {"cam_high": views["cam_high"]}, run_dir / "drop", small=True)
@@ -522,6 +560,11 @@ class PickPipeline:
         v = np.minimum(self.speed, max(mps, 0.04) * turn / np.maximum(far, 1e-6))
         return np.maximum(np.r_[v, v[-1:]], 0.03)
 
+    def _tip(self, q: np.ndarray) -> np.ndarray:
+        """两个指尖中间的位置（left_base）。"""
+        T = self.kin.fk_link6(q)
+        return T[:3, 3] + TIP_Z_M * T[:3, 2]
+
     def _fingertip_height(self, q: np.ndarray) -> float:
         """指尖最低的地方离板面多高。"""
         T = self.kin.fk_link6(q)
@@ -570,7 +613,7 @@ class PickPipeline:
         return look.ok
 
     def _run(self, arm: Arm, wanted: list[int] | None, prompt: str, use_sam: bool, max_attempts: int, only_one: bool, known: Stage | None) -> Result:
-        res = Result()
+        res, self._jammed = Result(), False            # _jammed: 上一次手指没张开。偶尔是碰到了旁边的东西，连着两次就是夹爪坏了
         self.mind.ask("again")
         self._to_look(arm)
         stage = known if self._unchanged(arm, known) else self.see(arm, prompt=prompt, use_sam=use_sam)
@@ -580,10 +623,17 @@ class PickPipeline:
             self.log(f"选的东西里有 {len(missing)} 个已经不在木板上了。")
             wanted = [i for i in wanted if i not in missing]
         self.publish(picks=wanted, goal=len(wanted) if wanted is not None else sum(o["state"] == "free" for o in stage.objects), placed=0, lost=0)
+        here = set(wanted) if wanted is not None else {o["id"] for o in stage.objects if o["state"] == "free"}       # 这一轮要抓的：没抓走就不见了，得说出来
+        others: list[int] = []               # 挨在一起、这次一起抓的另外几个
+        along: set[int] = set()              # 其中抓成了的
+        told: set[int] = set()               # 已经说过不见了的
 
         def placed(number: int, all_of_it: bool = True) -> None:
             res.placed += 1
             res.seconds = (arm.now() - begin) / res.placed
+            along.update(others)
+            if all_of_it:
+                here.discard(number)
             if wanted is not None and all_of_it:
                 wanted.remove(number)
             self.publish(picks=wanted, placed=res.placed, seconds=res.seconds, done=number if all_of_it else None)
@@ -607,7 +657,7 @@ class PickPipeline:
             while nxt is not None and nxt.plan is not None and res.attempts < max_attempts:         # 流水线：一个接一个，不回来
                 self._check_stop()
                 res.attempts += 1
-                plan, number, run_dir = nxt.plan, nxt.id, self.new_run_dir()
+                plan, number, others, run_dir = nxt.plan, nxt.id, nxt.others, self.new_run_dir()
                 self.publish(now=number)
                 self.log(f"第 {res.attempts} 次，抓{nxt.text}")
                 rest = [i for i in wanted if i != number] if wanted is not None else None
@@ -615,9 +665,11 @@ class PickPipeline:
                 self._note(run_dir, nxt, last, arm)
                 look, nxt = last.glance, last.following
                 if look is None or not look.gone:
-                    tried = (number, last.carried)          # 说不准抓没抓到，重新认一遍再说
+                    tried = (number, last.carried and last.sure)          # 说不准抓没抓到，重新认一遍再说
                 else:
                     placed(number)
+                if last.carried and not last.sure:
+                    self.log("手指几乎合到底了，光看读数分不出夹没夹住，重新认一遍。")
                 if look is not None and look.hand:
                     self._wait_for_hand(arm)
                 elif look is not None and not look.ok:
@@ -630,12 +682,22 @@ class PickPipeline:
             wanted = stage.renumber(wanted) if wanted is not None else None
             if stage.back:                         # 手臂挡着没看到、只凭手指的读数算抓走了的，其实还在
                 res.placed -= len(stage.back)
+                here.update(stage.back)
                 self.log(f"⚠️ 以为抓走了的 {len(stage.back)} 个其实还在木板上。")
                 if wanted is not None:
                     wanted[:0] = stage.back
                 self.publish(picks=wanted, placed=res.placed)
             if tried is not None:
                 self._settle_account(res, stage, tried[0], last, plan, placed)
+            if with_it := along & here & set(stage.missing):
+                here -= with_it
+                res.placed += len(with_it)
+                self.log(f"挨着它的 {len(with_it)} 个也一起放进竹篮了。")
+            lost = here & set(stage.missing)
+            if new := lost - told - {tried[0] if tried is not None else None}:
+                self.log(f"⚠️ 有 {len(new)} 个没抓就不见了：可能和别的一起抓走了，也可能碰掉在旁边了，请看一下。")
+            told, res.lost = told | lost, len(lost)
+            self.publish(placed=res.placed, lost=res.lost)
             if wanted is not None:                 # 选的那个其实是挨在一起的两个，剩下的也要抓
                 wanted += [o["id"] for o in stage.objects if o["part_of"] in wanted and o["state"] == "free"]
             if only_one and res.placed + res.lost:
@@ -651,11 +713,11 @@ class PickPipeline:
             times = self._wait(self.mind.ask("missed", number, plan))
             note = got.note if not got.carried else "手里以为夹住了，但照片里它还在木板上"
             self.log(f"第 {res.attempts} 次没抓成：{note}。" + ("换一种抓法再试。" if times < TRIES_PER_OBJECT else "这个物体先跳过。"))
+        elif stage.fate == "new":
+            self.log(f"第 {res.attempts} 次没抓成：{got.note if not got.carried else '手里是空的'}。木板上多出了认不准的东西，多半就是它。")
         elif got.carried:
             placed(number, stage.fate == "gone")
         else:
-            res.lost += 1
-            self.publish(lost=res.lost)
             self.log(f"⚠️ {got.note}，照片里木板上也找不到它，可能掉到旁边了，请看一下。")
 
     def _wait_for_hand(self, arm: Arm) -> None:
