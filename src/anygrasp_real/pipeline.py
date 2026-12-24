@@ -178,7 +178,7 @@ class PickPipeline:
             self._saver.submit(fn, *args, **kw)
 
     # ---------------------------------------------------------------- 认物体
-    def see(self, arm: Arm | None = None, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None) -> Stage:
+    def see(self, arm: Arm | None = None, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None, idle: bool = False) -> Stage:
         """拍照，认出木板上的全部物体。画面不可靠时重拍一次，再不行就抛 SensingError。"""
         for last in (False, True):
             self._check_stop()
@@ -190,7 +190,7 @@ class PickPipeline:
             self.step("capture", "done")
             self.step("perceive", "running")
             try:
-                stage: Stage = self._wait(self.mind.ask("see", views, q, opening, prompt=prompt, use_sam=use_sam, tried=tried), arm)
+                stage: Stage = self._wait(self.mind.ask("see", views, q, opening, prompt=prompt, use_sam=use_sam, tried=tried, idle=idle), arm)
                 break
             except SensingError as exc:
                 self.step("perceive", "error")
@@ -216,7 +216,7 @@ class PickPipeline:
 
     def preview(self, *, prompt: str = "", use_sam: bool = True, picks: list[int] | None = None) -> tuple[Stage, Next]:
         """只拍照、认物体、规划，不动手臂。抓的时候总是先转到拍照位再出发，所以从那里开始算。"""
-        stage = self.see(prompt=prompt, use_sam=use_sam)
+        stage = self.see(prompt=prompt, use_sam=use_sam, idle=True)
         self.step("grasp", "running")
         nxt: Next = self._wait(self.mind.ask("next", [self.cfg.left_arm.look], picks))
         self._show(nxt, self.new_run_dir())
@@ -226,7 +226,7 @@ class PickPipeline:
 
     def _show(self, nxt: Next, run_dir: Path) -> Later:
         """把计划交给网页，示意图在后台画。"""
-        self.publish(plan_summary=nxt.summary if nxt.plan is not None else None, why=nxt.why, overview=run_dir / "overview.png")
+        self.publish(plan_summary=nxt.summary if nxt.plan is not None else None, why=nxt.why, notes=nxt.notes, overview=run_dir / "overview.png")
         return self.mind.ask("draw", nxt.plan, run_dir, nxt.summary)
 
     # ---------------------------------------------------------------- 到拍照位、停靠位
@@ -570,6 +570,7 @@ class PickPipeline:
 
     def _run(self, arm: Arm, wanted: list[int] | None, prompt: str, use_sam: bool, max_attempts: int, only_one: bool, known: Stage | None) -> Result:
         res = Result()
+        self.mind.ask("again")
         self._to_look(arm)
         stage = known if self._unchanged(arm, known) else self.see(arm, prompt=prompt, use_sam=use_sam)
         begin = arm.now()
@@ -577,7 +578,7 @@ class PickPipeline:
         if wanted is not None and (missing := [i for i in wanted if i not in {o["id"] for o in stage.objects}]):
             self.log(f"选的东西里有 {len(missing)} 个已经不在木板上了。")
             wanted = [i for i in wanted if i not in missing]
-        self.publish(picks=wanted, goal=len(wanted) if wanted is not None else sum(o["state"] == "free" for o in stage.objects), placed=0)
+        self.publish(picks=wanted, goal=len(wanted) if wanted is not None else sum(o["state"] == "free" for o in stage.objects), placed=0, lost=0)
 
         def placed(number: int, all_of_it: bool = True) -> None:
             res.placed += 1
@@ -596,8 +597,9 @@ class PickPipeline:
                 res.message = "按你说的停下了"
                 return res
             if nxt.plan is None:
+                self.publish(why=nxt.why, notes=nxt.notes)
                 left = [o for o in stage.objects if o["state"] != "done" and (wanted is None or o["id"] in wanted)]
-                res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or '没有走得通的路线'}" for o in left]
+                res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or nxt.notes.get(o['id']) or '没有走得通的路线'}" for o in left]
                 res.message = "剩下的抓不了" if left else "选的都抓完了" if wanted is not None else "木板上没有能抓的物体了"
                 return res
             last = tried = None
@@ -652,6 +654,7 @@ class PickPipeline:
             placed(number, stage.fate == "gone")
         else:
             res.lost += 1
+            self.publish(lost=res.lost)
             self.log(f"⚠️ {got.note}，照片里木板上也找不到它，可能掉到旁边了，请看一下。")
 
     def _wait_for_hand(self, arm: Arm) -> None:

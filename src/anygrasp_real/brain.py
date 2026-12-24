@@ -41,6 +41,7 @@ CLOSE_M = 0.03             # 离刚抓走的物体这么近，就可能被带着
 ARM_DOTS_M = 0.014         # 手臂表面的点大约隔这么远
 SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
+MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的就不算数了
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
 
 
@@ -51,7 +52,8 @@ class Thing:
     id: int
     obj: DetectedObject
     color: np.ndarray                  # 主要颜色（BGR）
-    failed: list[FailedGrasp] = dataclasses.field(default_factory=list)
+    failed: list[FailedGrasp] = dataclasses.field(default_factory=list)      # 没抓住的抓法，下次先试别的
+    tries: int = 0                     # 这一轮没抓起来几次，到了 TRIES_PER_OBJECT 就先跳过；人再点一次，重新数
     gone: bool = False
     sure: bool = True                  # gone 是照片确认过的；False 是当时手臂挡着，只凭手指的读数
     why: str = ""                      # 抓不了的原因；空的就是能抓
@@ -66,13 +68,18 @@ class Thing:
         x, y = (self.obj.high - self.obj.low)[:2] * 1000.0
         return f"{color_name(self.color)}物体 {x:.0f}×{y:.0f}×{self.obj.height_m * 1000:.0f}mm"
 
+    @property
+    def note(self) -> str:
+        """能抓，但这一轮试够了，先跳过的：说清楚。"""
+        return f"试了 {self.tries} 次没抓起来" + _cut_hint(self.obj) if self.tries >= TRIES_PER_OBJECT else ""
+
 
 @dataclasses.dataclass
 class Stage:
     """认完一张照片的结果：木板上有哪些物体。"""
 
     number: int                        # 第几次认的
-    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、part_of、also
+    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、note、part_of、also
     info: dict[str, Any]               # 给网页看的数
     fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在
     back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
@@ -92,7 +99,8 @@ class Next:
     id: int | None
     name: str
     plan: PlannedPickAndPlace | None
-    why: dict[int, str]                # 每个没选上的物体的原因
+    why: dict[int, str]                # 抓不了的物体，各是为什么
+    notes: dict[int, str]              # 这一轮试够了、先跳过的
     text: str
     summary: dict[str, Any]
 
@@ -106,6 +114,10 @@ class Glance:
     why: str = ""
     shift_m: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(3))      # 下一个物体挪了多少（left_base）
     hand: bool = False                 # 有又高又大的东西伸进来了，多半是人手
+
+
+def _cut_hint(o: DetectedObject) -> str:
+    return "。它有一部分在相机画面外，往木板中间挪一挪就好抓了" if o.cut_off else ""
 
 
 def color_name(bgr: np.ndarray) -> str:
@@ -202,14 +214,17 @@ class Brain:
         return warm_up_sam()
 
     # ---------------------------------------------------------------- 认物体
-    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None) -> Stage:
-        """认一遍木板上的全部物体，和原来的对上号。tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西)。画面不可靠时抛 SensingError。"""
+    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None, idle: bool = False) -> Stage:
+        """认一遍木板上的全部物体，和原来的对上号。画面不可靠时抛 SensingError。
+
+        tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
+        """
         t0 = time.monotonic()
         scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, empty=self.empty)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
-        fate, back = self._who_is_who([*scene.objects, *scene.skipped], tried)
+        fate, back = self._who_is_who([*scene.objects, *scene.skipped], tried, idle)
         if prompt:
             want = scene.selected if scene.prompt_found else None
             for t in self.things:
@@ -240,11 +255,11 @@ class Brain:
             outline, at = _outline(t.obj.mask_high)
             out.append({
                 "id": t.id, "name": t.name, "outline": outline, "at": at, "mm": [round(float(v) * 1000) for v in [*(t.obj.high - t.obj.low)[:2], t.obj.height_m]],
-                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "part_of": t.part_of, "also": t.also,
+                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "note": t.note, "part_of": t.part_of, "also": t.also,
             })
         return out
 
-    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None) -> tuple[str, list[int]]:
+    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None, idle: bool = False) -> tuple[str, list[int]]:
         """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的)。"""
         rgb = self.scene.views_board["cam_high"].rgb_bgr
         color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
@@ -258,6 +273,8 @@ class Brain:
         def keep(t: Thing, o: DetectedObject) -> None:
             found.remove(o)
             back.extend([t.id] if t.gone else [])
+            if idle and _apart(t.obj, o) > MOVED_M:
+                t = dataclasses.replace(t, failed=[], tries=0)
             kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, target=None))
 
         def pair(things: list[Thing], fits) -> None:
@@ -301,7 +318,7 @@ class Brain:
                 fate = "left" if again is not None else "gone"
             if again is not None:
                 if fate == "part":
-                    last.failed = []
+                    last.failed, last.tries = [], 0
                 keep(last, again)
             else:
                 last.gone = True
@@ -313,14 +330,8 @@ class Brain:
         for t in kept:
             if not t.obj.graspable:
                 t.why = t.obj.reason
-            elif len(t.failed) >= TRIES_PER_OBJECT:
-                t.why = f"换了 {len(t.failed)} 种抓法都没抓起来" + self._cut_hint(t)
         self.things = sorted(kept, key=lambda t: t.id)
         return fate if last is not None else "", back
-
-    @staticmethod
-    def _cut_hint(t: Thing) -> str:
-        return "。它有一部分在相机画面外，往木板中间挪一挪就好抓了" if t.obj.cut_off else ""
 
     # ---------------------------------------------------------------- 选下一个
     def next(self, start: list[np.ndarray], wanted: list[int] | None = None, leaving: int | None = None) -> Next:
@@ -330,8 +341,8 @@ class Brain:
         """
         scene, self._coming = self._after(leaving), None
         there = [t for t in self.things if not t.gone and t.id != leaving]
-        why = {t.id: t.why for t in there if t.why}
-        todo = [t for t in there if not t.why and (wanted is None or t.id in wanted)]
+        why, notes = {t.id: t.why for t in there if t.why}, {t.id: t.note for t in there if t.note}
+        todo = [t for t in there if not t.why and not t.note and (wanted is None or t.id in wanted)]
         if leaving is None or self._taken < OFTEN:
             for things in self._in_turn(scene, todo, wanted, start, why):
                 t1, t = time.monotonic(), things[0]
@@ -339,7 +350,7 @@ class Brain:
                 plan, stats = self.planner.plan(t.target, t.grasps, start, home=self.cfg.left_arm.look, avoid=failed, time_limit_s=PLAN_S)
                 if plan is None:
                     if len(things) == 1:
-                        why[t.id] = explain_failure(stats) + self._cut_hint(t)
+                        why[t.id] = explain_failure(stats) + _cut_hint(t.obj)
                         if leaving is None:
                             t.why = why[t.id]
                     continue
@@ -351,8 +362,8 @@ class Brain:
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
                 self._coming = t.id if leaving is not None else None
-                return Next(t.id, name, plan, why, text, summary)
-        return Next(None, "", None, why, "", {"ok": False, "why": list(why.values())})
+                return Next(t.id, name, plan, why, notes, text, summary)
+        return Next(None, "", None, why, notes, "", {"ok": False, "why": [*why.values(), *notes.values()]})
 
     def _after(self, leaving: int | None) -> ScenePerception:
         """leaving 拿走以后的场景。"""
@@ -369,7 +380,7 @@ class Brain:
             t.target = retarget(self.cfg, scene, obj)
             t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
             if not t.grasps.candidates:
-                why[t.id] = t.grasps.reason + self._cut_hint(t)
+                why[t.id] = t.grasps.reason + _cut_hint(t.obj)
             return bool(t.grasps.candidates)
 
         if wanted is not None:
@@ -488,15 +499,19 @@ class Brain:
         return self.cfg.T_left_board[:3, :3] @ (at(*(c + px)) - at(*c))
 
     # ---------------------------------------------------------------- 记事
+    def again(self) -> None:
+        """人又点了一次开始：上一轮试够了、跳过的，重新给它机会。没抓住的抓法还记着，先试别的。"""
+        for t in self.things:
+            t.tries = 0
+
     def missed(self, number: int, plan: PlannedPickAndPlace) -> int:
-        """编号 number 的物体这样抓没抓住，记下来，下次换一种。返回已经试过几次。"""
+        """编号 number 的物体这样抓没抓住，记下来，下次换一种。返回这一轮已经试过几次。"""
         t = next((t for t in self.things if t.id == number), None)
         if t is None:
             return 0
         t.failed.append(FailedGrasp.of(plan))
-        if len(t.failed) >= TRIES_PER_OBJECT:
-            t.why = f"换了 {len(t.failed)} 种抓法都没抓起来" + self._cut_hint(t)
-        return len(t.failed)
+        t.tries += 1
+        return t.tries
 
     def draw(self, plan: PlannedPickAndPlace | None, out: Path, summary: dict[str, Any] | None = None) -> Path:
         """画一张给人看的示意图，连同计划一起存下来。"""

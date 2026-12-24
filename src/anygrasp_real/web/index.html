@@ -290,13 +290,15 @@ function situation() {
   const up = s.arm.pose === "folded" ? "左臂现在趴着，开始后会先慢慢起来。" : "";
   if (n) return { title: `选了 ${n} 个`, hint: "按编号的顺序抓，别的不碰。" + up, act: go, link: "clear" };
   const flat = all.length && all.every(o => o.mm[2] < 20) ? "empty" : "";           // 只圈出了很矮的：可能是木板上的凹槽、花纹
-  if (free.length) return { title: `木板上有 ${free.length} 个东西`, hint: `点画面里的东西，可以只抓那几个，按你点的顺序。${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go, link: flat };
+  const tried = free.filter(o => o.note).length;
+  if (tried && tried === free.length) return { title: `还剩 ${tried} 个没抓起来`, hint: `${tried > 1 ? "都" : ""}${free[0].note}。${up}`, act: go, word: "再试一次" };
+  if (free.length) return { title: `木板上有 ${free.length} 个东西`, hint: `点画面里的东西，可以只抓那几个，按你点的顺序。${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go, link: flat };
   if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}`, link: flat };
   return { title: "木板是空的", hint: `把东西放进虚线框里，手拿开以后会自动圈出来。${up}` };
 }
 
 const ACTS = {
-  go: { text: now => now.again && !picks.length ? "接着抓" : picks.length ? "抓选中的" : "全部抓走", count: () => picks.length || things().filter(canPick).length, sure: true, run: () => send("/api/run", { speed, picks, look: state.stage.look }) },
+  go: { text: now => now.word ? now.word : now.again && !picks.length ? "接着抓" : picks.length ? "抓选中的" : "全部抓走", count: () => picks.length || things().filter(canPick).length, sure: true, run: () => send("/api/run", { speed, picks, look: state.stage.look }) },
   finish: { text: () => "抓完这个就停", calm: true, run: () => send("/api/finish") },
   home: { text: () => "左臂回原位", run: () => send("/api/park", { speed }) },
   release: { text: () => "松开夹爪", run: () => send("/api/park", { speed }) },
@@ -390,9 +392,9 @@ function draw() {
     const own = s.steps.filter(x => STEPS[i].includes(x.key)).map(x => x.status);
     li.className = own.includes("error") ? "error" : own.includes("running") ? "running" : own.every(x => x === "done") ? "done" : "";
   });
-  $("tally").hidden = !s.cycle_count;
-  if (!same($("tally"), [s.cycle_count, s.run.placed, s.run.seconds]))
-    $("tally").replaceChildren("已放进竹篮", el("b", { textContent: s.cycle_count }), "个", ...(s.run.placed > 1 ? ["，平均", el("b", { textContent: s.run.seconds.toFixed(1) }), "秒一个"] : []));
+  $("tally").hidden = !s.cycle_count && !s.run.lost;
+  if (!same($("tally"), [s.cycle_count, s.run]))
+    $("tally").replaceChildren("已放进竹篮", el("b", { textContent: s.cycle_count }), "个", ...(s.run.placed > 1 ? ["，平均", el("b", { textContent: s.run.seconds.toFixed(1) }), "秒一个"] : []), ...(s.run.lost ? [`。有 ${s.run.lost} 个可能掉在木板旁边了，请捡一下`] : []));
   const a = s.arm, bad = !a.seen || !!s.trouble;
   $("arm").classList.toggle("bad", bad);
   put($("arm").lastElementChild, moving ? "左臂在动" : bad ? s.trouble?.title || POSES.none : POSES[a.pose] || "左臂正常");

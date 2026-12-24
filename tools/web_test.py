@@ -210,10 +210,16 @@ def main() -> None:
     if held:                       # 仿真里松手后东西会掉在停靠位旁边，不再计入
         arm.calm()
     left = len(world.on_board())
+    for t in mind.brain.things:                            # 当作上一轮都试够了、跳过了
+        t.tries = 3
     call("/api/run", {"speed": 100})
     s = wait()
     arm.calm()
-    check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个", s["error"] is None and s["arm"]["pose"] == "look" and len(world.on_board()) <= max(0, left - 1))
+    logs, there = s["logs"], [o for o in s["stage"]["objects"] if o["state"] != "done"]
+    logs = logs[max(i for i, line in enumerate(logs) if "开始抓" in line):]
+    check("上一轮没抓起来的，再点一次会重新试", not left or any("次，抓" in line for line in logs))
+    check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个，没抓的 {len(there)} 个都说了原因",
+          s["error"] is None and s["arm"]["pose"] == "look" and all(o["note"] or o["why"] for o in there) and len(world.on_board()) <= max(len(there), left - 1))
 
     left = call("/api/state")[1]["stage"]["objects"]
     call("/api/empty", {})

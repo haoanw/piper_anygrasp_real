@@ -77,7 +77,7 @@ class GraspController:
         self._marks: dict[int, dict[str, Any]] = {}       # 从那以后，每个物体的状态变成了什么
         self._picks: list[int] | None = None              # 还要抓哪几个，按顺序
         self._goal = 0
-        self._run: dict[str, Any] = {"placed": 0, "seconds": 0.0}
+        self._run: dict[str, Any] = {"placed": 0, "seconds": 0.0, "lost": 0}
         self._last_plan_summary: dict[str, Any] | None = None
         self._last_overview: Path | None = None
         self._last_run_id: str = ""
@@ -147,6 +147,8 @@ class GraspController:
                 self._last_run_id = info["run_id"]
             for number, text in (info.get("why") or {}).items():
                 self._marks[number] = {"state": "cant", "why": text}
+            for number, text in (info.get("notes") or {}).items():
+                self._marks[number] = {**self._marks.get(number, {}), "note": text}
             if "now" in info:
                 self._marks[info["now"]] = {"state": "now"}
             if info.get("done") is not None:
@@ -160,6 +162,8 @@ class GraspController:
                 self._run["placed"] = info["placed"]
             if "seconds" in info:
                 self._run["seconds"] = round(info["seconds"], 2)
+            if "lost" in info:
+                self._run["lost"] = info["lost"]
             if info.get("plan_summary") is not None:
                 self._last_plan_summary = info["plan_summary"]
             if "overview" in info:
@@ -300,7 +304,7 @@ class GraspController:
             if self._changed < 2 + self._calm / PEEK_S:           # 连着两眼都说变了，才重新认；刚认过又说变了，就再等等
                 return
             self._calm = min(CALM_S, 2.0 * self._calm + 0.8)
-        stage = self.mind.ask("see", self.cameras.snap(FULL_FRAMES).result(), *now).result()
+        stage = self.mind.ask("see", self.cameras.snap(FULL_FRAMES).result(), *now, idle=True).result()
         self._changed = 0
         self._publish(stage=stage)
 
@@ -348,7 +352,7 @@ class GraspController:
     def _begin(self) -> None:
         self._reset_steps()
         with self._lock:
-            self._run = {"placed": 0, "seconds": 0.0}
+            self._run = {"placed": 0, "seconds": 0.0, "lost": 0}
 
     def start_plan(self, prompt: str, use_sam: bool) -> tuple[bool, str]:
         """只拍照、识别、规划，不动手臂。"""
