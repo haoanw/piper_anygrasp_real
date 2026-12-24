@@ -2,3 +2,5 @@ runs/
 third_party
 __pycache__/
 *.pyc
+assets_web/
+.ruff_cache/
