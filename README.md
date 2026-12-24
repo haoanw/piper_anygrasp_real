@@ -21,6 +21,8 @@
 | 软的、会变形的 | 没有专门测试过 |
 
 ## 使用
+开始之前看一眼网页里的画面：木板要和黄框对齐（挪过的话推回去），竹篮放在圈里，左臂底座左边留出约 35 cm 空地（拍照时手臂会往那边转开）。
+
 如果 `piper-coffee` 的网页后台占着相机，先停掉它：
 ```bash
 /home/phl/workspace/piper-coffee/stop.sh
@@ -36,7 +38,7 @@
 .venv/bin/python scripts/run_pick_to_basket.py --mode observe
 ```
 
-抓一个。第一次建议低速，每一步按回车确认，手放在急停上：
+抓一个。**这台机器没有实体急停按钮**：网页上点右上角红色「急停」，命令行按 Ctrl-C，手臂会停在原地。第一次建议低速，每一步按回车确认，人守在旁边：
 ```bash
 .venv/bin/python scripts/run_pick_to_basket.py --mode execute --arm --speed 20 --step-confirm
 ```
