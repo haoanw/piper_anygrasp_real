@@ -11,6 +11,7 @@ import numpy as np
 
 from . import THIRD_PARTY_DIR
 from .cameras import CameraView
+from .collision import Cloud
 from .config import BenchConfig, apply
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
 from .perception import DetectedObject, ScenePerception
@@ -69,6 +70,15 @@ def _narrowest_m(solid: ObjectSolid) -> float:
     return float((proj.max(0) - proj.min(0)).min() + solid.cell)
 
 
+def _neighbours(cfg: BenchConfig, scene: ScenePerception, body_left: np.ndarray, reach_m: float = 0.16) -> Cloud | None:
+    """物体周围的其他东西（木板坐标系）。"""
+    p = scene.obstacle_points_left
+    if not len(p) or not len(body_left):
+        return None
+    p = p[np.all((p > body_left.min(0) - reach_m) & (p < body_left.max(0) + reach_m), axis=1)]
+    return Cloud(apply(cfg.T_board_left, p)) if len(p) >= 10 else None
+
+
 @dataclasses.dataclass
 class Proposals:
     """一个物体的抓取候选（从好到坏），以及填实后的物体外形（搬运避障用，left_base）。"""
@@ -94,7 +104,7 @@ def propose_grasps(
     T = cfg.T_left_board
     body = apply(T, solid.V)
     if len(R):
-        Rk, ev, score = sampler.rank(solid, R, tip, keep)
+        Rk, ev, score = sampler.rank(solid, R, tip, keep, _neighbours(cfg, scene, body))
     if not len(R) or not len(Rk):
         narrow = _narrowest_m(solid)
         if narrow > MAX_WIDTH_M:

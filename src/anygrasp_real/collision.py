@@ -28,6 +28,7 @@ BOARD_EDGE_M = 0.03          # 木板比抓取范围大出来的边
 FINGER_BOARD_GAP_M = -0.0015  # 手指最多可以轻压板面这么多（普通物体留 3 mm，只有薄片才贴着板面抓）
 BODY_BOARD_GAP_M = 0.006     # 掌面、腕部相机、连杆离板面最少留多少
 FINGER_OBSTACLE_GAP_M = 0.008
+TIGHT_FINGER_M, TIGHT_BODY_M = 0.0025, 0.006     # 伸进挤在一起的东西中间时，手指、手掌和相机最少留多少
 FAR_M = 0.06
 CARRIED_GAP_M = 0.008        # 夹着的物体离障碍点云最少留多少
 
@@ -100,6 +101,27 @@ def _finger_pts(opening_mm: int) -> tuple[np.ndarray, np.ndarray]:
     return left, right
 
 
+@functools.cache
+def _hand_parts() -> dict[str, np.ndarray]:
+    """手的几部分在 link6 坐标系里稀疏一些的表面点；手指按完全合上时给，相机是朝 -x 的一侧。"""
+    cam = np.concatenate([np.load(WRIST_CAM_PTS_PATH).astype(np.float64)[::12], _box_points(*MOUNT_BOX, n=3)])
+    body = np.concatenate([_gripper_pts()[::4], cam])
+    out = {"camera_neg": body, "camera_pos": body * [-1.0, -1.0, 1.0]}
+    for name, shut, wide in zip(("finger_l", "finger_r"), _finger_pts(0), _finger_pts(100)):
+        out[name], out[name + "_way"] = shut[::2], np.sign((wide - shut).mean(0)[1])
+    return out
+
+
+def hand_points(R: np.ndarray, origin: np.ndarray, part: str, opening: np.ndarray | None = None) -> np.ndarray:
+    """很多个 link6 位姿 (N, 3, 3)、(N, 3) 下手的表面点 (N, M, 3)。part: fingers（要给 opening）、camera_neg / camera_pos（手掌和相机）。"""
+    own, Rt = _hand_parts(), R.transpose(0, 2, 1)
+    if part != "fingers":
+        return np.matmul(own[part], Rt) + origin[:, None]
+    return np.concatenate([
+        np.matmul(own[f], Rt) + (origin + own[f + "_way"] * 0.5 * opening[:, None] * R[:, :, 1])[:, None] for f in ("finger_l", "finger_r")
+    ], axis=1)
+
+
 class DistanceField:
     """一块空间里到障碍点云的距离，做成格子：查表很快，一次能查几百万个点。只用来粗筛，最后都要用 check_states 细查。"""
 
@@ -156,6 +178,10 @@ class Cloud:
     def rough(self, p: np.ndarray) -> np.ndarray:
         """每个点到点云大约多远，只用来粗筛。"""
         return self.field(p) if self.tree is not None else np.full(p.shape[:-1], FAR_M)
+
+    def near(self, p: np.ndarray, block: int = 256) -> np.ndarray:
+        """和 gap 一样，一次给很多组时分块算。"""
+        return np.concatenate([self.gap(p[i : i + block]) for i in range(0, len(p), block)]) if len(p) else np.zeros(0)
 
     def gap(self, p: np.ndarray) -> np.ndarray:
         """p (N, M, 3)：每组 M 个点到点云的最小距离 (N,)，最多算到 FAR_M。"""
@@ -280,10 +306,10 @@ class CollisionChecker:
         return out
 
     def gaps(self, q: np.ndarray, opening_m: float | np.ndarray, *, cloud: Cloud | None = None, carried: np.ndarray | None = None,
-             target: Cloud | None = None) -> dict[str, np.ndarray]:
+             carried_cloud: Cloud | None = None, target: Cloud | None = None) -> dict[str, np.ndarray]:
         """一次算很多个关节构型 (N, 6) 的各种间隙，每项 (N,)。opening_m 可以每个构型不同。
 
-        carried: 夹着的物体在 link6 坐标系里的点 (M, 3)。target: 要抓的物体，还没抓的时候也不能碰。
+        carried: 夹着的物体在 link6 坐标系里的点 (M, 3)，不给 carried_cloud 时也和 cloud 比。target: 要抓的物体，还没抓的时候也不能碰。
         """
         poses = self.kin.fk_batch(q)
         width = np.round(np.clip(np.broadcast_to(opening_m, len(q)), 0.0, 0.10) * 1000).astype(int)
@@ -321,21 +347,27 @@ class CollisionChecker:
             out["carry_floor_gap"] = np.where(over(c), low, low + self.table_below_board).min(1)
             out["carry_box_gap"] = np.min(list(self._boxes_gap(c, FAR_M).values()), axis=0)
             out["carry_self_gap"] = self._base_gap(poses, c)
-            out["carry_obs_gap"] = cloud.gap(c) if cloud is not None else np.full(len(q), FAR_M)
+            around = carried_cloud or cloud
+            out["carry_obs_gap"] = around.gap(c) if around is not None else np.full(len(q), FAR_M)
         return out
 
     def check_states(self, q: np.ndarray, opening_m: float | np.ndarray, *, cloud: Cloud | None = None, min_obs_gap: float | None = None,
-                     carried: np.ndarray | None = None, target: Cloud | None = None, target_gap: float = 0.0) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        """一次检查很多个关节构型 (N, 6)，返回 (行不行 (N,), 离点云最近多少 (N,), 不行的原因)。"""
+                     carried: np.ndarray | None = None, carried_cloud: Cloud | None = None, target: Cloud | None = None, target_gap: float = 0.0,
+                     tight: bool = False) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """一次检查很多个关节构型 (N, 6)，返回 (行不行 (N,), 离点云最近多少 (N,), 不行的原因)。
+
+        tight: 正在伸进挤在一起的东西中间（或者从那里退出来），允许离得很近。
+        """
         q = np.atleast_2d(np.asarray(q, dtype=np.float64))
-        g = self.gaps(q, opening_m, cloud=cloud, carried=carried, target=target)
+        g = self.gaps(q, opening_m, cloud=cloud, carried=carried, carried_cloud=carried_cloud, target=target)
         min_obs = float(self.cfg.safety["min_obstacle_clearance_m"] if min_obs_gap is None else min_obs_gap)
         min_fix, min_tbl = float(self.cfg.safety["min_fixture_clearance_m"]), float(self.cfg.safety["min_table_clearance_m"])
         rules = [("hard_margin", 0.012, "joint_limit"), ("table_gap", min_tbl, "table_collision"), ("finger_board_gap", FINGER_BOARD_GAP_M, "finger_board"),
                  ("body_board_gap", BODY_BOARD_GAP_M, "body_board"), ("other_arm_gap", 0.0, "other_arm_boundary"), ("cam_self_gap", 0.012, "wrist_cam_self")]
         rules += [(f"{name}_gap", min_fix, f"{name}_collision") for name, _, _ in self.fixed_boxes]
         if cloud is not None:
-            rules += [("finger_obs_gap", min(min_obs, FINGER_OBSTACLE_GAP_M), "finger_obs_collision"), ("body_obs_gap", min_obs, "obs_collision")]
+            finger, body = (TIGHT_FINGER_M, TIGHT_BODY_M) if tight else (min(min_obs, FINGER_OBSTACLE_GAP_M), min_obs)
+            rules += [("finger_obs_gap", finger, "finger_obs_collision"), ("body_obs_gap", body, "obs_collision")]
         if target is not None:
             rules.append(("target_gap", target_gap, "target_collision"))
         if carried is not None:

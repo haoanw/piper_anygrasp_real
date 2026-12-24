@@ -3,8 +3,8 @@
 1. 把看到的表面沿竖直方向填实到板面，得到物体的实体体素（看不到的侧壁按竖直处理，偏保守）；
 2. 枚举开合方向 × 倾角 × 横向位置 × 下探深度，每个切面里找出能被两指跨住的一段材料
    （整个物体、把手、杯沿、支架都行，所以比夹爪宽的物体也能抓边缘）；
-3. 用真实手指/掌面/腕部相机的外形检查放不放得下，用接触面的法向、面积、对齐和重心判断夹不夹得稳；
-4. 加上几毫米、几度的位姿误差重新评估，按稳健程度排序。
+3. 用真实手指/掌面/腕部相机的外形检查放不放得下（旁边挤着别的东西时手指少张一点），用接触面的法向、面积、对齐和重心判断夹不夹得稳；
+4. 用物理仿真训练的网络给每个抓法打分，离旁边的东西太近的打折，从好到坏排序。
 
 全部在木板坐标系里算（z=0 是木板上表面）；只有判断手臂够不够得到时才换到 left_base。
 """
@@ -19,6 +19,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .collision import Cloud, FINGER_OBSTACLE_GAP_M, TIGHT_BODY_M, TIGHT_FINGER_M, hand_points
 from .config import BenchConfig, apply
 from .grasp_net import grasp_net
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
@@ -77,7 +78,7 @@ class Evaluated:
     width: np.ndarray
     opening: np.ndarray
     angle_deg: np.ndarray    # 接触面偏离开合方向的角度
-    camera_ok: np.ndarray    # (C, 2) 腕部相机在 -x / +x 一侧时是否不碰物体
+    camera_ok: np.ndarray    # (C, 2) 腕部相机在 -x / +x 一侧时是否不碰物体、不碰旁边的东西
     feat: np.ndarray         # (C, F) 打分用的特征，列名见 FEATURES
 
 
@@ -435,12 +436,59 @@ class GraspSampler:
             total += r.score
         return total / (n + 1)
 
-    def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int) -> tuple[np.ndarray, Evaluated, np.ndarray]:
-        """评估 → 粗选 → 网络打分 → 去重。返回 (R, 评估结果, 预计成功率)，从好到坏。"""
+    def fit_between(self, solid: ObjectSolid, R: np.ndarray, ev: Evaluated, others: Cloud) -> tuple[Evaluated, np.ndarray]:
+        """旁边有别的东西时：手指张到两边都塞得下的大小，手掌、相机会碰到的去掉。返回 (评估结果, 离旁边的东西多远 (N,))。"""
+        room = np.full(len(R), FINGER_OBSTACLE_GAP_M)
+        idx = np.flatnonzero(ev.ok & ev.camera_ok.any(1))
+        if others.tree is None or not len(idx):
+            return ev, room
+        rot, tip = R[idx], ev.tip[idx]
+        origin = tip - TIP_Z_M * rot[:, :, 2]
+        # 每侧留多宽：留得越多越不怕偏，但离旁边的东西就越近
+        side_max, best = (ev.opening[idx] - ev.width[idx]) / 2.0, np.full(len(idx), -1.0)
+        opening, free = ev.opening[idx].copy(), np.zeros(len(idx))
+        ask = np.arange(len(idx))
+        for side in (0.015, 0.012, 0.009, 0.0065, 0.0045):
+            use = np.minimum(side_max[ask], side)
+            wide = ev.width[idx[ask]] + 2.0 * use
+            gap = others.near(hand_points(rot[ask], origin[ask], "fingers", wide))
+            worth = np.minimum(gap, FINGER_OBSTACLE_GAP_M) + np.minimum(use, 0.008)
+            better = worth > best[ask] + 1e-4
+            j = ask[better]
+            best[j], opening[j], free[j] = worth[better], wide[better], gap[better]
+            ask = ask[gap < FINGER_OBSTACLE_GAP_M]
+            if not len(ask):
+                break
+        room[idx] = np.minimum(free, FINGER_OBSTACLE_GAP_M)
+        ok = free >= TIGHT_FINGER_M
+        cam = ev.camera_ok.copy()
+        for j, name in enumerate(("camera_neg", "camera_pos")):
+            gap = np.full(len(idx), 0.0)
+            gap[ok] = others.near(hand_points(rot[ok], origin[ok], name))
+            cam[idx, j] &= gap >= TIGHT_BODY_M
+        ev = dataclasses.replace(ev, camera_ok=cam)
+        ev.ok[idx[~ok]] = False
+        moved = idx[ok & (opening < ev.opening[idx] - 1e-6)]
+        if len(moved):
+            new = np.zeros(len(R))
+            new[idx] = opening
+            again = solid.evaluate(R[moved], ev.tip[moved], opening=new[moved], recentre=False)
+            for f in ("score", "opening", "feat"):
+                getattr(ev, f)[moved] = getattr(again, f)
+            ev.ok[moved] &= again.ok
+        return ev, room
+
+    def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int, others: Cloud | None = None) -> tuple[np.ndarray, Evaluated, np.ndarray]:
+        """评估 → 去掉会碰到旁边东西的 → 粗选 → 网络打分 → 去重。返回 (R, 评估结果, 预计成功率)，从好到坏。others: 旁边的东西（木板坐标系）。"""
         ev = solid.evaluate(R, tip)
         ev.camera_ok &= self.reach(R, ev.tip)
+        room = np.full(len(R), FINGER_OBSTACLE_GAP_M)
+        if others is not None:
+            ev, room = self.fit_between(solid, R, ev, others)
+        # 离旁边的东西很近时，偏一点就会碰到：打折
+        crowd = np.interp(room, [TIGHT_FINGER_M, FINGER_OBSTACLE_GAP_M], [0.8, 1.0])
         pick = np.flatnonzero(ev.ok & ev.camera_ok.any(1))
-        pick = pick[np.argsort(-ev.score[pick])][:500]
+        pick = pick[np.argsort(-ev.score[pick] * crowd[pick])][:500]
         sub = Evaluated(*(getattr(ev, f.name)[pick] for f in dataclasses.fields(Evaluated)))
         Rk = R[pick]
         if not len(pick):
@@ -450,6 +498,7 @@ class GraspSampler:
             score = self.robust_score(solid, Rk, sub)
         else:
             score = net(solid.patch(Rk, sub.tip), solid.context(Rk, sub.tip, sub.opening), sub.feat)
+        score = score * crowd[pick]
         chosen: list[int] = []
         for i in np.argsort(-score):
             if score[i] <= 0.05 or len(chosen) >= keep:

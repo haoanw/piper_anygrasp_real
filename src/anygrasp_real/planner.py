@@ -12,11 +12,12 @@ import dataclasses
 import time
 from typing import Any, Iterator
 
+import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
 from .collision import CollisionChecker, Cloud, one_per_cell
-from .config import BenchConfig
+from .config import BenchConfig, apply
 from .grasp import GraspCandidate, Proposals
 from .kinematics import PAD_Z_M, PiperKinematics
 from .motion import CORNER_RAD, corner, rounded, timed
@@ -212,18 +213,29 @@ class PickToBasketPlanner:
             path.append(q)
         return path
 
-    def _clear_prefix(self, path: list[np.ndarray], opening: float, cloud: Cloud, *, carried=None, free_until: int = 0, min_gap: float | None = None) -> tuple[int, float, str]:
-        """沿路径逐点检查，返回 (能走到第几个点, 离障碍最近多少, 停下的原因)。前 free_until 个点不检查夹着的物体（刚离开板面）。"""
+    def _clear_prefix(self, path: list[np.ndarray], opening: float, cloud: Cloud, *, carried=None, free_until: int = 0, **what: Any) -> tuple[int, float, str]:
+        """沿路径逐点检查，返回 (能走到第几个点, 离障碍最近多少, 停下的原因)。前 free_until 个点不检查夹着的物体（刚离开板面）。what 同 check_states。"""
         if not path:
             return 0, 999.0, ""
         worst = 999.0
         for lo, hi, body in ((0, min(free_until, len(path)), None), (min(free_until, len(path)), len(path), carried)):
             if hi > lo:
-                n, gap, why = self.checker.check_path(np.array(path[lo:hi]), opening, cloud=cloud, min_obs_gap=min_gap, carried=body)
+                n, gap, why = self.checker.check_path(np.array(path[lo:hi]), opening, cloud=cloud, carried=body, **what)
                 worst = min(worst, gap)
                 if why:
                     return lo + n, worst, why.split("(")[0]
         return len(path), worst, ""
+
+    def _round_corner(self, a: np.ndarray, b: np.ndarray, c: np.ndarray, opening: float, **what: Any) -> tuple[float, float]:
+        """a → b → c 在 b 处最多能磨多圆，返回 (拐角大小；磨不了时为 0, 离障碍最近多少)。"""
+        for size in CORNERS_RAD:
+            arc = corner(a, b, c, size)[::4]
+            if not len(arc):
+                return size, 999.0
+            _, gap, why = self.checker.check_path(arc, opening, **what)
+            if not why:
+                return size, gap
+        return 0.0, 999.0
 
     def _smooth(self, points: list[np.ndarray], opening: float, step_rad: float = 0.05, **what: Any) -> tuple[list[float] | None, float]:
         """折线走不走得通；走得通时，每个拐角找出能磨到多圆。返回 (每个中间点的拐角大小；走不通时为 None, 离障碍最近多少)。"""
@@ -236,15 +248,9 @@ class PickToBasketPlanner:
             return None, worst
         corners = []
         for a, b, c in zip(points[:-2], points[1:-1], points[2:]):
-            for size in CORNERS_RAD:
-                arc = corner(a, b, c, size)[::4]
-                _, gap, why = self.checker.check_path(arc, opening, **what) if len(arc) else (0, worst, "")
-                if not why:
-                    corners.append(size)
-                    worst = min(worst, gap)
-                    break
-            else:
-                corners.append(0.0)
+            size, gap = self._round_corner(a, b, c, opening, **what)
+            corners.append(size)
+            worst = min(worst, gap)
         return corners, worst
 
     def _transit_poses(self, obj: DetectedObject, q_ref: np.ndarray) -> list[np.ndarray]:
@@ -364,12 +370,13 @@ class PickToBasketPlanner:
             """细查一条完整的路：抬起 → 篮子上方 → 松手 → 退出 → 需要时能回到拍照位。"""
             q_hi, q_lo = hi[k], lo[k]
             carry = [*via, q_hi, q_lo]
-            line = _lift_and_carry(q_grasp, lift, carry)
-            corners, gap = self._smooth(line[-len(carry) - 2 :], opening, cloud=cloud, carried=carried)
+            corners, gap = self._smooth([q_lift, *carry], opening, cloud=cloud, carried=carried)
             if corners is not None:
                 back, gap_b = self._smooth([q_lo, q_hi, q_home], open_m, cloud=cloud)
                 if back is not None:
-                    return {"carry": carry, "corners": corners, "xyz": at[k], "gap": min(gap, gap_b), "inside": float(inside[k]), "hides": float(hides[k])}
+                    # 抬起的终点也尽量磨圆，不行就在那里停一下
+                    turn, gap_t = self._round_corner(_lift_and_carry(q_grasp, lift, carry)[-len(carry) - 2], q_lift, carry[0], opening, cloud=cloud, carried=carried)
+                    return {"carry": carry, "corners": [turn, *corners], "xyz": at[k], "gap": min(gap, gap_b, gap_t), "inside": float(inside[k]), "hides": float(hides[k])}
             stats["basket_detail"] += 1
             return None
 
@@ -414,14 +421,14 @@ class PickToBasketPlanner:
         near = float(np.clip(gap - 0.003, 0.0, float(self.cfg.safety["min_obstacle_clearance_m"])))
         T = self.kin.fk_link6(q)
         back = self._line(T, q, -T[:3, 2], RETREAT_M)
-        back = back[: self._clear_prefix(back, opening, cloud, min_gap=near)[0]]
+        back = back[: self._clear_prefix(back, opening, cloud, min_obs_gap=near)[0]]
         climbs = []
         for first in ([], back):
             start = first[-1] if first else q
             T = self.kin.fk_link6(start)
             height = float(self.cfg.height_above_board((T[:3, :3] @ [0.0, 0.0, PAD_Z_M] + T[:3, 3])[None])[0])
             rise = self._line(T, start, up, 0.34 - height) if height < 0.33 else []
-            rise = rise[: self._clear_prefix(rise, opening, cloud, min_gap=near)[0]]
+            rise = rise[: self._clear_prefix(rise, opening, cloud, min_obs_gap=near)[0]]
             climbs.append(([start, *rise], first, [k for k in range(len(rise) + 1) if height + k * LINE_STEP_M >= 0.16]))
         # 太低的时候不横着走；手臂伸得太远、提不到那么高时，才从能提到的最高点走
         for points, first, ks in (*climbs, *((p, f, [len(p) - 1]) for p, f, high in climbs if not high)):
@@ -461,7 +468,7 @@ class PickToBasketPlanner:
             if not found:
                 continue
             found.sort(key=lambda f: f[:2])
-            ok, _, why = self.checker.check_states(np.array([f[5] for f in found]), np.array([f[8] for f in found]), cloud=cloud)
+            ok, _, why = self.checker.check_states(np.array([f[5] for f in found]), np.array([f[8] for f in found]), cloud=cloud, tight=True)
             for f, fine, text in zip(found, ok, why):
                 if fine:
                     yield f[2:]
@@ -509,7 +516,7 @@ class PickToBasketPlanner:
         q_home = start[-1] if home is None else home
         t_end = time.monotonic() + time_limit_s
         candidates, body = proposals.candidates, proposals.body_left
-        cloud, target = Cloud(scene.obstacle_points_left), Cloud(body)
+        cloud, target, on_top = Cloud(scene.obstacle_points_left), Cloud(body), Cloud(self._on_top(scene.obstacle_points_left, body))
         up = self.cfg.T_left_board[:3, 2]
         hull = _thin(body, 0.010, 260)
         vias = self._transit_poses(obj, start[-1])
@@ -527,26 +534,31 @@ class PickToBasketPlanner:
             cand = candidates[i]
             # 直线退出（反过来就是伸下去的路）
             back = self._line(T, q_grasp, -T[:3, 2], RETREAT_M)
-            n, gap_a, why = self._clear_prefix(back, opening, cloud)
+            n, gap_a, why = self._clear_prefix(back, opening, cloud, tight=True)
             back = back[:n]
             if len(back) * LINE_STEP_M < MIN_RETREAT_M - 1e-6:
                 stats["approach_" + (why or "out_of_reach")] += 1
                 continue
             q_pre = back[-1]
 
-            # 直线抬起：前 2 cm 物体刚离开板面，不拿它和周围比
+            # 竖直抬起：不会撞到挨在旁边的东西，只怕上面压着东西
             carried = (hull - T[:3, 3]) @ T[:3, :3]
-            above = self._line(T, q_grasp, up, LIFT_M + 0.06)
-            lift = above[: int(round(LIFT_M / LINE_STEP_M))]
-            n, gap_l, why = self._clear_prefix(lift, cand.width_m, cloud, carried=carried, free_until=2)
-            lift = lift[:n]
-            if len(lift) * LINE_STEP_M < MIN_LIFT_M - 1e-6:
-                stats["lift_" + (why or "out_of_reach")] += 1
+            above = self._line(T, q_grasp, up, LIFT_M + 0.08)
+            n, gap_l, why = self._clear_prefix(above, cand.width_m, cloud, carried=carried, free_until=2, carried_cloud=on_top, tight=True)
+            # 抬到哪里开始转弯：平时抬 12 cm；旁边有更高的东西就抬到它上面，抬不了那么高就在够得着的地方转
+            first = int(round(MIN_LIFT_M / LINE_STEP_M)) - 1
+            free = np.zeros(0, dtype=bool)
+            if n > first:
+                free = self.checker.check_states(np.array(above[first:n]), cand.width_m, cloud=cloud, carried=carried)[0]
+            if not free.any():
+                stats["lift_" + (why or ("no_room_to_turn" if n > first else "out_of_reach"))] += 1
                 continue
+            ends, usual = first + np.flatnonzero(free), int(round(LIFT_M / LINE_STEP_M)) - 1
+            lift = above[: int(ends[ends >= usual].min() if (ends >= usual).any() else ends.max()) + 1]
 
             # 出发的位置 → 预抓位：一路不碰障碍，也不碰要抓的物体
             over = self._line(T, q_pre, up, 0.05)
-            route = self._go(start, q_pre, [*over[-1:], *above[-1:], *vias], opening, cloud, target)
+            route = self._go(start, q_pre, [*over[-1:], *above[min(len(above), 18) - 1 :][:1], *vias], opening, cloud, target)
             if route is None:
                 stats["transit_blocked"] += 1
                 continue
@@ -565,6 +577,22 @@ class PickToBasketPlanner:
             plan.clear_at = self._clear_at(plan, sight, carried)
             return plan, dict(stats)
         return None, dict(stats)
+
+    def _on_top(self, obstacles: np.ndarray, body: np.ndarray, cell: float = 0.005) -> np.ndarray:
+        """障碍点里压在物体上面的那些。物体边上 5 mm 以内的不算：挨着的东西，边缘的深度本来就分不太清。"""
+        b, o = (apply(self.cfg.T_board_left, p) for p in (body, obstacles))
+        if not len(b) or not len(o):
+            return obstacles[:0]
+        lo = b[:, :2].min(0) - 2 * cell
+        ij, io = (np.floor((p[:, :2] - lo) / cell).astype(int) for p in (b, o))
+        top = np.zeros(ij.max(0) + 3, dtype=np.float32)
+        np.maximum.at(top, tuple(ij.T), b[:, 2].astype(np.float32))
+        inner = cv2.erode(cv2.morphologyEx((top > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), np.ones((3, 3), np.uint8)) > 0
+        near = np.all((io >= 0) & (io < top.shape), axis=1)
+        out = np.zeros(len(o), dtype=bool)
+        i, j = io[near].T
+        out[near] = inner[i, j] & (o[near, 2] > top[i, j] + 0.005)
+        return obstacles[out]
 
     @staticmethod
     def _clear_at(plan: PlannedPickAndPlace, sight: BoardSight, carried: np.ndarray) -> float:
