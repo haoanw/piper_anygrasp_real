@@ -280,6 +280,30 @@ def drop_flat_noise(view: CameraView, cfg: BenchConfig, masks: list[np.ndarray],
     return out
 
 
+def widen_outlines(masks: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, always_px: int = 3, at_most_px: int = 7) -> list[np.ndarray]:
+    """把轮廓扩到深度图里物体真正的边缘，碰到别的物体或手臂就停。
+
+    真实照片上量过：SAM 的轮廓比深度里的物体边缘小 2~3 像素。偏大几个像素对抓取没有影响；偏小的话，
+    高物体边上那一圈会被当成旁边另有东西，抓法全错。所以先固定扩 3 像素，再往外扩到高度掉到一半的地方（边缘模糊的正中间）。
+    """
+    if not masks:
+        return masks
+    h = np.nan_to_num(height, nan=0.0).astype(np.float32)
+    near = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    half = [np.maximum(0.5 * cv2.dilate(np.where(m, h, 0.0).astype(np.float32), near), 0.012) for m in masks]      # 旁边 8 像素内物体高度的一半
+    out = [m.copy() for m in masks]
+    taken = np.logical_or.reduce(out) | blocked
+    for i in range(at_most_px):
+        kernel = np.ones((3, 3), np.uint8) if i % 2 else cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))     # 交替用，扩出来接近圆形
+        for m, limit in zip(out, half):
+            ring = (cv2.dilate(m.astype(np.uint8), kernel) > 0) & ~taken
+            if i >= always_px:
+                ring &= h > limit
+            m |= ring
+            taken |= ring
+    return out
+
+
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:
     """SAM 只分出物体的一部分时（黑色物体、贴着夹爪），把与它相连、同样高的像素补进来。
 

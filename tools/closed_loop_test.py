@@ -3,6 +3,7 @@
 用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many]
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
+物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，ONLY="名字 名字 ..." 时只用这些。
 """
 
 import dataclasses
@@ -25,13 +26,20 @@ from anygrasp_real.pipeline import PickPipeline  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 
 
+def pick_object(rng: np.random.Generator) -> tuple[str, list | None]:
+    only = os.environ.get("ONLY", "").split() or (K.NAMES if os.environ.get("OBJECTS") == "robotwin" else [])
+    if only:
+        name = str(rng.choice(only))
+        return name, K.load_parts(name, int(rng.integers(0, 6)))
+    return K.random_object(rng, exam=True)
+
+
 def scatter(cfg, rng: np.random.Generator, count: int) -> list[tuple[str, list, np.ndarray]]:
     """随机挑物体，自然放稳后摆到木板上互不重叠的位置。"""
     (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
     out, boxes = [], []
     while len(out) < count:
-        name = str(rng.choice(K.NAMES))
-        parts = K.load_parts(name, int(rng.integers(0, 6)))
+        name, parts = pick_object(rng)
         T = K.settle(parts, rng, np.zeros(2), bool(rng.integers(0, 2))) if parts else None
         if T is None:
             continue
@@ -124,13 +132,11 @@ def main() -> None:
     many = len(sys.argv) > 3 and sys.argv[3] == "many"
     bench = Bench()
     begin, budget = time.time(), float(os.environ.get("BENCH_SECONDS", "55"))
-    held_out = set(json.loads((ROOT / "src/anygrasp_real/grasp_quality.json").read_text(encoding="utf-8"))["held_out"])
     with open(sys.argv[2], "w", encoding="utf-8") as out:
         for k in range(part, 100000, shards):
             if time.time() - begin > budget:
                 break
             row = bench.run(k, many)
-            row["held_out"] = [n in held_out for n in row["objects"]]
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             out.flush()
 

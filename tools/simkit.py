@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
+import zlib
 from pathlib import Path
 
 import cv2
@@ -33,6 +35,7 @@ NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018
 111_callbell 112_tea-box 113_coffee-box 114_bottle 115_perfume 116_keyboard 117_whiteboard-eraser 118_tooth-paste 119_mini-chalkboard 120_plant""".split()
 
 OBJ_DIR = Path("/home/phl/workspace/RoboTwin/assets/objects")
+GSO_DIR = Path(__file__).resolve().parents[1] / "assets_web/gso/models"      # 谷歌扫描的 1030 件日用品，下载方法见 README
 CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
 GRIP_N = 6.0
 MU_FINGER, MU_BOARD = 0.5, 0.4
@@ -86,8 +89,29 @@ def build_background(cfg: BenchConfig, live_runs: Path = LIVE) -> dict:
 
 
 # ---------------------------------------------------------------- 物体
+@functools.cache
+def web_names() -> tuple[list[str], list[str]]:
+    """从网上下载的物体：(训练用, 考试用)。考试用的约占两成，永远不参与训练；同一品牌的归在同一边。"""
+    names = sorted("gso/" + p.name for p in GSO_DIR.iterdir()) if GSO_DIR.is_dir() else []
+    exam = {n for n in names if zlib.crc32(n.split("_")[0].encode()) % 5 == 0}
+    return [n for n in names if n not in exam], sorted(exam)
+
+
+def _load_web(name: str) -> list[trimesh.Trimesh] | None:
+    parts = [trimesh.load(f, force="mesh") for f in sorted((GSO_DIR / name.removeprefix("gso/")).glob("model_collision_*.obj"))]
+    parts = [m for m in parts if len(m.vertices) >= 4 and np.linalg.svd(m.vertices - m.vertices.mean(0), compute_uv=False)[2] > 1e-6]
+    if not parts:
+        return None
+    c = trimesh.util.concatenate(parts).bounds.mean(axis=0)
+    for m in parts:
+        m.apply_translation(-c)
+    return parts
+
+
 def load_parts(name: str, variant: int | None = None) -> list[trimesh.Trimesh] | None:
     """读出物体的凸分解碰撞网格（米，z 朝上）。"""
+    if name.startswith("gso/"):
+        return _load_web(name)
     d = OBJ_DIR / name
     files = sorted((d / "collision").glob("base*.glb"), key=lambda p: int(p.stem[4:] or 0))
     if not files:
@@ -178,24 +202,37 @@ def made_up_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]
     return f"made_{kind}", parts
 
 
-def random_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh] | None]:
-    """模型库里的物体（随机缩放 ±20%）占六成，程序生成的形状占四成；太大放不下的返回 None。"""
-    if rng.random() < 0.4:
+def random_object(rng: np.random.Generator, exam: bool = False) -> tuple[str, list[trimesh.Trimesh] | None]:
+    """随机一个夹爪夹得下的物体：网上下载的占一半，本机模型库和程序生成的形状各占四分之一。exam=True 时只出考试用的物体。
+
+    大小随机变 ±20%（考试时 ±10%）。中间那条边超过 85mm 的，平放时哪个方向都夹不下，缩小到夹得下为止；
+    训练时留一成不缩，让网络也见过夹不住的，以及只能夹边沿的大碗、大盘。"""
+    train, test = web_names()
+    u = rng.random()
+    if exam:
+        name = str(rng.choice(test))
+    elif u < 0.25:
         name, parts = made_up_object(rng)
+        return name, None if np.ptp(trimesh.util.concatenate(parts).bounds, axis=0).max() > 0.21 else parts
     else:
-        name = str(rng.choice(NAMES))
-        parts = load_parts(name, int(rng.integers(0, 6)))
-        k = rng.uniform(0.8, 1.2)
-        for m in parts or []:
-            m.apply_scale(k)
-    if not parts or np.sort(np.ptp(trimesh.util.concatenate(parts).bounds, axis=0))[-1] > 0.21:
+        name = str(rng.choice(NAMES if u < 0.5 or not train else train))
+    parts = load_parts(name, int(rng.integers(0, 6)))
+    if not parts:
         return name, None
+    size = np.sort(np.ptp(trimesh.util.concatenate(parts).bounds, axis=0))
+    k = rng.uniform(0.9, 1.1) if exam else rng.uniform(0.8, 1.2)
+    if size[1] * k > 0.085 and (exam or rng.random() < 0.9):
+        k = rng.uniform(0.035, 0.085) / size[1]
+    if size[2] * k > 0.21:
+        k = rng.uniform(0.09, 0.20) / size[2]
+    for m in parts:
+        m.apply_scale(k)
     return name, parts
 
 
 def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.ndarray]:
-    """SAM 的轮廓不会完全准：每个轮廓随机胀缩 0~2 像素。"""
-    return [(cv2.dilate if rng.random() < 0.5 else cv2.erode)(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(rng.integers(0, 3))) > 0 for m in masks]
+    """SAM 的轮廓不会完全准。真实照片上量过：比深度图里的物体边缘小 2.6 像素左右，这里取缩小 0~4 像素。"""
+    return [cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(rng.integers(0, 5))) > 0 if m.sum() > 400 else m for m in masks]
 
 
 def _stl(m: trimesh.Trimesh) -> bytes:
@@ -669,12 +706,16 @@ class SimArm(Gripping):
 
     def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float:
         self.active = True
+        way = [self.q, *waypoints]
         self.move_path(waypoints, max_joint_speed_rad_s=max_joint_speed_rad_s)
-        w, T = self.world, self._pose(self.q)
-        gap = float(np.linalg.norm(w.d.qpos[w.h : w.h + 3] - T[:3, 3]))
+        w, end = self.world, self.q
+        hand = w.d.qpos[w.h : w.h + 3].copy()
+        gap = float(np.linalg.norm(hand - self._pose(end)[:3, 3]))
         if gap < 0.004:
             return 0.0
-        # 手指顶在东西上：卸掉压力，把目标改成手现在的位置（相当于真机的 hold_here）
+        # 手指顶在东西上：卸掉压力，停在手现在的位置，关节读数也是那里的（相当于真机的 hold_here）
+        dense = [a + (b - a) * k / 5 for a, b in zip(way[:-1], way[1:]) for k in range(6)]
+        self.q = min(dense, key=lambda q: float(np.linalg.norm(self._pose(q)[:3, 3] - hand)))
         self.err = self.err.copy()
-        self.err[:3, 3] += w.d.qpos[w.h : w.h + 3] - T[:3, 3]
-        return gap / 0.45
+        self.err[:3, 3] += hand - self._pose(self.q)[:3, 3]
+        return max(gap / 0.45, float(np.abs(self.q - end).max()))

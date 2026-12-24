@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-import gc
+import functools
 import sys
 from pathlib import Path
 
@@ -89,8 +89,10 @@ def propose_grasps(
     R, tip = sampler.sample(solid)
     if extra:
         A = cfg.T_board_left
-        R = np.concatenate([R, [A[:3, :3] @ np.column_stack([np.cross(g.closing, g.approach), g.closing, g.approach]) for g in extra]])
-        tip = np.concatenate([tip, apply(A, np.array([g.tip_left for g in extra]))])
+        Rx = np.array([A[:3, :3] @ np.column_stack([np.cross(g.closing, g.approach), g.closing, g.approach]) for g in extra])
+        tx = apply(A, np.array([g.tip_left for g in extra]))
+        ok = np.array([sampler._reachable(r, t) for r, t in zip(Rx, tx)], dtype=bool)      # 手臂够不着的不要
+        R, tip = np.concatenate([R, Rx[ok]]), np.concatenate([tip, tx[ok]])
     T = cfg.T_left_board
     body = apply(T, solid.V)
     if len(R):
@@ -112,19 +114,60 @@ def propose_grasps(
     return Proposals(out, body)
 
 
+def side_input(centre_cam: np.ndarray, camera: str) -> np.ndarray:
+    """微调过的 GraspNet 输出头多看的 4 个数：物体中心在相机坐标系里的位置（米，去掉常数）、是哪台相机。
+    两台相机都固定在台面上，所以这等于告诉网络物体离手臂多远、哪些方向够得着。"""
+    return np.r_[(np.asarray(centre_cam, dtype=np.float64) - [0.0, 0.0, 0.65]) * 5.0, float(camera == "cam_low")].astype(np.float32)
+
+
 class ContactGraspNetEstimator:
-    """运行本地 Contact-GraspNet PyTorch 模型（RTX 4090 GPU），融合 cam_high + cam_low 点云。"""
+    """运行本地 Contact-GraspNet PyTorch 模型，融合 cam_high + cam_low 点云。没有显卡时用 CPU。weights: 微调过的权重文件。"""
 
     PANDA_TCP_OFFSET_M = 0.1034
 
-    def __init__(
-        self,
-        repo_dir: Path | None = None,
-        forward_passes: int = 4,
-    ) -> None:
+    def __init__(self, repo_dir: Path | None = None, forward_passes: int = 4, weights: Path | None = None) -> None:
         self.repo_dir = (repo_dir or (THIRD_PARTY_DIR / "contact_graspnet_pytorch")).resolve()
         self.checkpoint_dir = self.repo_dir / "checkpoints" / "contact_graspnet"
+        self.weights = weights or self.checkpoint_dir / "checkpoints" / "model.pt"
         self.forward_passes = forward_passes
+        self.wide = False
+        self.side = None
+
+    @functools.cached_property
+    def estimator(self):
+        for p in (str(self.repo_dir), str(self.repo_dir / "contact_graspnet_pytorch")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        import config_utils
+        import torch
+        from contact_grasp_estimator import GraspEstimator
+
+        est = GraspEstimator(config_utils.load_config(str(self.checkpoint_dir), batch_size=self.forward_passes))
+        # 权重文件里除了张量还存了一个 numpy 数值，只放行这几个类型
+        allowed = [(np.float64(0).__reduce__()[0], "numpy.core.multiarray.scalar"), np.dtype, type(np.dtype("float64"))]
+        with torch.serialization.safe_globals(allowed):
+            state = torch.load(self.weights, map_location=est.device, weights_only=True)
+        if state.get("wide_heads"):
+            self.widen_heads(est.model)
+        est.model.load_state_dict(state["model"])
+        est.model.eval()
+        return est
+
+    def widen_heads(self, model) -> None:
+        """四个输出头多接 side_input 的 4 个数。新加的权重从 0 开始，刚改完时输出和原来一样。用之前先设好 self.side (B, 4)。"""
+        import torch
+
+        for name in ("grasp_dir_head", "grasp_approach_head", "grasp_offset_head", "binary_seg_head"):
+            head = getattr(model, name)
+            old = head[0]
+            new = torch.nn.Conv1d(old.in_channels + 4, old.out_channels, 1).to(old.weight.device)
+            with torch.no_grad():
+                new.weight.zero_()
+                new.weight[:, : old.in_channels] = old.weight
+                new.bias.copy_(old.bias)
+            head[0] = new
+            head.register_forward_pre_hook(lambda m, a: (torch.cat([a[0], self.side[:, :, None].expand(len(a[0]), -1, a[0].shape[2])], 1),))
+        self.wide = True
 
     def propose(
         self,
@@ -134,14 +177,7 @@ class ContactGraspNetEstimator:
         scene_pts_left: np.ndarray,
         max_width_m: float = 0.092,
     ) -> list[GraspCandidate]:
-        for p in (str(self.repo_dir), str(self.repo_dir / "contact_graspnet_pytorch")):
-            if p not in sys.path:
-                sys.path.insert(0, p)
-
-        import config_utils
         import torch
-        from checkpoints import CheckpointIO
-        from contact_grasp_estimator import GraspEstimator
 
         board_z = float(cfg.board["surface_z_m"])
         tgt_pts = obj.points_left
@@ -174,12 +210,6 @@ class ContactGraspNetEstimator:
         t_min = obj.bbox_min_left - np.array([0.028, 0.028, 0.015])
         t_max = obj.bbox_max_left + np.array([0.028, 0.028, 0.025])
 
-        global_config = config_utils.load_config(str(self.checkpoint_dir), batch_size=self.forward_passes)
-        estimator = GraspEstimator(global_config)
-        ckpt_io = CheckpointIO(checkpoint_dir=str(self.checkpoint_dir / "checkpoints"), model=estimator.model)
-        ckpt_io.load("model.pt")
-        estimator.model.eval()
-
         candidates: list[GraspCandidate] = []
         eval_views = [views["cam_high"]]
         if "cam_low" in views:
@@ -194,7 +224,10 @@ class ContactGraspNetEstimator:
                 pc_tgt_cam = (tgt_sample @ R_cl.T + t_cl).astype(np.float32)
                 if len(pc_tgt_cam) < 30:
                     continue
-                pred_grasps_cam, scores, _, widths = estimator.predict_scene_grasps(
+                model = self.estimator.model
+                centre = (obj.bbox_min_left + obj.bbox_max_left) / 2.0
+                self.side = torch.tensor(side_input(R_cl @ centre + t_cl, view.name)[None], device=next(model.parameters()).device)
+                pred_grasps_cam, scores, _, widths = self.estimator.predict_scene_grasps(
                     pc_full_cam,
                     pc_segments={1: pc_tgt_cam},
                     local_regions=True,
@@ -228,11 +261,6 @@ class ContactGraspNetEstimator:
                             source=f"contact_graspnet:{view.name}",
                         )
                     )
-
-        del estimator, ckpt_io
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         candidates.sort(key=lambda g: -g.score)
         return candidates

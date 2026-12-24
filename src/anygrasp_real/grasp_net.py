@@ -52,8 +52,8 @@ class GraspNet:
         out = np.zeros(len(patch))
         turned = context.copy()
         turned[:, 2] *= -1.0                  # 夹爪左右对称：镜像一遍取平均
-        for i in range(0, len(patch), 128):
-            s = slice(i, i + 128)
+        for i in range(0, len(patch), 8):     # 小批量，中间结果放得进缓存，快得多
+            s = slice(i, i + 8)
             x = patch[s].transpose(0, 2, 3, 1).astype(np.float32)
             for net in self.nets:
                 out[s] += self._one(net, x, context[s], feat[s]) + self._one(net, x[:, ::-1], turned[s], feat[s])

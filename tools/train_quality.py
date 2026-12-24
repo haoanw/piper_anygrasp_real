@@ -2,12 +2,15 @@
 
 数据由 collect_grasps.py 生成。只用 CPU，不占显卡。
   python tools/train_quality.py prep <pkl ...>     算好网络的输入，存到 runs/grasps/set/
-  python tools/train_quality.py cv <0~4>           交叉验证：按物体种类分五份，在没见过的物体上考；五份可以同时跑
-  python tools/train_quality.py report             五份都跑完后汇总
+  python tools/train_quality.py cv <0~4> [百分比]  交叉验证：按物体种类分五份，在没见过的物体上考；五份可以同时跑。
+                                                   给了百分比就只用这么多种物体训练，用来看物体种类变多有没有用
+  python tools/train_quality.py report [百分比]    五份都跑完后汇总
+  python tools/train_quality.py curves             重新拟合粗选用的公式 src/anygrasp_real/grasp_quality.json
   python tools/train_quality.py fit <序号>         用全部数据训练一个网络（可以同时训几个）
   python tools/train_quality.py join               把训好的几个网络合成 src/anygrasp_real/grasp_net.npz
 """
 
+import json
 import os
 import pickle
 import sys
@@ -19,7 +22,7 @@ import numpy as np  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src")]
-from anygrasp_real.sampler import ObjectSolid  # noqa: E402
+from anygrasp_real.sampler import FEATURES, ObjectSolid  # noqa: E402
 
 SET = ROOT / "runs/grasps/set"
 
@@ -49,6 +52,11 @@ def prepare(paths: list[str]) -> None:
 def load() -> dict[str, np.ndarray]:
     z = np.load(SET / "rest.npz")
     return {**{k: z[k] for k in z.files}, "patch": np.load(SET / "patch.npy", mmap_mode="r")}
+
+
+def training_set(d: dict) -> np.ndarray:
+    """训练用哪些数据。HOLD_OUT="名字 名字 ..." 时留出这些物体不训练，用来在闭环仿真里考没见过的物体。"""
+    return np.flatnonzero(~np.isin(d["name"], os.environ.get("HOLD_OUT", "").split()))
 
 
 def folds(d: dict) -> np.ndarray:
@@ -128,6 +136,25 @@ def predict(net, norm, d: dict, idx: np.ndarray) -> np.ndarray:
     return np.concatenate(out)
 
 
+def fit_curves(d: dict, idx: np.ndarray, knots: int = 6, l2: float = 3.0) -> dict:
+    """可加逻辑回归：每个特征一条分段线性曲线，相加后过 sigmoid。"""
+    X, y = d["feat"][idx].astype(np.float64), d["y"][idx].astype(np.float64)
+    kn = [np.unique(np.quantile(X[:, j], np.linspace(0.02, 0.98, knots))) for j in range(X.shape[1])]
+    A = [np.ones(len(X))] + [np.interp(X[:, j], k, np.eye(len(k))[i]) for j, k in enumerate(kn) for i in range(1, len(k))]
+    A = np.column_stack(A)
+    reg, w = np.eye(A.shape[1]) * l2, np.zeros(A.shape[1])
+    reg[0, 0] = 0.0
+    for _ in range(25):
+        p = 1.0 / (1.0 + np.exp(-A @ w))
+        w -= np.linalg.solve((A * (p * (1 - p))[:, None]).T @ A + reg, A.T @ (p - y) + reg @ w)
+    out, i = {}, 1
+    for name, k in zip(FEATURES, kn):
+        if len(k) >= 2:
+            out[name] = {"x": k.round(3).tolist(), "y": [0.0, *w[i : i + len(k) - 1].round(4).tolist()]}
+        i += len(k) - 1
+    return {"about": "粗选抓法用的可加逻辑回归，由 tools/train_quality.py 用 MuJoCo 物理试验拟合", "trials": len(idx), "intercept": round(float(w[0]), 4), "curves": out}
+
+
 def export(net, norm) -> dict[str, np.ndarray]:
     """换成 grasp_net.py 用的格式：批归一化并进卷积，卷积核排成矩阵。"""
     c, out = net.conv, {}
@@ -163,21 +190,31 @@ def main() -> None:
         return prepare(sys.argv[2:])
     torch.set_num_threads(int(os.environ.get("THREADS", "4")))
     d = load()
+    part = f"_{sys.argv[-1]}" if job in ("cv", "report") and len(sys.argv) > (3 if job == "cv" else 2) else ""
     if job == "cv":
         k, fold = int(sys.argv[2]), folds(d)
-        test = np.flatnonzero(fold == k)
-        net, norm = train(d, np.flatnonzero(fold != k), epochs=int(os.environ.get("EPOCHS", "14")))
-        np.save(SET / f"cv_{k}.npy", predict(net, norm, d, test))
+        test, names = np.flatnonzero(fold == k), np.unique(d["name"][fold != k])
+        if part:
+            names = np.random.default_rng(100 + k).permutation(names)[: max(1, round(len(names) * int(part[1:]) / 100))]
+        idx = np.flatnonzero((fold != k) & np.isin(d["name"], names))
+        steps = int(os.environ.get("EPOCHS", "14")) * (fold != k).sum()         # 数据少的时候多过几遍，训练步数一样
+        net, norm = train(d, idx, epochs=round(steps / len(idx)))
+        np.save(SET / f"cv_{k}{part}.npy", predict(net, norm, d, test))
+        print(f"第 {k} 份：用 {len(names)} 种物体、{len(idx)} 次抓取训练")
     elif job == "report":
         fold, p = folds(d), np.zeros(len(d["y"]))
         for k in range(5):
-            p[fold == k] = np.load(SET / f"cv_{k}.npy")
+            p[fold == k] = np.load(SET / f"cv_{k}{part}.npy")
         print(f"{d['group'].max() + 1} 个物体，{len(p)} 次抓取，成功 {d['y'].mean() * 100:.1f}%")
         report("现在的公式", d["old"].astype(float), d)
         report("看局部外形的网络", 1.0 / (1.0 + np.exp(-p)), d)
+    elif job == "curves":
+        m = fit_curves(d, training_set(d))
+        (ROOT / "src/anygrasp_real/grasp_quality.json").write_text(json.dumps(m, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print(f"用 {m['trials']} 次抓取拟合了 {len(m['curves'])} 条曲线")
     elif job == "fit":
         k = int(sys.argv[2])
-        net, norm = train(d, np.arange(len(d["y"])), epochs=int(os.environ.get("EPOCHS", "14")), seed=100 + k)
+        net, norm = train(d, training_set(d), epochs=int(os.environ.get("EPOCHS", "14")), seed=100 + k)
         np.savez(SET / f"net_{k}.npz", **export(net, norm))
         np.save(SET / f"check_{k}.npy", predict(net, norm, d, np.arange(300)))
     elif job == "join":

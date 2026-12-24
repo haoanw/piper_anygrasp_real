@@ -27,6 +27,9 @@ from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
 AT_POSE_RAD = 0.08              # 离停靠位/拍照位这么近就算在那里
+FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
+ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么高，顶着的就是木板
+EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里就是空的（空手合到底读数是 1.5~4.5 mm）
 
 
 class Arm(Protocol):
@@ -342,18 +345,22 @@ class PickPipeline:
             arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed, label="到物体上方")
             arm.move_to(wp["pregrasp"], max_joint_speed_rad_s=speed * 0.85, label="预抓位")
             short = arm.approach(plan.approach_path, max_joint_speed_rad_s=speed * 0.55)
-            if short:
-                self.log(f"手指提前碰到了东西，停在离抓取点 {np.degrees(short):.1f}° 的地方合爪")
-            touched = arm.close_on_object(float(plan.candidate.width_m))
+            touched, note = None, "合到底也没夹到东西"
+            if short and self._fingertip_height(arm.read()[0]) > ON_BOARD_M:
+                note = "手指提前碰到了东西，没有硬抓"       # 顶着物体合爪，仿真里 9 次只成 1 次，还可能把手指卡进去
+            else:
+                touched = arm.close_on_object(float(plan.candidate.width_m))
             if touched is None:
                 self.step("approach", "error")
                 arm.set_gripper(plan.open_width_m, wait_s=0.6)
-                arm.move_path([*reversed(plan.approach_path[:-1]), wp["pregrasp"]], max_joint_speed_rad_s=speed * 0.55, label="原路退出")
+                way = [wp["pregrasp"], *plan.approach_path]
+                here = int(np.argmin([np.abs(arm.read()[0] - q).max() for q in way]))      # 可能停在半路，只往回走，不再往下压
+                arm.move_path(way[: max(here, 1)][::-1], max_joint_speed_rad_s=speed * 0.55, label="原路退出")
                 arm.move_to(wp["transit_pick"], max_joint_speed_rad_s=speed * 0.75, label="退回物体上方")
                 arm.move_to(wp["home"], max_joint_speed_rad_s=speed * 0.85, label="回到出发的位置")
                 arm.set_gripper(open_all, wait_s=0.3)
                 self.step("park", "done")
-                return Attempt(False, "合到底也没夹到东西")
+                return Attempt(False, note)
             self.log(f"碰到物体，夹爪读数 {touched * 1000:.1f}mm（预计 {plan.candidate.width_m * 1000:.0f}mm）")
             self.step("approach", "done")
 
@@ -367,9 +374,7 @@ class PickPipeline:
             if holding:
                 self.step("lift", "done")
                 self.step("drop", "running")
-                arm.move_to(wp["drop"], max_joint_speed_rad_s=speed * 0.60, label="伸进竹篮")
-                arm.set_gripper(open_all, wait_s=0.8)
-                arm.move_to(wp["retreat_basket"], max_joint_speed_rad_s=speed * 0.75, label="离开竹篮")
+                self._let_go(arm, wp, speed)
                 self.step("drop", "done")
                 note = "已在竹篮里松手"
             else:
@@ -379,6 +384,23 @@ class PickPipeline:
             arm.set_gripper(open_all, wait_s=0.3)
             self.step("park", "done")
         return Attempt(holding, note, touched)
+
+    def _fingertip_height(self, q: np.ndarray) -> float:
+        """指尖最低的地方离板面多高。"""
+        T = self.kin.fk_link6(q)
+        tips = np.array([[x, 0.0, TIP_Z_M] for x in FINGER_X_M])
+        return float(self.cfg.height_above_board(tips @ T[:3, :3].T + T[:3, 3]).min())
+
+    def _let_go(self, arm: Arm, wp: dict[str, np.ndarray], speed: float) -> None:
+        """在竹篮里松手，退出来以后合一下夹爪：合不拢说明东西还挂在手指上（扎进了纸盒、勾住了挂孔），回去再放一次。"""
+        for n in range(3):
+            arm.move_to(wp["drop"], max_joint_speed_rad_s=speed * (0.60 if n == 0 else 1.0), label="伸进竹篮")
+            arm.set_gripper(float(self.cfg.safety["gripper_open_m"]), wait_s=0.8)
+            arm.move_to(wp["retreat_basket"], max_joint_speed_rad_s=speed * (0.75 if n == 0 else 1.0), label="离开竹篮")
+            if arm.set_gripper(0.0, wait_s=0.8) < EMPTY_M:
+                return
+            self.log("松手以后夹爪合不拢，东西还挂在手指上，再放一次。")
+        raise RobotError("东西挂在夹爪上掉不下来，左臂停在竹篮上方。请把它拿下来，再点「回停靠位」")
 
     # ---------------------------------------------------------------- 闭环
     def run(self, *, prompt: str = "", use_sam: bool = True, speed_percent: int = 25, max_attempts: int = 12, only_one: bool = False,

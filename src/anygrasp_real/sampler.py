@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from .config import BenchConfig
+from .grasp_net import grasp_net
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
 from .segment import SeenSpace
 
@@ -312,16 +313,11 @@ def _finger_samples() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def quality(feat: np.ndarray) -> np.ndarray:
-    """预计成功率 0~1：每个特征一条分段线性曲线，相加后过 sigmoid（曲线由物理仿真试验拟合）。"""
+    """粗略的成功率 0~1，用来从上千个候选里先挑出几百个：每个特征一条分段线性曲线，相加后过 sigmoid（曲线由物理仿真试验拟合）。"""
     model = _quality_model()
     logit = np.full(len(feat), float(model["intercept"]))
     for name, curve in model["curves"].items():
-        if len(curve["x"]) < 2:
-            continue
-        x = feat[:, FEATURES.index(name)]
-        if name in model["log_plus5"]:
-            x = np.log(np.maximum(x, 0.0) + 5.0)
-        logit += np.interp(x, curve["x"], curve["y"])
+        logit += np.interp(feat[:, FEATURES.index(name)], curve["x"], curve["y"])
     return 1.0 / (1.0 + np.exp(-logit))
 
 
@@ -434,7 +430,7 @@ class GraspSampler:
         return total / (n + 1)
 
     def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int) -> tuple[np.ndarray, Evaluated, np.ndarray]:
-        """评估 → 去重 → 稳健排序。返回 (R, 评估结果, 稳健分)，从好到坏。"""
+        """评估 → 粗选 → 网络打分 → 去重。返回 (R, 评估结果, 预计成功率)，从好到坏。"""
         ev = solid.evaluate(R, tip)
         pick = np.flatnonzero(ev.ok)
         pick = pick[np.argsort(-ev.score[pick])][:500]
@@ -442,7 +438,11 @@ class GraspSampler:
         Rk = R[pick]
         if not len(pick):
             return Rk, sub, np.zeros(0)
-        score = self.robust_score(solid, Rk, sub)
+        net = grasp_net()
+        if net is None:         # 没有训练好的网络时用公式
+            score = self.robust_score(solid, Rk, sub)
+        else:
+            score = net(solid.patch(Rk, sub.tip), solid.context(Rk, sub.tip, sub.opening), sub.feat)
         chosen: list[int] = []
         for i in np.argsort(-score):
             if score[i] <= 0.05 or len(chosen) >= keep:
