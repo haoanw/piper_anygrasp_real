@@ -113,7 +113,7 @@ class Bench:
                 cut.extend(K.is_cut(m) for m in masks)
             if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
                 grow = K.jitter_masks(masks, rng)
-                P.sam_board_masks = lambda *a, **k: [m for m in grow if m.sum() >= 50]
+                P.sam_outlines = lambda *a, **k: K.outlines(grow)
             return {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
         def new_dir() -> Path:

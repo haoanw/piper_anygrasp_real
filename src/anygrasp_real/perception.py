@@ -30,14 +30,13 @@ from .segment import (
     clean_height,
     contrast,
     distance_to_outline,
-    drop_flat_noise,
     fit_board_plane,
-    group_parts,
     grow_to_full_height,
     hidden_continuation,
     in_board,
     register_to_board,
-    sam_board_masks,
+    sam_outlines,
+    split_objects,
     surface_points,
 )
 
@@ -303,8 +302,8 @@ def _find_objects(
     groups: list[np.ndarray] = []
     if use_sam:
         try:
-            masks = drop_flat_noise(v_high, cfg, sam_board_masks(v_high, cfg, blocked), height, blocked)
-            groups = grow_to_full_height(group_parts(masks, height), height, blocked)
+            outlines = sam_outlines(v_high, cfg, blocked)
+            groups = grow_to_full_height(split_objects(v_high, cfg, outlines, height, blocked), height, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 

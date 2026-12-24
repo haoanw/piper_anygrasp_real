@@ -24,7 +24,7 @@ from anygrasp_real.config import BenchConfig, apply
 from anygrasp_real.kinematics import PiperKinematics
 from anygrasp_real.perception import BasketAnalysis, analyze_basket
 from anygrasp_real.robot_left import Gripping
-from anygrasp_real.segment import fit_board_plane, in_board
+from anygrasp_real.segment import Outline, fit_board_plane, in_board
 
 LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
 BASE_PHOTO = "web_20261223_025257/snapshot"
@@ -265,6 +265,11 @@ def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.n
         n = int(rng.choice([-1, 0, 0, 0, 1, 2]))
         out.append((cv2.dilate if n > 0 else cv2.erode)(m.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=abs(n)) > 0 if n and m.sum() > 400 else m)
     return out
+
+
+def outlines(masks: list[np.ndarray]) -> list[Outline]:
+    """不跑 SAM 时，用渲染时的真实轮廓代替它的输出。"""
+    return [Outline(m, 1.0, True, 1) for m in masks if m.sum() >= 50]
 
 
 def _stl(m: trimesh.Trimesh) -> bytes:

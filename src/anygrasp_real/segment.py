@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import gc
 
 import cv2
@@ -112,102 +113,176 @@ def board_visibility(view: CameraView, cfg: BenchConfig, blocked: np.ndarray) ->
     return n / max(1, int(roi.sum())), float(np.isfinite(view.depth_m[free]).mean()) if n else 0.0
 
 
-def _sam_candidates(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[float, np.ndarray]]:
-    """对裁剪图 (h, w, 3) 里的每个提示点 (N, 2) 各要三个层次的轮廓，留下又准又稳的，返回 [(分数, (h, w) 轮廓)]。"""
+@dataclasses.dataclass
+class Outline:
+    """SAM 给出的一个轮廓。
+
+    每个提示点 SAM 都给三个答案。整个物体大多出自中间那个，零件出自第三个，挨在一起的一堆出自第一个；
+    whole 是有多少个点的中间答案就是这个轮廓，用来判断它是一个物体，还是一堆东西或者一个零件。
+    """
+
+    mask: np.ndarray           # (H, W)
+    score: float
+    good: bool                 # 边界又准又稳；不好的只当线索用
+    whole: int
+
+    @functools.cached_property
+    def area(self) -> int:
+        return int(self.mask.sum())
+
+
+SAM_NAME = "facebook/sam-vit-base"
+GOOD = (0.86, 0.88)            # 预测的准确度、稳定度（阈值上下浮动时轮廓基本不变，才是真正的边界）
+DOUBTFUL = (0.70, 0.80)
+SAME = 0.88                    # 重合到这么多就是同一个轮廓
+_sam_loaded: dict[str, tuple] = {}
+
+
+def _load_sam(device: str) -> tuple:
+    """(模型, 预处理)，只加载一次。显卡常常同时在跑训练，最多只占 3G 显存。"""
     import torch
-    from PIL import Image
     from transformers import SamModel, SamProcessor
 
-    processor = SamProcessor.from_pretrained("facebook/sam-vit-base", local_files_only=True)
-    batch = 16 if device == "cuda" else 64      # 显卡常常同时在跑训练：一次少算几个点，最多只占 3G 显存
-    if device == "cuda":
-        torch.cuda.set_per_process_memory_fraction(min(1.0, 3.2e9 / torch.cuda.get_device_properties(0).total_memory))
-    model = SamModel.from_pretrained("facebook/sam-vit-base", local_files_only=True).to(device).eval()
-    try:
-        ch, cw = crop.shape[:2]
+    if device not in _sam_loaded:
+        if device == "cuda":
+            torch.cuda.set_per_process_memory_fraction(min(1.0, 3.2e9 / torch.cuda.get_device_properties(0).total_memory))
+        _sam_loaded[device] = (SamModel.from_pretrained(SAM_NAME, local_files_only=True).to(device).eval(), SamProcessor.from_pretrained(SAM_NAME, local_files_only=True))
+    return _sam_loaded[device]
+
+
+def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[np.ndarray, float, bool, int]]:
+    """在裁剪图 (h, w, 3) 的每个提示点 (N, 2) 上问 SAM，合并重复的答案，返回 [(轮廓, 分数, 好不好, whole)]。"""
+    import torch
+    from PIL import Image
+
+    model, processor = _load_sam(device)
+    batch = 16 if device == "cuda" else 64
+    ch, cw = crop.shape[:2]
+    with torch.inference_mode():
         enc = processor(Image.fromarray(crop), return_tensors="pt").to(device)
         rh, rw = (int(v) for v in enc["reshaped_input_sizes"][0])
         pts = torch.tensor(points * [rw / cw, rh / ch], dtype=torch.float32, device=device)
-        found: list[tuple[float, np.ndarray]] = []
-        with torch.inference_mode():
-            emb = model.get_image_embeddings(enc["pixel_values"])
-            for i in range(0, len(pts), batch):
-                p = pts[i : i + batch][None, :, None, :]
-                out = model(
-                    image_embeddings=emb,
-                    input_points=p,
-                    input_labels=torch.ones(p.shape[:3], dtype=torch.long, device=device),
-                    multimask_output=True,
-                )
-                logit, iou = out.pred_masks[0].flatten(0, 1), out.iou_scores[0].flatten()
-                # 稳定度：阈值上下浮动时轮廓基本不变，才是真正的边界
-                stable = (logit > 1).flatten(1).sum(1).float() / (logit > -1).flatten(1).sum(1).clamp(min=1).float()
-                keep = (iou > 0.86) & (stable > 0.88)
-                if not keep.any():
-                    continue
-                # 低分辨率输出是 1024 方图的 1/4：裁掉补边后直接放大到原图，省显存
-                low = logit[keep][None, :, : -(-rh // 4), : -(-rw // 4)]
-                up = torch.nn.functional.interpolate(low, (ch, cw), mode="bilinear", align_corners=False)[0] > 0
-                found += [(float(q), m) for q, m in zip(iou[keep].cpu(), up.cpu().numpy())]
-        return found
-    finally:
-        del model
-        gc.collect()
-        if device == "cuda":
-            torch.cuda.empty_cache()
+        emb = model.get_image_embeddings(enc["pixel_values"])
+        low, iou, stable, which = [], [], [], []
+        for i in range(0, len(pts), batch):
+            p = pts[i : i + batch][None, :, None, :]
+            out = model(image_embeddings=emb, input_points=p, input_labels=torch.ones(p.shape[:3], dtype=torch.long, device=device), multimask_output=True)
+            logit, q = out.pred_masks[0].flatten(0, 1)[:, : -(-rh // 4), : -(-rw // 4)], out.iou_scores[0].flatten()       # 裁掉补边
+            st = (logit > 1).flatten(1).sum(1).float() / (logit > -1).flatten(1).sum(1).clamp(min=1).float()
+            keep = torch.nonzero((q > DOUBTFUL[0]) & (st > DOUBTFUL[1]))[:, 0]
+            low.append(logit[keep])
+            iou.append(q[keep])
+            stable.append(st[keep])
+            which.append(keep % 3)
+        low, iou, stable, which = torch.cat(low), torch.cat(iou), torch.cat(stable), torch.cat(which)
+        if not len(low):
+            return []
+        good = (iou > GOOD[0]) & (stable > GOOD[1])
+        order = torch.argsort(good.float() * 2.0 + iou, descending=True)
+        low, iou, good, which = low[order], iou[order].cpu().numpy(), good[order].cpu().numpy(), which[order].cpu().numpy()
+        flat = (low > 0).flatten(1).float()
+        inter, size = (flat @ flat.T).cpu().numpy(), flat.sum(1).cpu().numpy()
+        same = inter > SAME * (size[:, None] + size[None] - inter)
+        left, first, votes = np.ones(len(size), dtype=bool), [], []
+        for i in range(len(size)):           # 好的、分数高的在前，和它一样的都归到它名下
+            if left[i]:
+                mine = left & same[i]
+                left &= ~mine
+                first.append(i)
+                votes.append(int((which[mine] == 1).sum()))
+        up = torch.nn.functional.interpolate(low[first][None], (ch, cw), mode="bilinear", align_corners=False)[0] > 0
+        return [(m, float(iou[i]), bool(good[i]), v) for i, m, v in zip(first, up.cpu().numpy(), votes)]
 
 
-def sam_board_masks(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_px: int = 11) -> list[np.ndarray]:
-    """在木板范围内均匀撒点提示 SAM，返回去重后的 (H, W) 轮廓（含物体的各个部分，已去掉手臂和木板边框）。"""
+def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_px: int = 11) -> list[Outline]:
+    """在木板范围内均匀撒点提示 SAM，返回木板附近所有不重复的轮廓：物体、物体的零件，也有木纹、边框和挨在一起的一堆。"""
     import torch
 
     H, W = view.depth_m.shape
     base, raised = roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12)
     hull = polygon_mask((H, W), base, raised)   # 高物体的顶部会伸出板面轮廓
-    inner = cv2.erode(polygon_mask((H, W), base).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
     vs, us = np.nonzero(hull)
     y0, y1, x0, x1 = max(0, vs.min() - 12), min(H, vs.max() + 13), max(0, us.min() - 12), min(W, us.max() + 13)
     grid = [(x - x0, y - y0) for y in range(y0 + step_px // 2, y1, step_px) for x in range(x0 + step_px // 2, x1, step_px)
             if hull[y, x] and not blocked[y, x]]
     if not grid:
         return []
-
     crop, points = view.rgb[y0:y1, x0:x1], np.array(grid, dtype=np.float64)
     try:
-        found = _sam_candidates(crop, points, "cuda" if torch.cuda.is_available() else "cpu")
+        found = _sam_outlines(crop, points, "cuda" if torch.cuda.is_available() else "cpu")
     except torch.cuda.OutOfMemoryError:      # 显存被训练占满了：慢一点，但结果一样
         print("[感知] 显存不够，这次用 CPU 识别。", flush=True)
+        _sam_loaded.pop("cuda", None)
+        gc.collect()
         torch.cuda.empty_cache()
-        found = _sam_candidates(crop, points, "cpu")
-
-    found.sort(key=lambda t: -t[0])
-    roi_area, out_masks = int(polygon_mask((H, W), base).sum()), []
-    small: list[np.ndarray] = []
-    for _, m in found:
-        area = int(m.sum())
-        if area < 50 or area > 0.6 * roi_area:
-            continue
-        if any((m & n).sum() / max(1, (m | n).sum()) > 0.75 for n in small):
-            continue
+        found = _sam_outlines(crop, points, "cpu")
+    out, most = [], 0.6 * polygon_mask((H, W), base).sum()
+    for m, score, good, whole in found:
         full = np.zeros((H, W), dtype=bool)
         full[y0:y1, x0:x1] = m
-        # 手臂、木板边框和螺丝不是物体
-        if (full & blocked).sum() > 0.25 * area or (full & hull).sum() < 0.7 * area or (full & inner).sum() < 0.3 * area:
-            continue
-        small.append(m)
-        out_masks.append(full)
-    return out_masks
+        o = Outline(full, score, good, whole)
+        if 50 <= o.area <= most and (full & hull).sum() >= 0.7 * o.area:
+            out.append(o)
+    return out
 
 
-def group_parts(masks: list[np.ndarray], height: np.ndarray, thin_m: float = 0.010) -> list[np.ndarray]:
-    """把同一物体的各部分并成一个轮廓：互相包含的、高度连续相接的，以及贴在主体旁的薄片（支架、把手、线）。
+CLUSTER = 0.4              # 整体轮廓的 whole 不到零件的这么多倍，就是几个东西挨在一起，不是一个物体
 
+
+def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
+    """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。
+
+    零件并进它所在的物体；几个东西挨在一起、SAM 也给了一整片轮廓时，按 whole 判断拆不拆。木纹、边框、手臂不要。
     height: (H, W) 高出板面的高度（米），没有深度处为 NaN。
     """
-    n = len(masks)
-    if n == 0:
-        return []
-    parent = list(range(n))
+    H, W = height.shape
+    grow = lambda m, k: cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0      # noqa: E731
+    board = polygon_mask((H, W), roi_polygon(view, cfg, 0.0))
+    inner = cv2.erode(board.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    seen, h = np.isfinite(height), np.nan_to_num(height)
+    lab = cv2.cvtColor(view.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+
+    def one_piece(o: Outline) -> bool:
+        """连成一片的才可能是一个物体；中间隔着手臂的也算连着。"""
+        _, lab = cv2.connectedComponents(grow(o.mask | blocked, 5).astype(np.uint8))
+        size = np.sort(np.bincount(lab[o.mask]))
+        return len(size) < 2 or size[-2] < 0.1 * o.area
+
+    outlines = [o for o in outlines if one_piece(o)]
+    own = [o for o in outlines if (o.mask & blocked).sum() <= 0.25 * o.area and (o.mask & inner).sum() >= 0.3 * o.area]
+    tall = np.logical_or.reduce([o.mask for o in own if np.median(h[o.mask]) > 0.008] or [np.zeros((H, W), dtype=bool)]) & ~blocked
+    bare = board & ~blocked & seen & (np.abs(h) < 0.004) & ~grow(tall, 9)
+    wood = np.median(lab[bare if bare.sum() > 200 else board & ~blocked], axis=0)
+
+    def is_board(o: Outline) -> bool:
+        """平的，颜色又和木板一样：木纹、边框，还有被旁边的东西罩在阴影里的木板。"""
+        m = o.mask & ~blocked
+        # 旁边高的东西会把这里的深度带高（D435 的模糊），先扣掉
+        real = (h - _blur(np.where(tall & ~o.mask, h, 0.0))) / np.maximum(_blur(o.mask | ~tall), 0.2)
+        if np.median(np.where(seen, real, 0.0)[m]) >= 0.005:
+            return False
+        c = np.median(lab[m], axis=0)
+        darker, tint = wood[0] - c[0], np.linalg.norm(c[1:] - wood[1:] * np.clip(c[0] / max(wood[0], 1.0), 0.0, 1.2))
+        return bool(np.linalg.norm(c - wood) < 7.0 or (0.0 < darker < 30.0 and tint < 8.0) or (o.mask & inner).sum() < 0.55 * o.area)
+
+    parts = [o for o in own if o.good and not is_board(o)]
+    have = np.logical_or.reduce([o.mask for o in parts] or [np.zeros((H, W), dtype=bool)])
+    for o in sorted((o for o in own if not o.good), key=lambda o: -o.score):       # 深度说那里有东西，却没有好轮廓：用差一点的
+        m = o.mask & ~blocked
+        if (o.whole or o.area > 800) and np.median(h[m]) > 0.007 and (h[m] > 0.004).mean() > 0.6 and (m & have).sum() < 0.3 * m.sum() and not is_board(o):
+            parts.append(o)
+            have |= m
+    parts.sort(key=lambda o: -o.area)
+    inside = lambda a, b: (a.mask & b.mask).sum() > 0.8 * a.area                # noqa: E731  a 在 b 里面
+    for o in list(parts):
+        kids: list[Outline] = []
+        for c in parts:
+            if c.area < 0.95 * o.area and inside(c, o) and not any((c.mask & k.mask).sum() > 0.2 * c.area for k in kids):
+                kids.append(c)
+        if len(kids) > 1 and sum(k.area for k in kids[:2]) > 0.6 * o.area and o.whole < CLUSTER * max(k.whole for k in kids):
+            parts = [p for p in parts if p is not o]
+
+    parent = list(range(len(parts)))
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -215,55 +290,32 @@ def group_parts(masks: list[np.ndarray], height: np.ndarray, thin_m: float = 0.0
             i = parent[i]
         return i
 
-    area = [int(m.sum()) for m in masks]
-    tall = []
-    for m in masks:
-        h = height[m]
-        h = h[np.isfinite(h)]
-        tall.append(float(np.percentile(h, 90)) if len(h) >= 10 else 0.0)
-    ring = [cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0 for m in masks]
-    thin_links: dict[int, tuple[int, int]] = {}
-    for i in range(n):
-        for j in range(i + 1, n):
-            inter = int((masks[i] & masks[j]).sum())
-            if inter >= 0.6 * min(area[i], area[j]):
+    ring = [grow(o.mask, 5) for o in parts]
+    for i, a in enumerate(parts):
+        for j, b in enumerate(parts[:i]):
+            if find(i) == find(j):
+                continue
+            if (a.mask & b.mask).sum() >= 0.6 * min(a.area, b.area):
                 parent[find(i)] = find(j)
-                continue
-            touch = (ring[i] & masks[j]) | (ring[j] & masks[i])
-            if int(touch.sum()) < 8:
-                continue
-            low, high = (i, j) if tall[i] < tall[j] else (j, i)
-            if tall[low] < thin_m:
-                # 薄片只归到接触最长的那一个主体；比主体还大的薄片是垫在下面的纸或垫子，不并
-                if tall[high] >= thin_m and area[low] <= 1.5 * area[high] and touch.sum() > thin_links.get(low, (0, 0))[1]:
-                    thin_links[low] = (high, int(touch.sum()))
-                continue
-            # 两块都有高度：接缝两侧高度连续才算同一物体
-            hi, hj = height[touch & masks[i]], height[touch & masks[j]]
-            hi, hj = hi[np.isfinite(hi)], hj[np.isfinite(hj)]
-            if len(hi) >= 3 and len(hj) >= 3 and abs(float(np.median(hi)) - float(np.median(hj))) < 0.012:
-                parent[find(i)] = find(j)
-    # 中间隔着一条黑带/反光带的同一物体：缝很窄，且缝里也是高的（或正好测不到深度）
-    wide = [cv2.dilate(m.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0 for m in masks]
-    covered = np.logical_or.reduce(masks)
-    for i in range(n):
-        for j in range(i + 1, n):
-            if find(i) == find(j) or min(tall[i], tall[j]) < thin_m or abs(tall[i] - tall[j]) > 0.015:
-                continue
-            gap = wide[i] & wide[j] & ~covered
-            if int(gap.sum()) < 25:
-                continue
-            h = height[gap]
-            if (~np.isfinite(h) | (h > 0.5 * min(tall[i], tall[j]))).mean() > 0.7:
-                parent[find(i)] = find(j)
-    for low, (high, _) in thin_links.items():
-        if tall[find(low)] < thin_m:
-            parent[find(low)] = find(high)
-    groups: dict[int, np.ndarray] = {}
-    for i in range(n):
-        r = find(i)
-        groups[r] = groups[r] | masks[i] if r in groups else masks[i].copy()
-    return sorted(groups.values(), key=lambda m: -int(m.sum()))
+            elif (ring[i] & b.mask).sum() >= 8:            # 挨着的两块：有没有哪个轮廓说它们是一个物体
+                rest = ~(a.mask | b.mask | blocked)
+                need = CLUSTER * max(a.whole, b.whole, 1)
+                if any(o.whole >= need and inside(a, o) and inside(b, o) and (o.mask & rest).sum() < 0.35 * (o.mask & ~blocked).sum() for o in outlines):
+                    parent[find(i)] = find(j)
+    groups: dict[int, tuple[np.ndarray, int]] = {}
+    for i, o in enumerate(parts):
+        m, whole = groups.get(find(i), (np.zeros((H, W), dtype=bool), 0))
+        groups[find(i)] = (m | o.mask, max(whole, o.whole))
+    objects: list[np.ndarray] = []
+    for m, whole in sorted(groups.values(), key=lambda g: (g[1] == 0, -int(g[0].sum()))):
+        touch = [int((grow(m, 7) & g).sum()) for g in objects]
+        k = int(np.argmax(touch)) if touch else -1
+        # 零碎（插头的脚），还有 SAM 从没当成一个完整物体的面，归到挨着的物体
+        if k >= 0 and touch[k] >= 8 and (whole == 0 or m.sum() < min(300, 0.12 * objects[k].sum())):
+            objects[k] |= m
+        elif m.sum() >= 50:
+            objects.append(m)
+    return sorted(objects, key=lambda m: -int(m.sum()))
 
 
 def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
@@ -274,25 +326,6 @@ def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
         return 0.0
     lab = cv2.cvtColor(view.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
     return float(np.linalg.norm(np.median(lab[mask], axis=0) - np.median(lab[ring], axis=0)))
-
-
-def drop_flat_noise(view: CameraView, cfg: BenchConfig, masks: list[np.ndarray], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
-    """去掉不是物体的平片：颜色和周围木板差不多的是木纹（实测色差 2.5，真正的薄零件 7 以上），贴着木板边的是边框。"""
-    if not masks:
-        return masks
-    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
-    e = 0.02
-    corners = np.array([[x0 + e, y0 + e, 0], [x1 - e, y0 + e, 0], [x1 - e, y1 - e, 0], [x0 + e, y1 - e, 0]])
-    inside = polygon_mask(height.shape, np.round(view.project(corners)).astype(np.int32))
-    every, out = np.logical_or.reduce(masks), []
-    for m in masks:
-        h = height[m]
-        h = h[np.isfinite(h)]
-        flat = len(h) < 10 or float(np.percentile(h, 90)) < 0.005
-        if flat and ((m & inside).sum() < 0.4 * m.sum() or contrast(view, m, blocked | (every & ~m)) < 4.0):
-            continue
-        out.append(m)
-    return out
 
 
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:

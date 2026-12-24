@@ -50,7 +50,7 @@ class FakeCameras:
         b = self.bench
         bg = b.bg_arm if np.abs(self.arm.q - b.cfg.left_arm.park).max() < 0.08 else b.bg_clear
         views, masks = K.render_views(b.cfg, bg, self.world.on_board(), b.base, self.rng)
-        P.sam_board_masks = lambda *a, m=K.jitter_masks(masks, self.rng), **k: [x for x in m if x.sum() >= 50]
+        P.sam_outlines = lambda *a, m=K.jitter_masks(masks, self.rng), **k: K.outlines(m)
         if self.wrist_camera is not None and min(np.abs(self.arm.q - q).max() for q in (b.cfg.left_arm.park, b.cfg.left_arm.look)) > 0.08:
             K.paint_gripper(views, self.arm._pose(self.arm.q), self.arm.read()[1], self.wrist_camera, self.rng)
         return {n: dataclasses.replace(v, T_left_cam=b.cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
