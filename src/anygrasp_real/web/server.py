@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, ContextManager
 
+import cv2
 import numpy as np
 
 from .. import RUNS_DIR
@@ -75,6 +76,7 @@ class GraspController:
         self._boot = f"{int(time.time())}"                # 物体的编号只在后台这次开着的时候有效
         self._stage: Stage | None = None                  # 最近一次认出来的东西
         self._look_id = ""                                # 它是哪张照片
+        self._photo: bytes | None = None                  # 就是那张照片：网页从里面把每个物体剪成贴纸
         self._marks: dict[int, dict[str, Any]] = {}       # 从那以后，每个物体的状态变成了什么
         self._picks: list[int] | None = None              # 还要抓哪几个，按顺序
         self._goal = 0
@@ -140,8 +142,10 @@ class GraspController:
         raise RuntimeError("runs 目录里同名的太多了")
 
     def _publish(self, **info: Any) -> None:
+        photo = cv2.imencode(".jpg", info["photo"], [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes() if "photo" in info else None
         with self._lock:
             if "stage" in info:
+                self._photo = photo
                 self._stage, self._look_id, self._marks, self._last_plan_summary = info["stage"], f"{self._boot}.{info['stage'].number}", {}, None
                 self._board = ""
             if "run_id" in info:
@@ -245,6 +249,10 @@ class GraspController:
             self._history = now, [{"id": rid, "url": f"/api/runs/{rid}/overview.png"} for _, rid in sorted(found, reverse=True)[:20]]
         return self._history[1]
 
+    def photo(self) -> bytes | None:
+        with self._lock:
+            return self._photo
+
     def overview_path(self, run_id: str | None = None) -> Path | None:
         if run_id:
             cand = RUNS_DIR / Path(run_id).name / "overview.png"
@@ -306,8 +314,8 @@ class GraspController:
             if self._changed < 2 + self._calm / PEEK_S:           # 连着两眼都说变了，才重新认；刚认过又说变了，就再等等
                 return
             self._calm = min(CALM_S, 2.0 * self._calm + 0.8)
-        stage = self.mind.ask("see", self.cameras.snap(FULL_FRAMES).result(), *now, idle=True).result()
-        self._publish(stage=stage)
+        views = self.cameras.snap(FULL_FRAMES).result()
+        self._publish(stage=self.mind.ask("see", views, *now, idle=True).result(), photo=views["cam_high"].rgb_bgr)
         self._clear_sight()
 
     def _clear_sight(self) -> None:
@@ -482,6 +490,12 @@ class Handler(BaseHTTPRequestHandler):
             cam = path.rsplit("/", 1)[-1]
             overlay = qs.get("roi", ["1"])[0] != "0"
             self._stream_mjpeg(cam, overlay)
+        elif path == "/api/photo":
+            photo = self.ctrl.photo()
+            if photo is None:
+                self._send_json({"error": "no photo yet"}, 404)
+            else:
+                self._send_bytes(photo, "image/jpeg")
         elif path == "/api/overview":
             p = self.ctrl.overview_path()
             if p is None:

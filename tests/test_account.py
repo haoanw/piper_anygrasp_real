@@ -19,8 +19,9 @@ HELD, SLIPPED = Got(True, "", 0.04, True, glance=OK), Got(False, "搬运途中�
 DOUBT = Got(True, "", 0.003, True, sure=False)
 
 
-def stage(*ids: int, fate: str = "", back=(), missing=()) -> Stage:
-    objects = [{"id": i, "name": f"物体{i}", "state": "free", "why": "", "note": "", "part_of": None, "also": []} for i in ids]
+def stage(*ids: int, fate: str = "", back=(), missing=(), also=None, part_of=None) -> Stage:
+    """also: {现在的编号: [原来被看成好几块时的编号]}。part_of: {新编号: 原来和它看成一个的}。"""
+    objects = [{"id": i, "name": f"物体{i}", "state": "free", "why": "", "note": "", "part_of": (part_of or {}).get(i), "also": (also or {}).get(i, [])} for i in ids]
     return Stage(1, objects, {"seconds": 0.0}, fate, list(back), 0.0, None, list(missing))
 
 
@@ -50,23 +51,25 @@ def run(steps: list, stages: list[Stage], picks: list[int] | None = None):
     clock = iter(np.arange(1000.0))
     res = pipe._run(SimpleNamespace(now=lambda: next(clock), target=lambda: np.zeros(6)), picks, "", False, 20, False, None)
     assert numbers["placed"] == res.placed and numbers["lost"] == res.lost and not steps and not stages
-    return res.placed, res.lost, said
+    return res.placed, res.lost, [*said, res.message]
 
 
 def test_one_after_the_other():
-    assert run([(1, HELD, ()), (2, HELD, ())], [stage(1, 2), stage()], [1, 2])[:2] == (2, 0)
+    placed, lost, said = run([(1, HELD, ()), (2, HELD, ())], [stage(1, 2), stage()], [1, 2])
+    assert (placed, lost, said[-1]) == (2, 0, "选的都抓完了")
 
 
 def test_nearly_closed_fingers_do_not_count_until_seen_again():
     placed, lost, said = run([(1, DOUBT, ()), (1, HELD, ())], [stage(1), stage(1, fate="left"), stage()], [1])         # 其实只是推开了
     assert (placed, lost) == (1, 0) and any("还在木板上" in m for m in said)
-    assert run([(1, DOUBT, ())], [stage(1), stage(fate="gone", missing=[1])], [1])[:2] == (1, 0)                       # 是薄片，真的拿走了
-    assert run([(1, DOUBT, ())], [stage(1), stage(9, fate="new")], [1])[:2] == (0, 0)                                  # 滚远了，认不准
+    assert run([(1, DOUBT, ())], [stage(1), stage(fate="gone")], [1])[:2] == (1, 0)                                    # 是薄片，真的拿走了
 
 
 def test_slipped_on_the_way():
-    assert run([(1, SLIPPED, ()), (2, HELD, ())], [stage(1, 2), stage(2, fate="gone", missing=[1]), stage(missing=[1])], [1, 2])[:2] == (1, 1)
+    placed, lost, said = run([(1, SLIPPED, ()), (2, HELD, ())], [stage(1, 2), stage(2, fate="gone", missing=[1]), stage(missing=[1])], [1, 2])
+    assert (placed, lost) == (1, 1) and "有 1 个找不到了" in said[-1]
     assert run([(1, SLIPPED, ()), (1, HELD, ())], [stage(1), stage(1, fate="left"), stage()], [1])[:2] == (1, 0)
+    assert run([(1, SLIPPED, ())], [stage(1), stage(8, 9, fate="new")], [1])[:2] == (0, 0)
 
 
 def test_believed_gone_but_still_there():
@@ -75,7 +78,15 @@ def test_believed_gone_but_still_there():
 
 
 def test_neighbours_that_went_along():
-    assert run([(1, HELD, (2,))], [stage(1, 2, 3), stage(3, missing=[2])], [1, 2])[:2] == (2, 0)              # 挨在一起的两个，一次拿走
+    placed, lost, said = run([(1, HELD, (2,))], [stage(1, 2, 3), stage(3, missing=[2])], [1, 2])              # 挨在一起的两个，一次拿走
+    assert (placed, lost, said[-1]) == (2, 0, "选的都抓完了")
     placed, lost, said = run([(1, HELD, ())], [stage(1, 2), stage(missing=[2])], [1, 2])                      # 没打算抓的那个也不见了
     assert (placed, lost) == (1, 1) and any("没抓就不见了" in m for m in said)
     assert run([(1, HELD, ())], [stage(1, 2), stage(missing=[2])], [1])[:2] == (1, 0)                         # 没选它，不算在这一轮里
+
+
+def test_numbers_that_changed_are_followed():
+    whole = stage(1, 2, fate="left", also={2: [3]})                                   # 2 和 3 其实是一个，现在叫 2；选的是 3
+    assert run([(1, SLIPPED, ()), (1, HELD, ())], [stage(1, 2, 3), whole, stage(missing=[2])], [1, 3])[:2] == (1, 1)
+    split = stage(1, 4, fate="left", part_of={4: 1})                                  # 1 其实是两个，分出来的叫 4
+    assert run([(1, SLIPPED, ()), (1, HELD, ())], [stage(1), split, stage(missing=[4])], [1])[:2] == (1, 1)

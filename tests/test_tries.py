@@ -81,13 +81,13 @@ def test_knocked_over_by_the_arm_still_counts():
     assert now["id"] == one["id"] and bench.miss(one["id"], 1) == TRIES_PER_OBJECT
 
 
-def test_rolled_to_the_edge_is_known_by_its_color():
-    for color, same in ((90, True), (200, False)):
-        bench = Bench()
-        (one,) = bench.look(thing_at(0.20, 0.20), idle=True)
-        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = color
-        (now,) = bench.look(thing_at(0.36, 0.25, size=0.4), tried=(one["id"], False))         # 离得远，又只露出一小块
-        assert (now["id"] == one["id"]) == same
+def test_rolled_away_is_known_by_its_color():
+    bench = Bench()
+    (one,) = bench.look(thing_at(0.20, 0.20), idle=True)
+    bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = 200
+    near, far = thing_at(0.36, 0.25, size=0.4), thing_at(0.10, 0.40, size=0.4)               # 都离得远，又都只露出一小块
+    now = {round(o["at"][0]) > 320: o["id"] for o in bench.look(near, far, tried=(one["id"], False))}
+    assert now[False] == one["id"] != now[True]
 
 
 def test_knocked_off_the_board_is_missed():
@@ -111,12 +111,22 @@ def test_hidden_or_covered_is_not_missed():
 
 
 def test_slipped_away_or_landed_somewhere_else():
-    for color, seen, fate in ((90, None, "gone"), (200, thing_at(0.36, 0.25, size=0.4), "new"), (200, thing_at(0.36, 0.25, size=2.0), "gone")):      # 大得多的，是别的东西
+    small, other, big = thing_at(0.36, 0.25, size=0.4), thing_at(0.40, 0.40, size=0.4), thing_at(0.36, 0.25, size=2.0)
+    for seen, fate in (([], "gone"), ([small], "left"), ([small, other], "new"), ([big], "gone")):           # 大得多的，是别的东西
         bench = Bench()
         (one,) = bench.look(thing_at(0.20, 0.20))
-        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = color
-        bench.look(*([seen] if seen else []), tried=(one["id"], False))
-        assert bench.fate == fate and bench.missing == ([one["id"]] if fate == "gone" else [])
+        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = 200
+        bench.look(*seen, tried=(one["id"], False))
+        assert bench.fate == fate and bench.missing == ([one["id"]] if fate == "gone" else []), seen
+
+
+def test_when_the_fingers_cannot_tell():
+    for seen, fate in (([], "gone"), ([thing_at(0.27, 0.25)], "left"), ([thing_at(0.36, 0.25, size=0.4)], "gone")):          # 推开了的，样子不会变；样子不一样的是别的东西
+        bench = Bench()
+        (one,) = bench.look(thing_at(0.20, 0.20))
+        bench.brain.scene.views_board["cam_high"].rgb_bgr[:, 320:] = 200
+        bench.look(*seen, tried=(one["id"], None))
+        assert bench.fate == fate and not bench.missing
 
 
 def test_landed_on_top_of_another():

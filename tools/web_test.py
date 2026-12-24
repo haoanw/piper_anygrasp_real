@@ -144,6 +144,10 @@ def main() -> None:
     ctrl._peek()                                           # 第一眼只记下手臂停在哪
     s = call("/api/state")[1]
     first = s["stage"]
+    with urllib.request.urlopen(base + "/api/photo") as r:          # 网页从这张照片里剪贴纸，按这个轮廓抠出竹篮
+        still = cv2.imdecode(np.frombuffer(r.read(), np.uint8), 1)
+    ring = np.array(s["scene_info"]["basket_outline"])
+    check(f"认物体的那张照片和竹篮的轮廓都能拿到（{len(ring)} 个点）", still.shape == (480, 640, 3) and len(ring) > 8 and cv2.contourArea(ring.astype(np.int32)) > 20000)
     check(f"没点任何按钮，自己认出了 {len(first['objects'] or [])} 个", bool(first["objects"]) and not s["busy"] and np.allclose(arm.q, q0))
     for _ in range(4):
         ctrl._peek()
@@ -195,8 +199,8 @@ def main() -> None:
     print(f"      选了 {picks}（仿真里第 {want} 个），先后抓 {seen}，离开木板的是第 {gone} 个")
     check("按点的顺序抓，只碰选中的", code == 200 and s["error"] is None and (seen[:1] == picks[:1] or "放到后面" in "".join(s["logs"])) and set(seen) <= set(picks) and set(gone) <= {j for j in want if j is not None})
     check("忙的时候拒绝别的任务", busy_code == 409)
-    lost = sum("掉到旁边了" in line for line in s["logs"])          # 掉到木板外面的，不算放进了竹篮
-    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒）", s["cycle_count"] + lost == len(gone) and (s["run"]["seconds"] > 0 or not s["cycle_count"]))
+    # 掉到木板外面的，不算放进了竹篮，要说不见了
+    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒，不见了 {s['run']['lost']} 个）", s["cycle_count"] + s["run"]["lost"] == len(gone) and (s["run"]["seconds"] > 0 or not s["cycle_count"]))
     check("抓完停在拍照位，画面上还能接着选", s["arm"]["pose"] == "look" and not s["busy"] and s["stage"]["look"] != "")
     before = len(world.on_board())
     if before > 2:

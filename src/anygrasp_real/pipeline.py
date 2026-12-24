@@ -208,7 +208,7 @@ class PickPipeline:
         for o in stage.objects:
             if o["state"] == "cant":
                 self.log(f"看得到但抓不了：{o['name']}，{o['why']}")
-        self.publish(stage=stage, run_id=run_dir.name)
+        self.publish(stage=stage, run_id=run_dir.name, photo=views["cam_high"].rgb_bgr)
         self.step("perceive", "done")
         return stage
 
@@ -651,7 +651,7 @@ class PickPipeline:
                 self.publish(why=nxt.why, notes=nxt.notes)
                 left = [o for o in stage.objects if o["state"] != "done" and (wanted is None or o["id"] in wanted)]
                 res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or nxt.notes.get(o['id']) or '没有走得通的路线'}" for o in left]
-                res.message = "剩下的抓不了" if left else "选的都抓完了" if wanted is not None else "木板上没有能抓的物体了"
+                res.message = "剩下的抓不了" if left else "木板上没有能抓的物体了" if wanted is None else f"能抓的都抓完了，选的里有 {len(wanted)} 个找不到了" if wanted else "选的都抓完了"
                 return res
             last = tried = None
             while nxt is not None and nxt.plan is not None and res.attempts < max_attempts:         # 流水线：一个接一个，不回来
@@ -665,7 +665,7 @@ class PickPipeline:
                 self._note(run_dir, nxt, last, arm)
                 look, nxt = last.glance, last.following
                 if look is None or not look.gone:
-                    tried = (number, last.carried and last.sure)          # 说不准抓没抓到，重新认一遍再说
+                    tried = (number, last.carried if last.sure or not last.carried else None)          # 说不准抓没抓到，重新认一遍再说
                 else:
                     placed(number)
                 if last.carried and not last.sure:
@@ -679,6 +679,7 @@ class PickPipeline:
             self._to_look(arm, plan, last)
             stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried)
             res.looks += 1
+            here = set(stage.renumber(list(here)))
             wanted = stage.renumber(wanted) if wanted is not None else None
             if stage.back:                         # 手臂挡着没看到、只凭手指的读数算抓走了的，其实还在
                 res.placed -= len(stage.back)
@@ -691,15 +692,18 @@ class PickPipeline:
                 self._settle_account(res, stage, tried[0], last, plan, placed)
             if with_it := along & here & set(stage.missing):
                 here -= with_it
+                wanted = [i for i in wanted if i not in with_it] if wanted is not None else None
                 res.placed += len(with_it)
                 self.log(f"挨着它的 {len(with_it)} 个也一起放进竹篮了。")
             lost = here & set(stage.missing)
             if new := lost - told - {tried[0] if tried is not None else None}:
                 self.log(f"⚠️ 有 {len(new)} 个没抓就不见了：可能和别的一起抓走了，也可能碰掉在旁边了，请看一下。")
             told, res.lost = told | lost, len(lost)
-            self.publish(placed=res.placed, lost=res.lost)
+            self.publish(picks=wanted, placed=res.placed, lost=res.lost)
             if wanted is not None:                 # 选的那个其实是挨在一起的两个，剩下的也要抓
-                wanted += [o["id"] for o in stage.objects if o["part_of"] in wanted and o["state"] == "free"]
+                split = [o["id"] for o in stage.objects if o["part_of"] in wanted and o["state"] == "free"]
+                wanted += split
+                here.update(split)
             if only_one and res.placed + res.lost:
                 res.message = "已放进竹篮" if res.placed else "物体不在木板上，也没确认放进竹篮"
                 return res
@@ -714,7 +718,7 @@ class PickPipeline:
             note = got.note if not got.carried else "手里以为夹住了，但照片里它还在木板上"
             self.log(f"第 {res.attempts} 次没抓成：{note}。" + ("换一种抓法再试。" if times < TRIES_PER_OBJECT else "这个物体先跳过。"))
         elif stage.fate == "new":
-            self.log(f"第 {res.attempts} 次没抓成：{got.note if not got.carried else '手里是空的'}。木板上多出了认不准的东西，多半就是它。")
+            self.log(f"第 {res.attempts} 次没抓成：{got.note}。木板上多出了几个认不准的东西，其中一个多半就是它。")
         elif got.carried:
             placed(number, stage.fate == "gone")
         else:

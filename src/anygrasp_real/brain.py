@@ -82,7 +82,7 @@ class Stage:
     number: int                        # 第几次认的
     objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、note、part_of、also
     info: dict[str, Any]               # 给网页看的数
-    fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在 | new 没夹住，木板上又多出了认不准的东西，多半就是它
+    fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在 | new 没夹住，木板上又多出了好几个认不准的，其中一个多半就是它
     back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
     hidden: float = 0.0                # 拍照时手臂挡住了木板的多少（0 到 1）：挡着的地方有没有东西，不知道
     seen_from: np.ndarray | None = None      # 拍照时手臂的关节角
@@ -218,10 +218,10 @@ class Brain:
         return warm_up_sam()
 
     # ---------------------------------------------------------------- 认物体
-    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None, idle: bool = False) -> Stage:
+    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool | None] | None = None, idle: bool = False) -> Stage:
         """认一遍木板上的全部物体，和原来的对上号。画面不可靠时抛 SensingError。
 
-        tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
+        tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
         t0 = time.monotonic()
         scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, empty=self.empty)
@@ -239,12 +239,23 @@ class Brain:
             "num_objects": len(scene.objects),
             "objects": [{"id": t.id, "label": t.name, "height_cm": round(t.obj.height_m * 100.0, 1), "centroid_m": [round(float(v), 3) for v in t.obj.centroid_left]} for t in self.things if t.obj.graspable],
             "skipped": [{"label": t.name, "reason": t.obj.reason} for t in self.things if not t.obj.graspable],
-            "basket_rim_cm": round(b.rim_z_m * 100.0, 1), "basket_handle_cm": round(b.handle_max_z_m * 100.0, 1), "basket_found": b.found,
+            "basket_rim_cm": round(b.rim_z_m * 100.0, 1), "basket_handle_cm": round(b.handle_max_z_m * 100.0, 1), "basket_found": b.found, "basket_outline": self._basket_outline(scene),
             "basket_xy_m": [round(float(v), 3) for v in b.center_xy_m], "seconds": round(time.monotonic() - t0, 2),
         }
         board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
         hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
         return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing)
+
+    def _basket_outline(self, scene: ScenePerception) -> list[list[int]] | None:
+        """竹篮连提手在俯视画面里的轮廓，网页上照它把竹篮抠出来。"""
+        b, a = scene.basket, np.linspace(0.0, 2.0 * np.pi, 48, endpoint=False)
+        if not b.found:
+            return None
+        rim = np.column_stack([b.center_xy_m + (b.radius_m + 0.012) * np.column_stack([np.cos(a), np.sin(a)]), np.full(len(a), b.rim_z_m)])
+        view = scene.views_board["cam_high"]
+        uv = view.project(apply(self.cfg.T_board_left, np.vstack([rim, b.handle_points_left[::5]])))
+        h, w = view.depth_m.shape
+        return cv2.convexHull(np.round(np.clip(uv, 0, [w, h])).astype(np.int32))[:, 0].tolist()
 
     def remember_empty(self) -> bool:
         """木板现在是空的：记住它的样子，以后凹槽、花纹就不会当成东西。"""
@@ -263,7 +274,7 @@ class Brain:
             })
         return out
 
-    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None, idle: bool = False) -> tuple[str, list[int], list[int]]:
+    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool | None] | None, idle: bool = False) -> tuple[str, list[int], list[int]]:
         """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的, 没抓走却不见了的)。"""
         rgb = self.scene.views_board["cam_high"].rgb_bgr
         color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
@@ -314,13 +325,13 @@ class Brain:
             reach = float(np.linalg.norm((last.obj.high - last.obj.low)[:2])) / 2.0 + 0.04
             area = lambda o: float(np.prod((o.high - o.low)[:2]))        # noqa: E731
             here = [o for o in found if _covers(o, last.obj) > 0.25]
-            if tried[1]:           # 手指说一直夹着：只看原来的地方空了没有
+            alike = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60]
+            if tried[1] or (tried[1] is None and not alike):           # 一直夹着，或者分不出来、但别处没有和它一样的：只看原来的地方空了没有
                 same = [o for o in here if _covers(o, last.obj) > 0.6 and _same_size(last.obj, o)]
                 fate = "left" if same else "part" if here else "gone"
                 again = max(same or here, key=lambda o: _covers(o, last.obj), default=None)
             else:                  # 没夹住：可能倒了、滚开了，找大小一样的，或者原地附近多出来的；滚到画面边上只露出一块的，大小对不上，看颜色
-                same = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60] or here
-                same = same or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)] or [o for o in found if looks(last, o) < SAME_COLOR]
+                same = alike or here or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)] or [o for o in found if looks(last, o) < SAME_COLOR]
                 again = min(same, key=lambda o: _apart(last.obj, o), default=None)
                 if again is None:      # 滑下来压在别的物体上，会被当成那一个。看大小更像谁；被压住的先记着，露出来了再认
                     was, off = {t.id: t for t in old}, lambda a, b: float(np.abs(_sizes(a) - _sizes(b)).sum())
@@ -331,12 +342,14 @@ class Brain:
                         found.append(again)
                         rest.append(was[t.id])
                 new = [o for o in found if (_sizes(o) <= 0.012 + 1.3 * _sizes(last.obj)).all()]
+                if again is None and len(new) == 1:        # 样子变了，可是只多出来这一个，就是它
+                    again = new[0]
                 fate = "left" if again is not None else "new" if new else "gone"
             if again is not None:
                 if fate == "part":
                     last.failed, last.tries = [], 0
                 keep(last, again)
-            elif fate == "gone" and not tried[1]:
+            elif fate == "gone" and tried[1] is False:
                 rest.append(last)
 
         # 没抓走却找不到的先记着：下次又看见了，还是原来的编号。被手臂挡着、被别的东西压着的，不算不见了
