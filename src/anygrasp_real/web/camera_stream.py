@@ -48,7 +48,7 @@ class Shot:
         self.cameras.forget(self)
         if len(self.color) < len(TOP_CAMERAS):
             gone = self.cameras.missing()
-            raise RuntimeError(f"相机没有画面（{'；'.join(gone)}）" if gone else "相机出图太慢，这张没拍成")
+            raise RuntimeError(f"相机没有画面。看看线松没松，或者是不是被别的程序占用了（{'；'.join(gone)}）" if gone else "相机出图太慢。这张没拍成，再试一次")
         return {c: self.cameras.view(c, self.color[c], middle(self.depths[c], self.cameras.depth_scale(c))) for c in TOP_CAMERAS}
 
 
@@ -111,6 +111,11 @@ class LiveCameras:
                 }
                 for cam in TOP_CAMERAS
             }
+
+    def board_outline(self) -> list[list[int]] | None:
+        """能抓的范围在俯视画面里的四个角。相机还没打开过时是 None。"""
+        with self._lock:
+            return self._board_poly_high.tolist() if self._board_poly_high is not None else None
 
     def missing(self) -> list[str]:
         with self._lock:

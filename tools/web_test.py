@@ -1,7 +1,8 @@
 """不碰真机，把网页控制台的每个按钮点一遍：相机画面是渲染的，手臂是仿真的，请求走真的 HTTP。
 
 用法：python tools/web_test.py [场景编号]
-检查：看一眼不动手臂；点选的物体按顺序抓、别的不碰；全部抓走；搬运途中急停，再回原位（手里有东西时不松手，第二次才张开）。
+检查：没事时自己看着木板，东西变了就重新认；从断电趴着的姿势直接开始；点选的物体按顺序抓、别的不碰；抓完手上这个就停；
+搬运途中急停，再回原位（手里有东西时不松手，第二次才张开）；全部抓走；示教、断线时不动手臂。
 """
 
 import json
@@ -21,7 +22,10 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import closed_loop_test as C  # noqa: E402
 
 from anygrasp_real.mind import Ready, SameProcess  # noqa: E402
+from anygrasp_real.web.arm_watcher import FRAMES, LeftArmWatcher  # noqa: E402
 from anygrasp_real.web.server import GraspController, Handler  # noqa: E402
+
+ASLEEP = np.radians([-0.03, -1.83, 1.79, -3.84, 22.02, 22.09])      # 真机断电趴着时的关节角（2026-12-24 05:32 量的），关节 2、3 在限位外面
 
 
 class FakeCameras:
@@ -37,25 +41,37 @@ class FakeCameras:
     def latest_jpeg(self, cam: str, overlay_roi: bool = True) -> bytes:
         return cv2.imencode(".jpg", self.bench.bg_clear[f"{cam}_bgr"])[1].tobytes()
 
+    def board_outline(self) -> list[list[int]]:
+        return [[0, 90], [210, 90], [200, 365], [0, 365]]
+
     def close(self) -> None:
         pass
 
 
-class FakeWatcher:
+class FakeWatcher(LeftArmWatcher):
+    """判断全用真的代码，只是读数来自仿真的手臂。"""
+
     def __init__(self, arm, rig) -> None:
-        self.arm, self.rig, self.online = arm, rig, True
+        self.arm, self.online, self.modes = arm, True, (1, 0, 0)          # 控制模式、手臂状态、示教状态
+        super().__init__(rig)
+
+    def _run(self) -> None:
+        pass
+
+    def _feed(self) -> None:
+        q, w = self.arm.read()
+        with self._lock:
+            self._raw_deg[:], self._gripper_mm = np.degrees(self.rig.model_to_raw(q)), w * 1000.0
+            self._ctrl_mode, self._arm_status, self._teach_status = self.modes
+            self._last_seen = dict.fromkeys(FRAMES, time.monotonic() if self.online else -9.0)
 
     def current_q_model(self):
-        return self.arm.read() if self.online else None
+        self._feed()
+        return super().current_q_model()
 
     def snapshot(self):
-        q, w = self.arm.read()
-        parked, at_look = (bool(np.abs(q - p).max() < 0.08) for p in (self.rig.park, self.rig.look))
-        return {"channel": "sim", "seen": self.online, "ctrl_mode": 1, "ctrl_text": "仿真", "arm_status": 0, "status_text": "正常", "teach_status": 0, "err_code": 0,
-                "joints_deg": np.degrees(q).round(1).tolist(), "gripper_mm": round(w * 1000, 1), "parked": parked, "at_look": at_look, "error": ""}
-
-    def close(self) -> None:
-        pass
+        self._feed()
+        return super().snapshot()
 
 
 def main() -> None:
@@ -65,8 +81,11 @@ def main() -> None:
     mind = SameProcess(bench.cfg)
     photographer = C.Photographer(bench, world, arm, rng, mind.brain.checker)
     watcher = FakeWatcher(arm, bench.cfg.left_arm)
-    ctrl = GraspController(cameras=FakeCameras(bench, photographer), watcher=watcher, open_arm=lambda speed: arm, mind=mind)
+    ctrl = GraspController(cameras=FakeCameras(bench, photographer), watcher=watcher, open_arm=lambda speed: arm, mind=mind, watch=False)
     arm.stop_event = ctrl._stop_event
+    arm.q = arm.q_seen = ASLEEP.copy()                     # 从断电趴着开始
+    arm._sent = [arm.q.copy()] * len(arm._sent)
+    ctrl._changed, ctrl._calm, ctrl._last_pose = 0, 0.0, None
     ctrl.pipe.save_photos = False
     Handler.ctrl = ctrl
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -111,9 +130,20 @@ def main() -> None:
     check("一开始还没有认过的物体", s["stage"]["objects"] is None and s["speeds"] == [25, 50, 75, 100])
     q0 = arm.q.copy()
 
+    check("断电趴着算正常，不拦着", s["trouble"] is None and s["arm"]["pose"] == "folded")
+    ctrl._peek()
+    ctrl._peek()                                           # 第一眼只记下手臂停在哪
+    s = call("/api/state")[1]
+    first = s["stage"]
+    check(f"没点任何按钮，自己认出了 {len(first['objects'] or [])} 个", bool(first["objects"]) and not s["busy"] and np.allclose(arm.q, q0))
+    for _ in range(4):
+        ctrl._peek()
+    check("没变化就不重新认", call("/api/state")[1]["stage"]["look"] == first["look"])
+
     call("/api/plan", {"prompt": "", "use_sam": True})
     s = wait()
     free = [o for o in s["stage"]["objects"] if o["state"] == "free"]
+    check("重新看一眼，编号不变", {o["id"] for o in free} & {o["id"] for o in first["objects"]} != set())
     check(f"看一眼：认出 {len(free)} 个能抓的，手臂没动", len(free) >= 2 and np.allclose(arm.q, q0) and s["error"] is None)
     check("每个物体都有轮廓、编号和大小", all(len(o["outline"]) >= 3 and len(o["at"]) == 2 and len(o["mm"]) == 3 for o in free) and len({o["id"] for o in free}) == len(free))
     check("网页要显示的数都有", all(n in (s["plan_summary"] or {}) for n in ("grasp_score", "grasp_width_mm", "min_obs_clearance_mm")) and s["scene_info"]["basket_found"])
@@ -123,7 +153,11 @@ def main() -> None:
     picks = [o["id"] for o in free[::-1][:2]]              # 选两个，故意倒着点
     want = [under(o) for o in free[::-1][:2]]
     code, _ = call("/api/run", {"picks": picks, "look": "旧的照片", "speed": 100})
-    check("选的是旧照片上的东西：不动，请人重选", code == 409)
+    check("编号是后台重启以前的：不动，请人重选", code == 409)
+    watcher.modes = (2, 11, 1)
+    code, m = call("/api/run", {"picks": picks, "look": s["stage"]["look"], "speed": 100})
+    check(f"正在拖动示教：不动，说清楚怎么办（{m.get('message')}）", code == 409 and "示教按钮" in m["message"] and np.allclose(arm.q, q0))
+    watcher.modes = (1, 0, 0)
     code, _ = call("/api/run", {"picks": picks, "look": s["stage"]["look"], "speed": 100})
     busy_code, _ = call("/api/run", {"speed": 100})
     seen: list[int] = []
@@ -137,27 +171,38 @@ def main() -> None:
     arm.calm()
     gone = [j for j, w in enumerate(world.where) if w != "board"]
     print(f"      选了 {picks}（仿真里第 {want} 个），先后抓 {seen}，离开木板的是第 {gone} 个")
-    check("按点的顺序抓，只碰选中的", code == 200 and s["error"] is None and seen[:1] == picks[:1] and set(seen) <= set(picks) and set(gone) <= {j for j in want if j is not None})
+    check("按点的顺序抓，只碰选中的", code == 200 and s["error"] is None and (seen[:1] == picks[:1] or "放到后面" in "".join(s["logs"])) and set(seen) <= set(picks) and set(gone) <= {j for j in want if j is not None})
     check("忙的时候拒绝别的任务", busy_code == 409)
-    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒）", s["cycle_count"] == len(gone) and s["run"]["seconds"] > 0)
-    check("抓完停在拍照位，画面上还能接着选", s["arm"]["at_look"] and not s["busy"] and s["stage"]["look"] != "")
+    lost = sum("掉到旁边了" in line for line in s["logs"])          # 掉到木板外面的，不算放进了竹篮
+    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒）", s["cycle_count"] + lost == len(gone) and (s["run"]["seconds"] > 0 or not s["cycle_count"]))
+    check("抓完停在拍照位，画面上还能接着选", s["arm"]["pose"] == "look" and not s["busy"] and s["stage"]["look"] != "")
+    before = len(world.on_board())
+    if before > 2:
+        call("/api/run", {"speed": 100, "look": s["stage"]["look"]})
+        s = wait(lambda s: s["steps"][4]["status"] == "running")
+        call("/api/finish", {})
+        s = wait()
+        arm.calm()
+        check(f"抓完手上这个就停：原来 {before} 个，现在 {len(world.on_board())} 个", s["error"] is None and s["arm"]["pose"] == "look" and before - len(world.on_board()) <= 1)
 
     call("/api/run", {"speed": 50, "look": s["stage"]["look"]})
     s = wait(lambda s: s["steps"][5]["status"] == "running")
     time.sleep(0.15)
     call("/api/stop", {})
     s = wait()
-    held, up = world.touching(), not s["arm"]["parked"] and not s["arm"]["at_look"]
+    held, up = world.touching(), s["arm"]["pose"] == "away"
     check(f"搬运途中急停：停在半空（{'夹着东西' if held else '手里是空的'}）", up and bool(s["error"]))
-    code, _ = call("/api/run", {"speed": 50})
-    s = wait()
-    check("没回原位之前不让继续抓", "原位" in (s["error"] or ""))
-    call("/api/park", {"speed": 25})
-    s = wait()
-    check("急停后回原位" + ("，手里的东西没有松" if held else ""), s["arm"]["parked"] and s["error"] is None and world.touching() == held)
-    call("/api/park", {"speed": 25})
-    s = wait()
-    check("再点一次回原位，手指张开", s["arm"]["gripper_mm"] > 85)
+    if held:
+        q1 = arm.q.copy()
+        call("/api/run", {"speed": 50})
+        s = wait()
+        check("手里夹着东西时不接着抓", "夹着东西" in (s["error"] or "") and np.allclose(arm.q, q1, atol=1e-3))
+        call("/api/park", {"speed": 25})
+        s = wait()
+        check("回原位，手里的东西没有松", s["arm"]["pose"] == "park" and s["error"] is None and world.touching() and s["held"])
+        call("/api/park", {"speed": 25})
+        s = wait()
+        check("再点一次，手指张开", s["arm"]["gripper_mm"] > 85 and not s["held"])
 
     if held:                       # 仿真里松手后东西会掉在停靠位旁边，不再计入
         arm.calm()
@@ -165,12 +210,11 @@ def main() -> None:
     call("/api/run", {"speed": 100})
     s = wait()
     arm.calm()
-    check(f"全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个", s["error"] is None and s["arm"]["at_look"] and len(world.on_board()) <= max(0, left - 1))
+    check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个", s["error"] is None and s["arm"]["pose"] == "look" and len(world.on_board()) <= max(0, left - 1))
 
     watcher.online = False
-    call("/api/run", {"speed": 25})
-    s = wait()
-    check("读不到关节角时不动手臂", "CAN" in (s["error"] or ""))
+    code, m = call("/api/run", {"speed": 25})
+    check("读不到关节角时不动手臂", code == 409 and "CAN" in m["message"])
     print("\n".join(s["logs"]) if bad or "-v" in sys.argv else "")
     print(f"物体 {[n for n, _, _ in items]}，用时 {time.time() - t0:.0f}s，" + (f"有 {len(bad)} 项没通过" if bad else "全部通过"))
     sys.exit(bool(bad))

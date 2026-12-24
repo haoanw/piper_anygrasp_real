@@ -23,7 +23,7 @@ from anygrasp_real.collision import FINGER_ORIGIN_Z, CollisionChecker
 from anygrasp_real.config import BenchConfig, apply
 from anygrasp_real.kinematics import TIP_Z_M, PiperKinematics
 from anygrasp_real.perception import BasketAnalysis, analyze_basket
-from anygrasp_real.robot_left import HZ, Moves, OperatorStopped
+from anygrasp_real.robot_left import HZ, STOPPED, Moves, OperatorStopped
 from anygrasp_real.segment import Outline, fit_board_plane, in_board
 
 LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
@@ -799,7 +799,7 @@ class SimArm(Moves):
     def _check_stop(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
             self.hold_here()
-            raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+            raise OperatorStopped(STOPPED)
 
     def _pose(self, q: np.ndarray) -> np.ndarray:
         return self.err @ self.cfg.T_board_left @ self.kin.fk_link6(q)

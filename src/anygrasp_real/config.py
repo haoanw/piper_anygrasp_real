@@ -14,6 +14,10 @@ from . import CONFIG_DIR
 from .lens import Lens
 
 
+EDGE_RAD = 0.014            # 目标离固件的限位至少留这么多（0.8°）
+SAG_RAD = 0.10              # 断电以后，关节会被自重压到限位外面：最多这么多（5.7°，实测 1.8°），再多就是读数不对
+
+
 def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -73,6 +77,23 @@ class ArmRig:
     @property
     def plan_upper(self) -> np.ndarray:
         return self.joint_limits[:, 1] - self.limit_margin_rad
+
+    def inside(self, q: np.ndarray) -> np.ndarray:
+        """把关节角挪回限位里面。断电折叠着的时候，关节 2、3 会被自重压到限位外面一两度；差得太多说明读数不对，抛 ValueError。"""
+        q = np.asarray(q, dtype=np.float64)
+        if q.shape != (6,) or not np.isfinite(q).all():
+            raise ValueError("左臂的读数不完整。检查左臂的电源和 CAN 线")
+        lo, hi = self.joint_limits.T
+        out = np.clip(q, lo + EDGE_RAD, hi - EDGE_RAD)
+        far = np.flatnonzero(np.abs(out - q) > SAG_RAD + EDGE_RAD)
+        if len(far):
+            raise ValueError("左臂的读数不对。" + "、".join(f"关节 {i + 1} 是 {np.degrees(q[i]):.0f}°" for i in far) + "，超出限位太多，可能是零点变了，先别动它")
+        return out
+
+    def folded(self, q: np.ndarray) -> bool:
+        """是不是断电以后折叠着趴在那里（关节 2、3 都靠着限位）。"""
+        lo, hi = self.joint_limits.T
+        return bool(q[1] < lo[1] + 0.06 and q[2] > hi[2] - 0.06)
 
     def model_to_raw(self, q_model: np.ndarray) -> np.ndarray:
         return self.signs * np.asarray(q_model, dtype=np.float64) + self.offsets

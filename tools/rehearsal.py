@@ -3,6 +3,7 @@
 用法：python tools/rehearsal.py [场景编号] [--kind flow|crowded|many|single] [--port 8799]      打开网页自己点
       python tools/rehearsal.py [场景编号] --auto 100                                         自动按 100% 的速度"全部抓走"，跑完打印结果
       python tools/rehearsal.py [场景编号] --stop 100                                         自动抓，搬运途中急停，看手臂停得怎么样，再回原位
+加 --asleep：手臂从断电趴着的姿势开始，电机没上电，关节 2、3 被自重压在限位外面 1.8°。
 """
 
 import argparse
@@ -33,6 +34,7 @@ from anygrasp_real.collision import CollisionChecker  # noqa: E402
 
 if __name__ == "__mp_main__" and "REHEARSAL_OUTLINES" in os.environ:       # 识别进程里：不占显卡，SAM 的轮廓用渲染时的真实轮廓代替
     P.sam_outlines = lambda *_, **__: K.outlines(list(np.load(os.environ["REHEARSAL_OUTLINES"])))
+ASLEEP = np.radians([-0.03, -1.83, 1.79, -3.84, 22.02, 22.09])             # 真机断电趴着时的关节角（2026-12-24 05:32 量的）
 TICK_S, CAMS, H, W, MOST = 0.02, ("cam_high", "cam_low"), 480, 640, 12
 
 
@@ -74,6 +76,8 @@ def run_arm(wire: Wire, k: int, kind: str) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _, _, world, arm, _ = _scene(k, kind)
     due, late, parent = time.monotonic(), 0.0, os.getppid()
+    arm.q = arm.q_seen = wire.order()[:6]
+    arm._sent = [arm.q.copy()] * len(arm._sent)
     while os.getppid() == parent:
         o = wire.order()
         arm._grip_target_m = float(o[6])
@@ -124,21 +128,22 @@ def run_cameras(wire: Wire, k: int, kind: str) -> None:
 class Table:
     """控制台这一边：给指令、读状态、取画面。"""
 
-    def __init__(self, k: int, kind: str) -> None:
+    def __init__(self, k: int, kind: str, asleep: bool = False) -> None:
         bench, self.items, self.world, self.arm, _ = _scene(k, kind)
         self.rig, self.base = bench.cfg.left_arm, bench.base
         cameras = {n: {a: b for a, b in c.items() if a != "lens"} if isinstance(c, dict) else c for n, c in bench.cfg.cameras.items()}       # 渲染的画面没有镜头畸变
         self.cfg = dataclasses.replace(bench.cfg, left_arm=dataclasses.replace(self.rig, channel=f"sim{os.getpid()}"), cameras=cameras)
         os.environ["REHEARSAL_OUTLINES"] = f"/dev/shm/rehearsal_{os.getpid()}.npy"
         ctx = multiprocessing.get_context("spawn")
-        self.wire, self.speed_percent = Wire(ctx), 0
-        self.wire.order(self.arm.q, 0.095)
+        self.wire, self.speed_percent, self.powered, self.goal = Wire(ctx), 0, not asleep, None
+        self.wire.order(ASLEEP if asleep else self.arm.q, 0.068 if asleep else 0.095)
         self.jobs = [ctx.Process(target=job, args=(self.wire, k, kind), daemon=True) for job in (run_arm, run_cameras)]
         for p in self.jobs:
             p.start()
         while self.wire.view("_stamp")[0] == 0.0:
             time.sleep(0.05)
         self.sent: list[tuple[float, np.ndarray]] = []              # 每次发来的关节目标
+        self.refused = 0                                            # 有几个目标超出限位
         self.track: list[np.ndarray] = []                           # 手臂实际怎么走的
         threading.Thread(target=self._watch, daemon=True).start()
 
@@ -160,8 +165,22 @@ class Table:
         return [("board", "basket", "lost")[int(a[9 + 17 * j]) - 1] for j in range(len(self.items))]
 
     def command(self, q: np.ndarray) -> None:
+        """关节目标。超出限位的，固件不理；电机没上电的时候只记着，上电以后才动。"""
+        lo, hi = self.rig.joint_limits.T
+        if np.any(q < lo - 1e-6) or np.any(q > hi + 1e-6):
+            self.refused += 1
+            return
         self.sent.append((time.monotonic(), q))
-        self.wire.order(q)
+        self.goal = q
+        if self.powered:
+            self.wire.order(q)
+
+    def power_on(self) -> bool:
+        if not self.powered:
+            self.powered = True
+            if self.goal is not None:
+                self.wire.order(self.goal)
+        return True
 
     def next_frame(self, cam: str, last_ms: float) -> tuple[float, np.ndarray, np.ndarray]:
         """这台相机的下一帧：曝光时刻（毫秒）、深度、彩色。"""
@@ -233,7 +252,7 @@ def install(table: Table) -> None:
             self.n += 1
             mdeg, um = np.round(np.degrees(rig.model_to_raw(table.q)) * 1000).astype(int), round(table.w * 1e6)
             pair = lambda i: b"".join(int(v).to_bytes(4, "big", signed=True) for v in mdeg[i : i + 2])  # noqa: E731
-            data = (bytes([1, 0, 0, 0, 0, 0, 0, 0]), pair(0), pair(2), pair(4), int(um).to_bytes(4, "big", signed=True) + bytes(4))
+            data = (bytes([int(table.powered), 0, 0, 0, 0, 0, 0, 0]), pair(0), pair(2), pair(4), int(um).to_bytes(4, "big", signed=True) + bytes(4))
             i = self.n % 5
             return NS(arbitration_id=(0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8)[i], data=data[i])
 
@@ -269,7 +288,7 @@ def install(table: Table) -> None:
             return None
 
         def get_arm_status(self):
-            return say(arm_status=0, ctrl_mode=1)
+            return say(arm_status=0, ctrl_mode=int(table.powered), teach_status=0)
 
         def get_firmware(self):
             return {"software_version": "S-V1.8-8"}
@@ -281,7 +300,7 @@ def install(table: Table) -> None:
             table.speed_percent = percent
 
         connect = disconnect = set_motion_mode = lambda self, *_: None
-        enable = lambda self: True  # noqa: E731
+        enable = lambda self: table.power_on()  # noqa: E731
 
     agx = types.ModuleType("pyAgxArm")
     agx.AgxArmFactory = NS(create_arm=lambda _cfg: Robot())
@@ -354,7 +373,7 @@ def drive(table: Table, port: int, speed: int, stop: bool) -> None:
     busy = step > 1e-6
     print(json.dumps({"seconds": round(time.time() - t0, 1), "where": table.where(), "error": s["error"], "run": s["run"], "largest_step_deg": round(float(np.degrees(step.max())), 2),
                       "command_gap_ms": {"median": round(float(np.median(gap[busy])) * 1000, 1), "99%": round(float(np.percentile(gap[busy], 99)) * 1000, 1), "max": round(float(gap[busy].max()) * 1000, 1)},
-                      "sim_late_s": round(float(table.wire.now()[8]), 3), "firmware_speed": table.speed_percent}, ensure_ascii=False), flush=True)
+                      "refused_targets": table.refused, "sim_late_s": round(float(table.wire.now()[8]), 3), "firmware_speed": table.speed_percent}, ensure_ascii=False), flush=True)
 
 
 def main() -> None:
@@ -365,8 +384,9 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--auto", type=int, default=0)
     p.add_argument("--stop", type=int, default=0)
+    p.add_argument("--asleep", action="store_true")
     args = p.parse_args()
-    table = Table(args.scene, args.kind)
+    table = Table(args.scene, args.kind, args.asleep)
     install(table)
     from anygrasp_real.web import server
 

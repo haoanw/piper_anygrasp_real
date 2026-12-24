@@ -35,12 +35,16 @@ QUIET_RAD, QUIET_S = 0.0005, 0.10            # 或者这么久几乎不动了
 APPROACH_TOL_RAD = 0.15     # 伸下去的途中落后指令这么多，说明手指撞到了东西
 PRESSED_RAD = 0.008         # 到了终点还差这么多，说明手指顶在了东西上
 BRAKE_S = 0.30              # 中途叫停时，沿着路线用这么久刹住
+WAKE_PERCENT = 15           # 从断电趴着的姿势起身时，固件的限速
 COAST = 0.6                 # 急停时手臂还落后指令一截，停在这一截的这么多处，不往回弹
 GRIP_LAG_M = 0.0015         # 合爪时读数比目标大这么多，说明手指碰到了东西（咖啡程序在这只夹爪上验证过）
 SQUEEZE_M, SQUEEZE_S = 0.005, 0.15           # 碰到以后再收这么多，把东西夹紧，等这么久
 QUICK_M = 0.006             # 合爪的第一下收到比预计宽度窄这么多
 CREEP_MPS = 0.040           # 第一下没碰到东西，再往里收时每秒收这么多
 FINGER_START_S, STALL_S = 0.30, 0.10         # 手指收到指令最晚多久开始动（真机约 0.1 秒，动起来 120~150 mm/s）；动起来以后，这么久不动就是停下了
+
+
+STOPPED = "已经停住。左臂停在原地不动，可以接着抓，也可以让它回原位"
 
 
 class RobotError(RuntimeError):
@@ -123,7 +127,7 @@ class Moves:
         """同 glide，被挡住就报错。"""
         lag = self.glide(path, speed, accel, during=during)
         if lag:
-            raise RobotError(f"{label or '移动'}的时候左臂跟不上（差 {np.degrees(lag):.0f}°），可能碰到了东西，已经停住")
+            raise RobotError(f"左臂可能碰到了东西。已经停住，看看它碰着什么，拿开以后点「左臂回原位」（{label or '移动'}的时候差了 {np.degrees(lag):.0f}°）")
 
     def settle(self, tol_rad: float = FINE_TOL_RAD, timeout_s: float = 1.2) -> float:
         """等手臂停稳：误差小于 tol_rad，或者不再动了。返回最后的误差（rad）。"""
@@ -247,7 +251,7 @@ def _lock_channel(channel: str) -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
         os.close(fd)
-        raise RobotError(f"{channel} 已被另一个抓取进程锁定（{path}）") from exc
+        raise RobotError(f"左臂正被另一个程序用着。先停掉那个程序，再点一次（{path}）") from exc
     return fd
 
 
@@ -300,7 +304,7 @@ class SafeLeftArm(Moves):
             joint_limits_rad=rig.reading_limits,
         )
 
-        def _connect(send_commands: bool):
+        def _connect():
             arm = hardware.PiperArm(
                 hardware.ArmConfig(
                     channel=rig.channel,
@@ -308,7 +312,7 @@ class SafeLeftArm(Moves):
                     interface="socketcan",
                     calibration=conversions.ArmCalibration(signs=tuple(rig.joint_signs), offsets_rad=tuple(rig.joint_offsets_rad)),
                 ),
-                send_commands=send_commands,
+                send_commands=False,             # 接管的时候才打开，见 _take_over
                 speed_percent=self.speed_percent,
                 gripper_force_n=self.grip_force_n,
                 gripper_max_mm=100.0,
@@ -317,27 +321,68 @@ class SafeLeftArm(Moves):
             return arm
 
         try:
-            self._arm = _connect(False)
+            self._arm = _connect()
             hardware._wait_for(lambda: _raw_joints(self._arm._robot), f"{rig.channel} 关节反馈", 3.0)
             time.sleep(hardware.JOINT_FRAMES_S)
             if moves:
-                self._arm.check_status()
-                q_now, w_now = self._arm.read()
-                self._grip_target_m = float(np.clip(w_now if np.isfinite(w_now) else 0.095, 0.0, 0.098))
-                disconnect = getattr(self._arm._robot, "disconnect", None)
-                if disconnect is not None:
-                    disconnect()
-                self._arm = _connect(True)
-                # 接管瞬间先保持当前夹爪开度与当前关节角，避免跳回历史目标
-                self._last_cmd = np.asarray(q_now, dtype=np.float64).copy()
-                for _ in range(5):
-                    self._tick(self._last_cmd)
                 if threading.current_thread() is threading.main_thread():
                     self._prev_sigint = signal.getsignal(signal.SIGINT)
                     signal.signal(signal.SIGINT, self._on_sigint)
+                self._take_over()
+        except (OperatorStopped, RobotError):
+            self.close()
+            raise
         except Exception as exc:
             self.close()
-            raise RobotError(f"初始化左臂 {rig.channel} 失败：{exc}") from exc
+            raise RobotError(f"左臂连不上。检查左臂的电源和 CAN 线，再点一次（{rig.channel}：{exc}）") from exc
+
+    def _take_over(self) -> None:
+        """接管手臂。先把目标定在它现在的位置，再给电机上电，它就不会往以前的目标跑。
+
+        断电趴着的时候，关节 2、3 被自重压在限位外面一两度：目标定在限位里面一点，先慢慢抬过去，到了再恢复正常速度。
+        """
+        from real_robot import hardware
+
+        arm, robot = self._arm, self._arm._robot
+        q, w = arm.read()
+        try:
+            goal = self.rig.inside(q)
+        except ValueError as exc:
+            raise RobotError(str(exc)) from exc
+        sagged = float(np.abs(goal - q).max()) > 0.002
+        self._grip_target_m = float(np.clip(w if np.isfinite(w) else 0.095, 0.0, 0.098))
+        now = robot.get_arm_status()
+        if now is not None and int(getattr(now.msg, "teach_status", 0)) == 1:
+            raise RobotError("左臂在拖动示教。按一下手臂上的示教按钮退出，再开始")
+        if self._is_stopped():
+            raise OperatorStopped("已经取消。左臂没有动")
+        arm._send_commands = True
+        robot.set_speed_percent(WAKE_PERCENT if sagged else self.speed_percent)
+        arm.command(goal, self._grip_target_m, self._safety)
+        for _ in range(15):                            # 示教刚结束时，控制器要一会儿才听我们的
+            now = robot.get_arm_status()
+            if now is None or int(now.msg.ctrl_mode) not in hardware.IGNORING_CTRL_MODES:
+                break
+            time.sleep(0.1)
+            arm.command(goal, self._grip_target_m, self._safety)
+        else:
+            raise RobotError("左臂还在示教模式，不听指令。按一下手臂上的示教按钮；还不行就扶住它，断电再上电")
+        try:
+            hardware._wait_for(lambda: True if robot.enable() else None, "左臂上电", 5.0)
+        except RuntimeError as exc:
+            raise RobotError("左臂的电机上不了电。检查左臂电源和急停，或者断电再上电") from exc
+        arm._enable_gripper()
+        self._last_cmd = goal.copy()
+        for _ in range(5):
+            self._tick(goal)
+        if sagged:
+            for _ in range(round(3.0 * HZ)):
+                self._check_stop()
+                if float(np.abs(self._tick(goal)[0] - goal).max()) < 0.01:
+                    break
+            else:
+                raise RobotError("左臂抬不起来。看看它是不是被压住了，或者断电再上电")
+            robot.set_speed_percent(self.speed_percent)
 
     def _on_sigint(self, _signum, _frame) -> None:
         self._stop_flag = True
@@ -354,7 +399,7 @@ class SafeLeftArm(Moves):
             return np.asarray(q, dtype=np.float64), float(w)
         raw = _raw_joints(self._arm._robot, 0.5)
         if raw is None:
-            raise RobotError(f"{self.rig.channel} 超过 0.5s 无新关节帧")
+            raise RobotError(f"左臂断线了。检查左臂的电源和 CAN 线（{self.rig.channel} 有 0.5 秒没有新的关节角）")
         try:
             w = float(self._arm.read()[1])
         except Exception:
@@ -379,7 +424,7 @@ class SafeLeftArm(Moves):
         prev = self._last_cmd if self._last_cmd is not None else self.read()[0]
         limited, largest = self._safety.limit_step(q_arr, prev)
         if largest > MAX_STEP_RAD + 1e-6:
-            raise RobotError(f"单步关节跳变 {largest:.3f} rad 超过安全上限 {MAX_STEP_RAD} rad，已拦截")
+            raise RobotError(f"动作太猛，已经拦下。点「左臂回原位」，再重新开始（一步 {largest:.3f} rad，上限 {MAX_STEP_RAD} rad）")
         self._arm.command(limited, self._grip_target_m, self._safety)
         self._last_cmd = limited.copy()
 
@@ -399,7 +444,7 @@ class SafeLeftArm(Moves):
     def _check_stop(self) -> None:
         if self._is_stopped():
             self.hold_here(coasting=True)
-            raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+            raise OperatorStopped(STOPPED)
 
     def close(self) -> None:
         if self._prev_sigint is not None:

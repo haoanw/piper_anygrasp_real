@@ -18,7 +18,7 @@ import numpy as np
 
 from .brain import TRIES_PER_OBJECT, Glance, Next, Stage
 from .cameras import save_snapshot
-from .collision import CollisionChecker
+from .collision import Cloud, CollisionChecker
 from .config import BenchConfig
 from .gripper_view import USUAL_M, GripperView
 from .kinematics import TIP_Z_M, PiperKinematics
@@ -26,7 +26,7 @@ from .mind import Later
 from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
-from .robot_left import OperatorStopped, RobotError, pace
+from .robot_left import STOPPED, OperatorStopped, RobotError, pace
 from .segment import SensingError
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
@@ -37,6 +37,8 @@ EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里�
 APPROACH_MPS = 0.16             # 速度 100% 时，伸下去的指尖最快这么快
 RELEASE_M, FREE_M = 0.024, 0.009       # 松手时比夹着张开这么多；张开到这么多，东西就算松开了
 STEADY_RAD = 0.01               # 离目标不到这么多（0.6°，手上约 5 mm），拍的照片就不糊，也对得上读到的关节角
+SHADED = 0.003                  # 手臂挡住了木板的这么多，就算有地方没看到
+MAY_HOLD = "夹爪里可能还夹着东西。先点「左臂回原位」，用手接住，再点「松开夹爪」"
 FULL_FRAMES, QUICK_FRAMES = 6, 2       # 认物体的照片用几帧深度取中值；只是看一眼用几帧
 
 
@@ -85,6 +87,17 @@ class Result:
     seconds: float = 0.0               # 平均几秒一个
 
 
+@dataclasses.dataclass
+class WayOut:
+    """手臂没停在原位、也没停在拍照位：从现在的地方怎么过去。"""
+
+    q: np.ndarray                      # 现在的关节角（已经挪回限位里面）
+    width_m: float
+    keep: bool                         # 手里可能夹着东西，不能松手
+    open_m: float                      # 路上手指张开多少
+    route: list[np.ndarray]            # 依次经过的关节角，最后一个是要去的地方
+
+
 class Shake:
     """松手以后，手臂离开篮子的路上合一下手指：合不拢，就是还有东西挂在上面。合得拢就张开到下一个要的宽度。"""
 
@@ -128,16 +141,17 @@ class PickPipeline:
         step: Callable[[str, str], None] = lambda key, status: None,
         publish: Callable[..., None] = lambda **info: None,
         stopped: Callable[[], bool] = lambda: False,
+        enough: Callable[[], bool] = lambda: False,
         save_photos: bool = True,
     ) -> None:
-        """snap(几帧): 从现在起拍一张，返回以后才有的照片。mind: 见 mind.py。"""
+        """snap(几帧): 从现在起拍一张，返回以后才有的照片。mind: 见 mind.py。stopped: 要不要立刻停；enough: 要不要抓完手上这个就停。"""
         self.cfg = cfg
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
         self.gripper_view = GripperView(cfg, self.kin, self.checker.camera_body)
         self.snap, self.mind, self.read_pose, self.open_arm, self.new_run_dir = snap, mind, read_pose, open_arm, new_run_dir
-        self.log, self.step, self.publish, self.stopped = log, step, publish, stopped
+        self.log, self.step, self.publish, self.stopped, self.enough = log, step, publish, stopped, enough
         self.save_photos = save_photos
         self._saver = ThreadPoolExecutor(1, thread_name_prefix="save")
         self.speed, self.accel, self.share = *pace(50), 0.5
@@ -146,7 +160,7 @@ class PickPipeline:
     # ---------------------------------------------------------------- 等结果
     def _check_stop(self) -> None:
         if self.stopped():
-            raise OperatorStopped("任务已停止")
+            raise OperatorStopped(STOPPED)
 
     def _wait(self, later: Later, arm: Arm | None = None) -> Any:
         """等一个结果；手臂连着的话，边等边让它停在原地。"""
@@ -201,10 +215,10 @@ class PickPipeline:
             time.sleep(seconds)
 
     def preview(self, *, prompt: str = "", use_sam: bool = True, picks: list[int] | None = None) -> tuple[Stage, Next]:
-        """只拍照、认物体、规划，不动手臂。"""
+        """只拍照、认物体、规划，不动手臂。抓的时候总是先转到拍照位再出发，所以从那里开始算。"""
         stage = self.see(prompt=prompt, use_sam=use_sam)
         self.step("grasp", "running")
-        nxt: Next = self._wait(self.mind.ask("next", [self.read_pose()[0]], picks))
+        nxt: Next = self._wait(self.mind.ask("next", [self.cfg.left_arm.look], picks))
         self._show(nxt, self.new_run_dir())
         self.step("grasp", "done" if nxt.plan is not None else "error")
         self.step("plan", "done" if nxt.plan is not None else "error")
@@ -231,16 +245,16 @@ class PickPipeline:
         elif self._near(here, self.cfg.left_arm.park):
             ok, why, _ = self.checker.check_segment(here, look, open_all)
             if not ok:
-                raise RobotError(f"从原位转到拍照位的路上不安全（{why}）")
+                raise RobotError(f"左臂转过去的路被挡住了。把它旁边的东西挪开，再点一次（{why}）")
             arm.fingers(open_all)
             arm.move(np.array([here, look]), self.speed, self.accel, label="转到拍照位")
         elif plan is not None:              # 停在木板上方：现找一条路提起来再转过去
             route = self.planner.way_home(here, arm.read()[1], look, plan.surroundings) or self._way_back(here, look, plan)
             if route is None:
-                raise RobotError("没抓成，也没找到安全退回去的路。请点「左臂回原位」")
+                raise RobotError("左臂退不出来了。点「左臂回原位」，它会换一条路再试")
             self._swing(arm, [here, *route], [0.02] * (len(route) - 1), open_all, 0.0, clear_at=len(route) - 1)
         else:
-            raise RobotError("左臂不在原位，请先点「左臂回原位」")
+            raise RobotError("左臂不在原位。先点「左臂回原位」")
         arm.settle()
         self.step("park", "done")
 
@@ -277,61 +291,84 @@ class PickPipeline:
             if not shake.finish():
                 return
             if not back_to_drop:
-                raise RobotError("没抓稳，但有东西挂在夹爪上。请把它拿下来，再点「左臂回原位」")
+                raise RobotError("有东西挂在夹爪上。把它拿下来，再点「左臂回原位」")
             self.log("松手以后夹爪合不拢，东西还挂在手指上，回去再放一次。")
             here = int(np.argmin(np.abs(path - arm.target()).max(1)))
             arm.move(path[here::-1], self.speed, self.accel, label="回到篮子上方")
             arm.spread(float(self.cfg.safety["gripper_open_m"]))
             arm.rest(0.2)
-        raise RobotError("东西挂在夹爪上掉不下来，左臂停在竹篮上方。请把它拿下来，再点「左臂回原位」")
+        raise RobotError("东西挂在夹爪上掉不下来。左臂停在竹篮上方，把东西拿下来，再点「左臂回原位」")
 
-    def park(self, speed_percent: int = 25) -> None:
-        """从任何地方回停靠位，急停之后也用它：先直着提起来，再转回去。
+    def park(self, speed_percent: int = 25) -> bool:
+        """从任何地方回停靠位，急停之后也用它。返回手里是不是可能还夹着东西：那样就不松手，等人接住，再叫一次才张开。"""
+        out = self._way_out(self.cfg.left_arm.park)
+        with self.open_arm(speed_percent) as arm:
+            self._go_out(arm, out, min(speed_percent, 50), "回原位")
+            if out.keep:
+                self.log("⚠️ 手里可能还夹着东西，所以没有松手。用手接住，再点「松开夹爪」。")
+            else:
+                arm.spread(float(self.cfg.safety["gripper_open_m"]))
+            arm.settle()
+        return out.keep
 
-        手停在板面附近或篮子里就先松手；停在半空、手指没全张开时可能还夹着东西，那就夹紧带回停靠位，等人接住再松。
+    def _way_out(self, goal: np.ndarray) -> WayOut:
+        """从现在的地方去 goal 怎么走。能直接转过去就直接转；离东西太近就先直着提起来，再转过去。
+
+        手停在板面附近或篮子里就先松手；停在半空、手指没全张开时可能还夹着东西，就一直夹着。
         """
         rig, open_all = self.cfg.left_arm, float(self.cfg.safety["gripper_open_m"])
-        speed, accel = pace(min(speed_percent, 50))
-        q, width = self.read_pose()
+        read, width = self.read_pose()
+        try:
+            q = rig.inside(read)
+        except ValueError as exc:
+            raise RobotError(str(exc)) from exc
+        keep = self.may_hold(q, width)
+        out = WayOut(q, width, keep, width if keep else min(open_all, width + 0.030), [goal])
+        if self._near(q, rig.park) or self._near(q, rig.look):
+            return out
+        around, real = self._surroundings(read, width)
+        cloud = Cloud(around)
+        if real and all(self.checker.check_segment(q, goal, w, step_rad=0.03, cloud=cloud)[0] for w in {width, out.open_m}):
+            return out
         T = self.kin.fk_link6(q)
         tip = T[:3, :3] @ [0.0, 0.0, TIP_Z_M] + T[:3, 3]
-        b = self.cfg.basket
-        in_basket = float(np.linalg.norm(tip[:2] - b["center_xy_m"])) < float(b["radius_m"]) and tip[2] < float(b["rim_z_m"]) + 0.03
-        at_home = self._near(q, rig.park)
-        keep = not (at_home or in_basket or self.cfg.height_above_board(tip[None])[0] < 0.04) and width < open_all - 0.008
-        opening = width if keep else min(open_all, width + 0.030)
-        if at_home or self._near(q, rig.look):
-            route = [rig.park]
-        else:
-            route = self.planner.way_home(q, opening, rig.park, self._surroundings(q, width, tip))
-            if route is None:
-                raise RobotError("没找到安全回原位的路线。请扶住左臂，用示教模式把它挪到木板上方空旷的地方，再点一次「左臂回原位」")
-        with self.open_arm(speed_percent) as arm:
-            if float(np.abs(arm.read()[0] - q).max()) > 0.05:
-                raise RobotError("左臂还在动，等它停稳再点一次")
-            if keep:
-                arm.squeeze(width)
-            else:
-                arm.spread(opening)
-            if len(route) > 1:
-                arm.move(rounded([arm.target(), *route[:-1]], 0.02), speed * 0.6, accel, label="往上提")
-            arm.move(np.array([arm.target(), route[-1]]), speed, accel, label="回原位")
-            if keep:
-                self.log("⚠️ 手里可能还夹着东西，所以没有松手。请用手接住，再点一次「左臂回原位」就会张开。")
-            else:
-                arm.spread(open_all)
-            arm.settle()
+        route = self.planner.way_home(q, out.open_m, goal, around[np.linalg.norm(around - tip, axis=1) > 0.10])
+        if route is None:
+            raise RobotError("没找到安全的路线。扶住左臂，用示教模式把它挪到木板上方空旷的地方，再点一次")
+        out.route = route
+        return out
 
-    def _surroundings(self, q: np.ndarray, width: float, tip: np.ndarray) -> np.ndarray:
-        """现在台面上的点云（left_base），去掉手臂本身，也去掉手边 10 cm 内的东西。相机用不了时用配置里竹篮的大概位置代替。"""
+    def may_hold(self, q: np.ndarray, width: float) -> bool:
+        """手停在半空、手指又没全张开：里面可能还夹着东西。在原位、趴着、在篮子里、贴着板面时不算。"""
+        rig, b = self.cfg.left_arm, self.cfg.basket
+        if width >= float(self.cfg.safety["gripper_open_m"]) - 0.008 or self._near(q, rig.park) or rig.folded(q):
+            return False
+        T = self.kin.fk_link6(q)
+        tip = T[:3, :3] @ [0.0, 0.0, TIP_Z_M] + T[:3, 3]
+        in_basket = float(np.linalg.norm(tip[:2] - b["center_xy_m"])) < float(b["radius_m"]) and tip[2] < float(b["rim_z_m"]) + 0.03
+        return not in_basket and float(self.cfg.height_above_board(tip[None])[0]) >= 0.04
+
+    def _go_out(self, arm: Arm, out: WayOut, speed_percent: float, label: str) -> None:
+        speed, accel = pace(speed_percent)
+        if float(np.abs(arm.target() - out.q).max()) > 0.05:
+            raise RobotError("左臂还在动。等它停稳再点一次")
+        if out.keep:
+            arm.squeeze(out.width_m)
+        else:
+            arm.spread(out.open_m)
+        if len(out.route) > 1:
+            arm.move(rounded([arm.target(), *out.route[:-1]], 0.02), speed * 0.6, accel, label="往上提")
+        arm.move(np.array([arm.target(), out.route[-1]]), speed, accel, label=label)
+
+    def _surroundings(self, q: np.ndarray, width: float) -> tuple[np.ndarray, bool]:
+        """(现在台面上的点云（left_base），去掉了手臂本身; 是不是拍到的)。相机用不了时，用配置里竹篮的大概位置代替。"""
         try:
-            pts = surroundings(self.cfg, self.checker, self.snap(FULL_FRAMES).result(), q, width)
+            return surroundings(self.cfg, self.checker, self.snap(FULL_FRAMES).result(), q, width), True
         except Exception as exc:
             self.log(f"拍不到照片（{exc}），按竹篮平时的位置避让。")
-            b, a = self.cfg.basket, np.linspace(0.0, 2 * np.pi, 60, endpoint=False)
-            disc = np.concatenate([np.column_stack([np.cos(a), np.sin(a)]) * r for r in np.arange(0.01, float(b["radius_m"]) + 0.02, 0.01)]) + b["center_xy_m"]
-            pts = np.column_stack([disc, np.full(len(disc), float(b["handle_z_m"]))])
-        return pts[np.linalg.norm(pts - tip, axis=1) > 0.10]
+        b, a = self.cfg.basket, np.linspace(0.0, 2 * np.pi, 60, endpoint=False)
+        disc = np.concatenate([np.column_stack([np.cos(a), np.sin(a)]) * r for r in np.arange(0.01, float(b["radius_m"]) + 0.02, 0.01)]) + b["center_xy_m"]
+        return np.column_stack([disc, np.full(len(disc), float(b["handle_z_m"]))]), False
 
     # ---------------------------------------------------------------- 抓一个
     def _pick(self, arm: Arm, nxt: Next, rest: list[int] | None, last: Got | None, run_dir: Path, final: bool) -> Got:
@@ -358,7 +395,7 @@ class PickPipeline:
         held = last.touched_m if last is not None and last.carried else None
         self._swing(arm, plan.go, plan.go_corners, plan.open_width_m, held, back_to_drop=True)
         if arm.spread(plan.open_width_m) < plan.open_width_m - 0.006 and arm.spread(plan.open_width_m, timeout_s=1.5) < plan.open_width_m - 0.006:
-            raise RobotError(f"夹爪没有张开（要 {plan.open_width_m * 1000:.0f}mm，只到 {arm.read()[1] * 1000:.0f}mm），请检查夹爪")
+            raise RobotError(f"夹爪没有张开。看看它是不是卡住了（要张到 {plan.open_width_m * 1000:.0f}mm，只到 {arm.read()[1] * 1000:.0f}mm）")
         self._mark(arm, "go")
         arm.settle()
         shift = last.glance.shift_m if last is not None and last.glance is not None else np.zeros(3)
@@ -502,16 +539,28 @@ class PickPipeline:
             raise RobotError("没有连接手臂")
         self.speed, self.accel = pace(speed_percent)
         self.share = speed_percent / 100.0
-        self.read_pose()                     # 读不到关节角就别往下走了
+        q, _ = self.read_pose()              # 读不到关节角就别往下走了
+        rig, out = self.cfg.left_arm, None
+        if not self._near(q, rig.look) and not self._near(q, rig.park):          # 断电趴着，或者上次停在了半路
+            self.step("park", "running")
+            out = self._way_out(rig.look)
+            if out.keep:
+                raise RobotError(MAY_HOLD)
         with self.open_arm(speed_percent) as arm:
+            if out is not None:
+                self.log("左臂先起身，转到旁边的拍照位。")
+                self._go_out(arm, out, min(speed_percent, 30), "转到拍照位")
             res = self._run(arm, list(picks) if picks is not None else None, prompt, use_sam, max_attempts, only_one, known)
         each = f"，平均 {res.seconds:.1f} 秒一个" if res.placed > 1 else ""
         self.log(f"结束：{res.message}。抓了 {res.attempts} 次，放进竹篮 {res.placed} 个{each}。" + "".join(f"\n  没抓：{w}" for w in res.left))
         return res
 
     def _unchanged(self, arm: Arm, known: Stage | None) -> bool:
-        """木板和网页上看着的那次识别比，有没有变过。"""
+        """木板和网页上看着的那次识别比，有没有变过。那次手臂要是挡着木板，底下有什么不知道，也得重新认。"""
         if known is None:
+            return False
+        if known.hidden > SHADED:
+            self.log("刚才手臂挡着一块木板，现在让开了，重新认一遍。")
             return False
         q, w = arm.read()
         look: Glance = self._wait(self.mind.ask("glance", self._wait(self.snap(QUICK_FRAMES), arm)["cam_high"], q, w), arm)
@@ -524,6 +573,7 @@ class PickPipeline:
         self._to_look(arm)
         stage = known if self._unchanged(arm, known) else self.see(arm, prompt=prompt, use_sam=use_sam)
         begin = arm.now()
+        wanted = stage.renumber(wanted) if wanted is not None else None
         if wanted is not None and (missing := [i for i in wanted if i not in {o["id"] for o in stage.objects}]):
             self.log(f"选的东西里有 {len(missing)} 个已经不在木板上了。")
             wanted = [i for i in wanted if i not in missing]
@@ -542,6 +592,9 @@ class PickPipeline:
             nxt: Next = self._wait(self.mind.ask("next", [arm.target()], wanted), arm)
             self.step("grasp", "done" if nxt.plan is not None or not nxt.why else "error")
             self.step("plan", "done" if nxt.plan is not None else "idle")
+            if self.enough():
+                res.message = "按你说的停下了"
+                return res
             if nxt.plan is None:
                 left = [o for o in stage.objects if o["state"] != "done" and (wanted is None or o["id"] in wanted)]
                 res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or '没有走得通的路线'}" for o in left]
@@ -555,7 +608,7 @@ class PickPipeline:
                 self.publish(now=number)
                 self.log(f"第 {res.attempts} 次，抓{nxt.text}")
                 rest = [i for i in wanted if i != number] if wanted is not None else None
-                last = self._pick(arm, nxt, rest, last, run_dir, only_one or res.attempts >= max_attempts)
+                last = self._pick(arm, nxt, rest, last, run_dir, only_one or self.enough() or res.attempts >= max_attempts)
                 self._note(run_dir, nxt, last, arm)
                 look, nxt = last.glance, last.following
                 if look is None or not look.gone:
@@ -566,9 +619,12 @@ class PickPipeline:
                     self._wait_for_hand(arm)
                 elif look is not None and not look.ok:
                     self.log(f"松手时看了一眼：{look.why}，重新认一遍。")
+                if self.enough():
+                    break
             self._to_look(arm, plan, last)
             stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried)
             res.looks += 1
+            wanted = stage.renumber(wanted) if wanted is not None else None
             if stage.back:                         # 手臂挡着没看到、只凭手指的读数算抓走了的，其实还在
                 res.placed -= len(stage.back)
                 self.log(f"⚠️ 以为抓走了的 {len(stage.back)} 个其实还在木板上。")
@@ -582,8 +638,8 @@ class PickPipeline:
             if only_one and res.placed + res.lost:
                 res.message = "已放进竹篮" if res.placed else "物体不在木板上，也没确认放进竹篮"
                 return res
-            if res.attempts >= max_attempts:
-                res.message = f"已经抓了 {max_attempts} 次，先停下"
+            if self.enough() or res.attempts >= max_attempts:
+                res.message = "按你说的，抓完手上这个就停了" if self.enough() else f"已经抓了 {max_attempts} 次，先停下"
                 return res
 
     def _settle_account(self, res: Result, stage: Stage, number: int, got: Got, plan: PlannedPickAndPlace, placed: Callable[..., None]) -> None:
@@ -607,7 +663,7 @@ class PickPipeline:
             look: Glance = self._wait(self.mind.ask("glance", self._wait(self.snap(QUICK_FRAMES), arm)["cam_high"], q, w), arm)
             if not look.hand:
                 return
-        raise RobotError("木板上方一直有东西，先停下了")
+        raise RobotError("木板上方一直有东西。拿开以后再点一次")
 
     def _note(self, run_dir: Path, nxt: Next, got: Got, arm: Arm) -> None:
         """这一次的经过，存下来以后查问题用。"""

@@ -31,9 +31,12 @@ from .segment import (
     contrast,
     distance_to_outline,
     fit_board_plane,
+    flat_marks,
     grow_to_full_height,
     hidden_continuation,
     in_board,
+    just_board,
+    LOW_M,
     polygon_mask,
     register_to_board,
     roi_polygon,
@@ -356,10 +359,12 @@ def _find_objects(
     H, W = height.shape
     z_max = float(cfg.board["z_max_m"])
     groups: list[np.ndarray] = []
+    marks: np.ndarray | None = None
     if use_sam:
         try:
             outlines = sam_outlines(v_high, cfg, blocked)
             groups = grow_to_full_height(split_objects(v_high, cfg, outlines, height, blocked), height, blocked)
+            marks = flat_marks(outlines, groups, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 
@@ -415,6 +420,8 @@ def _find_objects(
             continue
         # 轮廓高度取平滑后的 90 分位：薄物体单点噪声和厚度差不多大
         top = np.nanpercentile(height[m & ~blocked], 90)
+        if (m & ~near_arm).sum() < 40:           # 全都紧贴着手臂的一小条：看不准是什么，等手臂让开再认
+            continue
         p = p.copy()
         p[:, 2] = np.clip(p[:, 2], 0.001, None)
         if top < 0.008:
@@ -457,7 +464,7 @@ def _find_objects(
         m[uv[ok, 1], uv[ok, 0]] = 1
         m = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)), np.ones((3, 3), np.uint8)) > 0
         m &= ~blocked
-        if m.sum() < 40:
+        if (m & ~near_arm).sum() < 40 or marks is not None and hi < LOW_M and just_board(v_high, m, marks, blocked | silhouettes):
             continue
         objects.append(_make_object(cfg, p, m))
 
@@ -570,13 +577,13 @@ def perceive_scene(
     # 2. 画面是否可信
     free, depth_ok = board_visibility(v_high, cfg, blocked)
     if free < 0.55:
-        raise SensingError(f"左臂挡住了木板（只看得到 {free * 100:.0f}%）。请先点「左臂回原位」再规划。")
+        raise SensingError(f"左臂挡住了木板。点「左臂回原位」让它让开（只看得到 {free * 100:.0f}%）")
     if depth_ok < 0.60:
-        raise SensingError(f"cam_high 板面深度只有 {depth_ok * 100:.0f}% 有效（相机刚启动，或被遮挡、反光），需要重拍。")
+        raise SensingError(f"看不清木板。相机刚打开，或者被挡住、反光了，等一下会自动再看（只有 {depth_ok * 100:.0f}% 的地方量得到）")
     pts_h, uv_h = pts_h[keep_h], uv_h[keep_h]
     fit_h = fit_board_plane(pts_h, cfg)
     if fit_h is None:
-        raise SensingError("cam_high 量到的木板平面和标定对不上（板上东西太多，或相机、木板被动过）。重拍还是这样就要重新标定。")
+        raise SensingError("木板和标定对不上。板上东西太多，或者木板、相机被动过：先清掉一些东西，还不行就要重新标定")
     fits = {"cam_high": fit_h}
 
     # 3. 每台相机各自按实测板面校准高度，再融合
@@ -602,7 +609,7 @@ def perceive_scene(
     limit = float(cfg.basket["handle_z_m"]) + 0.06
     if basket.handle_max_z_m > limit:
         raise SensingError(
-            f"竹篮上方 {basket.handle_max_z_m * 100:.0f}cm 处有东西（提手平时约 25cm），可能是人手或手臂。请离开后重拍。"
+            f"竹篮上方有东西。可能是手或者手臂，拿开以后会自动再看（高 {basket.handle_max_z_m * 100:.0f}cm，提手平时约 25cm）"
         )
 
     # 5. 木板上的全部物体

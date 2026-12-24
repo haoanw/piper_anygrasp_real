@@ -7,198 +7,176 @@
 <style>
 :root{
   color-scheme:light dark;
-  --ground:light-dark(#e6e6e1,#171716); --panel:light-dark(#fff,#222220); --ink:light-dark(#161615,#f3f3ee);
-  --soft:light-dark(#62625c,#a9a9a1); --line:light-dark(#cfcfc8,#3b3b37); --press:light-dark(#efefeb,#2d2d2a);
-  --yellow:#ffdd00; --red:#d3231b; --on-ink:light-dark(#fff,#161615);
+  --panel:light-dark(#fff,#1c1c1a); --ink:light-dark(#141413,#f4f4ef); --on-ink:light-dark(#fff,#141413);
+  --soft:light-dark(#5f5f59,#a8a8a0); --line:light-dark(#d9d9d2,#3a3a36); --press:light-dark(#f1f1ec,#2a2a27);
+  --yellow:#ffd900; --red:#d5241b; --alarm:light-dark(#c01c14,#ff7a6d);
 }
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%}
-body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+body{margin:0;background:var(--panel);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}
 button,select{font:inherit;color:inherit}
-button{cursor:pointer;border:0;background:none;touch-action:manipulation}
+button{cursor:pointer;border:0;background:none;padding:0;touch-action:manipulation}
 button:disabled{cursor:default}
 :focus-visible{outline:3px solid var(--ink);outline-offset:2px}
-h1,h2,p,ol,ul{margin:0;padding:0}
-ol,ul{list-style:none}
+h1,h2,p,ol{margin:0;padding:0}
+ol{list-style:none}
 [hidden]{display:none!important}
+body{display:grid;grid-template-columns:minmax(0,1fr) clamp(348px,30vw,408px)}
 
-header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:20px;padding:12px max(24px,env(safe-area-inset-right)) 12px max(24px,env(safe-area-inset-left));background:var(--ground)}
-header h1{font-size:18px;font-weight:700;white-space:nowrap}
-#health{display:flex;flex-wrap:wrap;gap:4px 16px;flex:1;font-size:14px;color:var(--soft)}
-#health span::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:50%;background:var(--ink)}
-#health .bad{color:var(--red);font-weight:600}
-#health .bad::before{background:var(--red)}
-#stop{background:var(--red);color:#fff;font-size:18px;font-weight:700;min-height:52px;padding:0 30px;border-radius:10px;white-space:nowrap}
-#stop:hover{background:#b81c15}
-#stop:active{transform:translateY(1px)}
-#stop small{font-size:13px;font-weight:500;opacity:.8;margin-left:10px}
-
-/* 手臂在动的时候，顶上出现一条警戒带 */
-#tape{position:sticky;top:76px;z-index:4;height:10px;margin-top:-10px;opacity:0;transition:opacity .2s;background:repeating-linear-gradient(-45deg,#161615 0 14px,var(--yellow) 14px 28px)}
-.moving #tape{opacity:1}
-
-main{display:grid;grid-template-columns:minmax(0,1fr) 372px;gap:24px;max-width:1500px;margin:0 auto;padding:14px 24px 40px;align-items:start}
-
-/* 相机画面 */
-.stage{position:relative;overflow:hidden;border-radius:12px;background:#0d0d0c;aspect-ratio:4/3;width:min(100%,calc((100vh - 130px)*4/3));margin:0 auto}
-.stage .view{position:absolute;inset:0;transform-origin:0 0;transition:transform .35s ease}
-.stage img,.stage svg{position:absolute;inset:0;width:100%;height:100%;display:block}
-.stage svg{touch-action:manipulation}
+/* 左边：相机画面，占满 */
+#stage{position:relative;overflow:hidden;background:#0c0c0b;color:#fff}
+#frame{position:absolute;left:0;top:0;transform-origin:0 0}
+#frame.glide{transition:transform .3s ease,width .3s ease,height .3s ease}
+#frame img,#frame svg{position:absolute;inset:0;width:100%;height:100%;display:block}
+#frame svg{overflow:visible}
+#low{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#area{fill:none;stroke:#fff;stroke-width:2;stroke-dasharray:2 9;stroke-linecap:round;vector-effect:non-scaling-stroke;opacity:.85;filter:drop-shadow(0 0 1px #000)}
+.locked #area{opacity:.25}
 .thing{cursor:pointer}
-.thing polygon{fill:transparent;stroke:#fff;stroke-width:1.1;stroke-linejoin:round;filter:drop-shadow(0 0 1px #000)}
-.thing:hover polygon,.thing:focus-visible polygon{fill:#ffdd0040;stroke:var(--yellow)}
-.thing:focus-visible{outline:none}
-.thing.on polygon{fill:#ffdd0055;stroke:var(--yellow);stroke-width:2.2}
-.thing.cant polygon{stroke-dasharray:3 3;stroke:#d6d6cf}
-.thing.now polygon{fill:#ffdd0077;stroke:var(--yellow);stroke-width:2.8;animation:beat 1s ease-in-out infinite}
+.thing:focus{outline:none}
+.thing .hit{fill:transparent;stroke:transparent;stroke-width:12;pointer-events:all}
+.thing .edge{fill:#fff0;stroke:#fff;stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke;filter:drop-shadow(0 0 1px #000)}
+.thing:hover .edge,.thing:focus-visible .edge{fill:#ffd90038;stroke:var(--yellow)}
+.thing.on .edge{fill:#ffd90052;stroke:var(--yellow);stroke-width:4}
+.thing.cant .edge{stroke-dasharray:7 6;stroke:#e4e4dc}
+.thing.now .edge{fill:#ffd90070;stroke:var(--yellow);stroke-width:5;animation:beat 1s ease-in-out infinite}
 .thing circle{fill:var(--yellow)}
-.thing text{fill:#161615;font-weight:800;text-anchor:middle;dominant-baseline:central;pointer-events:none}
-.running .thing{cursor:default}
-@keyframes beat{50%{fill-opacity:.15}}
-.tabs{position:absolute;left:14px;bottom:14px;display:flex;border-radius:9px;overflow:hidden;background:#161615d9}
-.tabs button{color:#fff;font-size:14px;min-height:40px;padding:0 16px}
-.tabs button[aria-pressed=true]{background:#fff;color:#161615;font-weight:600}
-.lost{position:absolute;inset:0;display:none;place-items:center;padding:24px;text-align:center;color:#fff;background:#0d0d0cd9}
-.lost.show{display:grid}
+.thing text{fill:#141413;font-weight:800;text-anchor:middle;dominant-baseline:central;pointer-events:none}
+.locked .thing{cursor:default}
+.unsure .thing{opacity:.3}
+@keyframes beat{50%{fill-opacity:.1}}
+/* 左臂在动的时候，画面顶上出现警戒带 */
+#tape{position:absolute;inset:0 0 auto;height:14px;z-index:3;opacity:0;transition:opacity .2s;background:repeating-linear-gradient(-45deg,#141413 0 16px,var(--yellow) 16px 32px)}
+.moving #tape{opacity:1}
+#tabs{position:absolute;left:16px;bottom:16px;z-index:4;display:flex;border-radius:10px;overflow:hidden;background:#141413d9}
+#tabs button{color:#fff;font-size:15px;min-height:44px;padding:0 18px}
+#tabs button:hover{background:#ffffff24}
+#tabs button[aria-pressed=true]{background:#fff;color:#141413;font-weight:650}
+#tabs button:focus-visible{outline-color:var(--yellow);outline-offset:-4px}
+#say{position:absolute;left:50%;top:34px;z-index:5;width:max-content;max-width:min(88%,560px);transform:translateX(-50%);padding:12px 18px;border-radius:10px;background:#141413f0;color:#fff;font-weight:550;text-align:center}
+#dark{position:absolute;inset:0;z-index:2;display:grid;place-items:center;padding:24px;text-align:center;font-size:20px;background:#0c0c0be0}
 
-/* 右边一栏 */
-.panel{background:var(--panel);border-radius:12px;padding:26px 24px 24px;display:grid;gap:20px}
-#title{font-size:34px;line-height:1.1;font-weight:750;letter-spacing:-.01em;text-wrap:balance}
-#hint{color:var(--soft);margin-top:8px}
-#trouble{display:none;padding:12px 14px;border-radius:9px;background:var(--red);color:#fff;font-weight:500;overflow-wrap:anywhere}
-#trouble.show{display:block}
-#go{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:68px;padding:0 22px;border-radius:11px;background:var(--ink);color:var(--on-ink);font-size:21px;font-weight:700;text-align:left}
-#go b{font-size:28px;font-weight:800;color:light-dark(var(--yellow),#161615);font-variant-numeric:tabular-nums}
-#go.sure{background:var(--yellow);color:#161615}
-#go.sure b{color:#161615}
-#go:disabled,.pair button:disabled{opacity:.38}
-#go:not(:disabled):active{transform:translateY(1px)}
-.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
-.pair button{min-height:46px;border-radius:10px;border:1.5px solid var(--line);font-weight:600;font-size:15px}
-#one{grid-column:1/-1}
-.pair button:not(:disabled):hover{background:var(--press)}
+/* 细节：盖在画面上，右边的急停一直能按 */
+#more{position:absolute;inset:0;z-index:3;overflow:auto;padding:28px 28px 84px;background:var(--panel);color:var(--ink);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;align-content:start}
+#more table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
+#more td{padding:8px 0;border-bottom:1px solid var(--line)}
+#more td:last-child{text-align:right;font-weight:600}
+#more img{width:100%;border-radius:8px;display:block;margin-top:12px}
+#more select{width:100%;min-height:44px;padding:0 12px;border-radius:9px;border:1.5px solid var(--line);background:var(--panel)}
+#log{grid-column:1/-1;font:13px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--soft)}
+
+/* 右边：现在怎么样了，下一步按哪里 */
+#side{display:flex;flex-direction:column;gap:18px;padding:20px 24px 24px;height:100dvh}
+#arm{display:flex;align-items:center;gap:9px;font-size:14px;color:var(--soft)}
+#arm h1{font-size:14px;font-weight:650;color:var(--ink);margin-right:auto}
+#arm i{width:9px;height:9px;border-radius:50%;background:#1f9d55}
+#arm.bad i{background:var(--red)}
+#arm.bad span{color:var(--alarm);font-weight:600}
+#title{font-size:33px;line-height:1.15;font-weight:750;letter-spacing:-.01em;text-wrap:balance}
+#title.bad{color:var(--alarm)}
+#hint{color:var(--soft);margin-top:8px;overflow-wrap:anywhere}
+#hint button{color:var(--ink);font-weight:650;text-decoration:underline;text-underline-offset:4px;padding:2px 0}
+#go{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:72px;padding:0 22px;border-radius:12px;background:var(--ink);color:var(--on-ink);font-size:22px;font-weight:700;text-align:left}
+#go b{font-size:32px;font-weight:800;color:light-dark(var(--yellow),#141413);font-variant-numeric:tabular-nums}
+#go.sure{background:var(--yellow);color:#141413}
+#go.calm{background:none;color:var(--ink);box-shadow:inset 0 0 0 2.5px var(--ink)}
+#go:disabled{opacity:.32}
+#go:not(:disabled):active,#stop:active{transform:translateY(1px)}
+#pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+#pair button{min-height:46px;border-radius:10px;border:1.5px solid var(--line);font-weight:600;font-size:15px}
+#pair button:disabled{opacity:.38}
+#pair button:not(:disabled):hover{background:var(--press)}
 fieldset{border:0;margin:0;padding:0}
-legend{font-size:14px;color:var(--soft);padding:0;margin-bottom:8px}
-.speed{display:flex;border:1.5px solid var(--line);border-radius:10px;overflow:hidden}
-.speed label{flex:1;position:relative}
-.speed input{position:absolute;opacity:0;inset:0;width:100%;height:100%;margin:0;cursor:pointer}
-.speed span{display:grid;place-items:center;min-height:46px;font-weight:600;font-variant-numeric:tabular-nums}
-.speed label+label span{border-left:1.5px solid var(--line)}
-.speed input:checked+span{background:var(--ink);color:var(--on-ink)}
-.speed input:focus-visible+span{outline:3px solid var(--ink);outline-offset:-5px}
-#steps{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-size:14px;color:var(--soft)}
-#steps li::before{content:"";display:block;height:6px;border-radius:3px;margin-bottom:7px;background:var(--line)}
+legend{font-size:14px;color:var(--soft);padding:0;margin-bottom:7px}
+#speed{display:flex;border:1.5px solid var(--line);border-radius:10px;overflow:hidden}
+#speed label{flex:1;position:relative}
+#speed input{position:absolute;opacity:0;inset:0;width:100%;height:100%;margin:0;cursor:pointer}
+#speed span{display:grid;place-items:center;align-content:center;min-height:54px;font-weight:650;line-height:1.2}
+#speed small{font-size:13px;font-weight:450;opacity:.7;font-variant-numeric:tabular-nums}
+#speed label+label span{border-left:1.5px solid var(--line)}
+#speed input:not(:checked):hover+span{background:var(--press)}
+#speed input:checked+span{background:var(--ink);color:var(--on-ink)}
+#speed input:focus-visible+span{outline:3px solid var(--ink);outline-offset:-6px}
+#steps{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;font-size:14px;color:var(--soft)}
+#steps li::before{content:"";display:block;height:8px;border-radius:4px;margin-bottom:8px;background:var(--line)}
 #steps .done::before{background:var(--ink)}
 #steps .running{color:var(--ink);font-weight:650}
-#steps .running::before{background:var(--yellow);box-shadow:inset 0 0 0 1px #0002}
+#steps .running::before{background:var(--yellow);box-shadow:inset 0 0 0 1px #0003}
 #steps .error::before{background:var(--red)}
-.tally{display:flex;gap:28px;border-top:1.5px solid var(--line);padding-top:18px}
-.tally div{font-size:14px;color:var(--soft)}
-.tally b{display:block;font-size:32px;line-height:1.1;font-weight:750;color:var(--ink);font-variant-numeric:tabular-nums}
-.tally small{font-size:16px;font-weight:600}
+#tally{color:var(--soft);font-size:15px}
+#tally b{font-size:22px;font-weight:750;color:var(--ink);font-variant-numeric:tabular-nums;margin:0 2px}
+#news{flex:1;min-height:0;overflow:hidden;border-top:1.5px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:7px;-webkit-mask:linear-gradient(#000 calc(100% - 28px),#0000);mask:linear-gradient(#000 calc(100% - 28px),#0000)}
+#news li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;color:var(--soft);font-size:14px;line-height:1.45}
+#news li:first-child{color:var(--ink)}
+#news time{font-variant-numeric:tabular-nums;color:var(--soft);font-size:13px;line-height:20px}
+#news span{overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+#stop{flex:none;display:flex;align-items:center;justify-content:center;gap:14px;width:100%;min-height:76px;border-radius:12px;background:var(--red);color:#fff;font-size:26px;font-weight:750}
+#stop:hover{background:#b91c14}
+#stop small{font-size:14px;font-weight:500;opacity:.85}
 
-.recent{padding:22px 24px 0}
-h2{font-size:16px;font-weight:700;margin-bottom:10px}
-#news{display:grid;gap:8px}
-#news li{color:var(--soft);font-size:15px;line-height:1.4;overflow-wrap:anywhere}
-#news li:first-child{color:var(--ink);font-weight:550}
-#news time{font-size:13px;font-variant-numeric:tabular-nums;font-weight:400;color:var(--soft);margin-right:8px}
-details{grid-column:1/-1;border-top:1.5px solid var(--line);padding-top:14px}
-summary{cursor:pointer;font-weight:650;min-height:44px;display:flex;align-items:center}
-summary::before{content:"+";width:22px;font-size:20px;font-weight:500}
-[open]>summary::before{content:"−"}
-.more{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;margin-top:8px}
-.more table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
-.more td{padding:7px 0;border-bottom:1px solid var(--line)}
-.more td:last-child{text-align:right;font-weight:600}
-.more img{width:100%;border-radius:10px;display:block;margin-top:10px}
-.more select{width:100%;min-height:44px;padding:0 12px;border-radius:9px;border:1.5px solid var(--line);background:var(--panel)}
-#log{margin:18px 0 0;max-height:320px;overflow:auto;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--soft)}
-
-@media(max-width:1020px){
-  main{grid-template-columns:minmax(0,1fr);padding:10px 16px 110px;gap:16px}
-  header{padding:10px 16px}
-  #tape{top:44px;margin-top:0}
-  #stop{position:fixed;left:16px;right:16px;bottom:max(14px,env(safe-area-inset-bottom));z-index:9;min-height:64px;font-size:21px;box-shadow:0 6px 24px #0005}
+@media(max-height:680px) and (min-width:861px){#side{gap:14px;padding:16px 22px 18px}#title{font-size:29px}#go{min-height:64px}#stop{min-height:66px}}
+@media(max-width:860px){
+  html,body{height:auto}
+  body{display:block;overflow:visible}
+  #stage{height:min(92vw,62dvh)}
+  #side{height:auto;padding:18px 16px calc(116px + env(safe-area-inset-bottom))}
+  #news{flex:none;max-height:150px}
+  #stop{position:fixed;left:16px;right:16px;bottom:max(14px,env(safe-area-inset-bottom));width:auto;z-index:9;box-shadow:0 8px 28px #0006}
   #stop small{display:none}
-  .stage{width:100%}
+  #more{grid-template-columns:minmax(0,1fr);padding:18px 16px 80px}
+  #tabs{left:10px;bottom:10px}#tabs button{padding:0 13px}
 }
-@media(max-width:640px){.more{grid-template-columns:minmax(0,1fr)}#title{font-size:29px}.panel{padding:20px 18px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
-<header>
-  <h1>左臂抓取台</h1>
-  <div id="health" aria-live="polite"></div>
-  <button id="stop" type="button">急停<small>或按 Esc</small></button>
-</header>
-<div id="tape" aria-hidden="true"></div>
-
-<main>
-  <div>
-    <div class="stage" id="stage">
-      <div class="view" id="view">
-        <img id="live" src="/stream/cam_high?roi=0" alt="俯视相机的实时画面">
-        <svg id="marks" viewBox="0 0 640 480" preserveAspectRatio="none" role="group" aria-label="木板上的物体"></svg>
-      </div>
-      <img id="low" alt="侧面相机的实时画面" hidden>
-      <div class="tabs" role="group" aria-label="看哪里">
-        <button type="button" data-view="board">木板</button>
-        <button type="button" data-view="wide">全景</button>
-        <button type="button" data-view="side">侧面</button>
-      </div>
-      <div class="lost" id="lost"></div>
-    </div>
+<section id="stage" aria-label="相机画面">
+  <div id="frame">
+    <img id="live" src="/stream/cam_high?roi=0" alt="俯视相机的实时画面">
+    <svg viewBox="0 0 640 480" preserveAspectRatio="none" role="group" aria-label="木板上的东西"><polygon id="area"/><g id="marks"></g></svg>
   </div>
-
-  <aside>
-  <div class="panel">
-    <div aria-live="polite">
-      <p id="title">正在连接</p>
-      <p id="hint"></p>
-    </div>
-    <p id="trouble" role="alert"></p>
+  <img id="low" alt="侧面相机的实时画面" hidden>
+  <div id="dark" hidden></div>
+  <div id="more" hidden>
+    <table><tbody id="facts"></tbody></table>
     <div>
-      <button id="go" type="button" disabled><span id="go-text">全部抓走</span><b id="go-n"></b></button>
-      <div class="pair">
-        <button id="look" type="button">重新看一眼</button>
-        <button id="park" type="button">左臂回原位</button>
-        <button id="one" type="button" hidden>只抓一个</button>
-      </div>
+      <select id="past" aria-label="选一次抓取的示意图"></select>
+      <img id="picture" alt="选中的抓法和放进竹篮的路线" hidden>
     </div>
-    <fieldset>
-      <legend>速度</legend>
-      <div class="speed" id="speed"></div>
-    </fieldset>
-    <ol id="steps">
-      <li>看清楚</li><li>去夹住</li><li>搬过去</li><li>放进竹篮</li>
-    </ol>
-    <div class="tally">
-      <div><b id="placed">0</b>已放进竹篮</div>
-      <div id="pace" hidden><b><span id="each"></span><small> 秒</small></b>平均一个</div>
+    <p id="log" tabindex="0" aria-label="运行记录"></p>
+  </div>
+  <div id="tape" aria-hidden="true"></div>
+  <p id="say" role="status" hidden></p>
+  <div id="tabs" role="group" aria-label="看什么">
+    <button type="button" data-view="board">木板</button>
+    <button type="button" data-view="wide">全景</button>
+    <button type="button" data-view="side">侧面</button>
+    <button type="button" data-view="more">细节</button>
+  </div>
+</section>
+
+<aside id="side">
+  <div id="arm"><h1>左臂抓取台</h1><i></i><span></span></div>
+  <div aria-live="polite">
+    <p id="title">正在连接</p>
+    <p id="hint"></p>
+  </div>
+  <div>
+    <button id="go" type="button" disabled><span>全部抓走</span><b></b></button>
+    <div id="pair">
+      <button id="park" type="button">左臂回原位</button>
+      <button id="look" type="button">重新看一遍</button>
     </div>
   </div>
-  <section class="recent">
-    <h2>刚才</h2>
-    <ol id="news"></ol>
-  </section>
-  </aside>
-
-  <details>
-    <summary>细节：关节、抓法、运行记录</summary>
-    <div class="more">
-      <div>
-        <table><tbody id="facts"></tbody></table>
-        <p id="log" tabindex="0" aria-label="运行记录"></p>
-      </div>
-      <div>
-        <select id="past" aria-label="选一次抓取的示意图"></select>
-        <img id="picture" alt="选中的抓法和放进竹篮的路线" hidden>
-      </div>
-    </div>
-  </details>
-</main>
+  <fieldset id="pace">
+    <legend>速度</legend>
+    <div id="speed"></div>
+  </fieldset>
+  <ol id="steps" hidden><li>看清楚</li><li>去夹住</li><li>搬过去</li><li>放进竹篮</li></ol>
+  <p id="tally" hidden></p>
+  <ol id="news" aria-label="刚才做了什么"></ol>
+  <button id="stop" type="button">急停<small>按 Esc 也行</small></button>
+</aside>
 
 <script>
 {
@@ -206,199 +184,243 @@ const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 const svg = (tag, attrs = {}) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
 const put = (node, text) => { if (node.textContent !== text) node.textContent = text; };
-const NEAR = [0, 80, 392, 294];                       // 木板在 640×480 画面里的位置：左、上、宽、高
+const same = (node, value) => { const key = JSON.stringify(value); if (node.dataset.key === key) return true; node.dataset.key = key; return false; };
+
+const VIEWS = { board: [0, 46, 300, 340], wide: [0, 0, 640, 480] };            // 640×480 的画面里要看到的那一块：左、上、宽、高
 const STEPS = [["capture", "perceive", "grasp", "plan"], ["approach"], ["lift"], ["drop"]];
-let state = null, picks = [], look = "", speed = +(localStorage.speed || 0), sureUntil = 0, marksDrawn = "", pastDrawn = "", asked = false;
+const SPEED_NAMES = { 25: "慢", 50: "中", 75: "快", 100: "最快" };
+const POSES = { park: "左臂在原位", look: "左臂在拍照位", folded: "左臂断电趴着", away: "左臂停在半路", none: "左臂没连上" };
+const CLEAR = "人和手请离开木板和竹篮。";
+let state = null, page = 0, view = "board", scale = 1, look = "", picks = [], readError = 0, sureUntil = 0, asked = false, missed = 0, talk = 0;
+let speed = +(localStorage.speed || 50);
 
 /* ---------- 和后台说话 ---------- */
 async function send(path, body = {}) {
   try {
     const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) complain(d.message || "没有执行，请再试一次。");
-  } catch { complain("后台没有回应，请检查控制台程序还在不在。"); }
+    if (!r.ok) say(d.message || "没有执行，请再试一次。");
+  } catch { say("后台没有回应，请看看控制台程序还在不在。"); }
   poll();
 }
-function complain(text) { $("trouble").textContent = text; $("trouble").classList.add("show"); $("trouble").dataset.until = Date.now() + 6000; }
+function say(text) { $("say").textContent = text; $("say").hidden = false; clearTimeout(talk); talk = setTimeout(() => { $("say").hidden = true; }, 5000); }
 
 const stop = () => { sureUntil = 0; send("/api/stop"); };
 $("stop").onclick = stop;
 addEventListener("keydown", e => { if (e.key === "Escape") { e.preventDefault(); stop(); } });
 
 /* ---------- 画面 ---------- */
-const tabs = [...document.querySelectorAll("[data-view]")];
-function aim(which) {
-  const [x, y, w] = which === "board" ? NEAR : [0, 0, 640], side = which === "side";
-  $("view").style.transform = `scale(${640 / w}) translate(${-x / 6.4}%,${-y / 4.8}%)`;
-  $("view").hidden = side; $("low").hidden = !side;
-  if (side) $("low").src = "/stream/cam_low?&t=" + Date.now(); else $("low").removeAttribute("src");      // 不看的时候不占网络
-  for (const b of tabs) b.setAttribute("aria-pressed", b.dataset.view === which);
+function aim() {
+  const [x, y, w, h] = VIEWS[view] || VIEWS.board, W = $("stage").clientWidth, H = $("stage").clientHeight;
+  scale = Math.min(W / w, H / h);
+  const at = (start, size, all, room) => all <= room ? (room - all) / 2 : Math.min(0, Math.max(room - all, room / 2 - (start + size / 2) * scale));
+  Object.assign($("frame").style, { width: 640 * scale + "px", height: 480 * scale + "px", transform: `translate(${at(x, w, 640 * scale, W)}px,${at(y, h, 480 * scale, H)}px)` });
+  drawMarks();
 }
-for (const b of tabs) b.onclick = () => aim(b.dataset.view);
-aim("board");
-for (const id of ["live", "low"]) $(id).onerror = () => setTimeout(() => { if ($(id).getAttribute("src")) $(id).src = $(id).src.split("&t=")[0] + "&t=" + Date.now(); }, 2000);
+function show(which) {
+  view = which;
+  $("frame").classList.add("glide");
+  $("frame").hidden = which === "side"; $("low").hidden = which !== "side"; $("more").hidden = which !== "more";
+  if (which === "side") $("low").src = "/stream/cam_low?t=" + Date.now(); else $("low").removeAttribute("src");      // 不看的时候不占网络
+  for (const b of $("tabs").children) b.setAttribute("aria-pressed", b.dataset.view === which);
+  aim();
+}
+for (const b of $("tabs").children) b.onclick = () => show(b.dataset.view);
+for (const [id, url] of [["live", "/stream/cam_high?roi=0"], ["low", "/stream/cam_low?"]])
+  $(id).onerror = () => setTimeout(() => { if ($(id).getAttribute("src")) $(id).src = url + "&t=" + Date.now(); }, 2000);
 
 const things = () => state?.stage?.objects || [];
 const canPick = o => o.state !== "cant" && o.state !== "done";
 
 function toggle(o) {
   if (state.busy) return;
-  if (!canPick(o)) return complain(`这个抓不了：${o.why || "没找到能走通的抓法"}。`);
+  if (!canPick(o)) return say(`这个现在抓不了：${o.why || "没找到能走通的抓法"}。`);
   picks = picks.includes(o.id) ? picks.filter(i => i !== o.id) : [...picks, o.id];
+  readError = state.errors;
   sureUntil = 0;
   draw();
 }
 
 function drawMarks() {
-  const list = things().filter(o => o.state !== "done"), order = state.busy ? state.picks || [] : picks;
-  const key = JSON.stringify([list, order, state.busy]);
-  if (key === marksDrawn) return;
-  marksDrawn = key;
+  if (!state) return;
+  const list = things().filter(o => o.state !== "done"), order = state.busy ? state.picks || [] : picks, k = 1 / scale;
+  if (same($("marks"), [list, order, state.busy, Math.round(scale * 100)])) return;
+  const held = document.activeElement?.dataset?.id;
   $("marks").replaceChildren(...list.map(o => {
-    const n = order.indexOf(o.id) + 1, g = svg("g", { class: `thing ${o.state} ${n ? "on" : ""}`, tabindex: 0, role: "button", "aria-pressed": !!n });
-    const name = `${o.mm.map(v => Math.round(v)).join("×")} 毫米${canPick(o) ? "" : "，抓不了：" + (o.why || "")}`, t = svg("title");
+    const n = order.indexOf(o.id) + 1, g = svg("g", { class: `thing ${o.state} ${n ? "on" : ""}`, tabindex: 0, role: "button", "aria-pressed": !!n, "data-id": o.id });
+    const name = `${o.mm.map(v => Math.round(v)).join("×")} 毫米${canPick(o) ? "" : "，抓不了：" + (o.why || "")}`, t = svg("title"), points = o.outline.map(p => p.join()).join(" ");
     g.setAttribute("aria-label", name);
     t.textContent = name;
-    g.append(t, svg("polygon", { points: o.outline.map(p => p.join()).join(" ") }));
+    g.append(t, svg("polygon", { class: "hit", points }), svg("polygon", { class: "edge", points }));
     if (n) {
-      const [cx, cy] = o.at, tag = svg("text", { x: cx, y: cy, "font-size": 12 });
+      const [cx, cy] = o.at, tag = svg("text", { x: cx, y: cy, "font-size": 20 * k });
       tag.textContent = n;
-      g.append(svg("circle", { cx, cy, r: 9.5 }), tag);
+      g.append(svg("circle", { cx, cy, r: 17 * k }), tag);
     }
     g.onclick = () => toggle(o);
     g.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(o); } };
     return g;
   }));
+  if (held) $("marks").querySelector(`[data-id="${held}"]`)?.focus();
 }
 
-/* ---------- 速度 ---------- */
-function drawSpeeds() {
-  const all = state.speeds || [15, 25, 35, 50];
-  if ($("speed").dataset.all === all.join()) return;
-  $("speed").dataset.all = all.join();
-  if (!all.includes(speed)) speed = state.speeds ? 50 : 25;
-  $("speed").replaceChildren(...all.map(v => {
-    const i = el("input", { type: "radio", name: "speed", value: v, checked: v === speed });
-    i.onchange = () => { speed = v; localStorage.speed = v; sureUntil = 0; draw(); };
-    return el("label", {}, i, el("span", { textContent: v + "%" }));
-  }));
+/* ---------- 现在怎么样了，主按钮该做什么 ---------- */
+const split = text => { const i = text.indexOf("。"); return i < 0 ? [text, ""] : [text.slice(0, i), text.slice(i + 1) + (/[。）]$/.test(text) ? "" : "。")]; };
+
+function situation() {
+  const s = state, all = things(), free = all.filter(canPick), cant = all.filter(o => o.state === "cant"), n = picks.length;
+  if (s.stopping) return { title: "正在停下" };
+  if (s.busy) {
+    if (s.mode === "planning") return { title: "正在看木板", hint: "左臂不动。" };
+    if (s.mode === "parking") return { title: "左臂正在回原位", hint: CLEAR };
+    const now = Math.min((s.run.placed || 0) + 1, s.goal || 1);
+    return { title: s.goal > 1 ? `第 ${now} 个，共 ${s.goal} 个` : "正在抓", hint: s.ending ? "放好手上这个就停。" : CLEAR, act: s.ending ? "" : "finish" };
+  }
+  for (const [cam, name] of [["cam_high", "俯视相机"], ["cam_low", "侧面相机"]])
+    if (!s.cameras[cam].open) return { title: `${name}没有画面`, hint: "线松了，或者被别的程序占着。弄好以后这里会自己恢复。", bad: true };
+  if (s.trouble) return { title: s.trouble.title, hint: s.trouble.todo, bad: true };
+  if (s.held) return { title: "夹爪里还夹着东西", hint: "用手接住，再点「松开夹爪」。", act: "release" };
+  if (s.holding) return { title: s.error ? split(s.error)[0] : "夹爪里可能夹着东西", hint: "夹爪里可能夹着东西。先让左臂回原位，再松开夹爪。", act: "home" };
+  const go = free.length ? "go" : "", [title, todo] = s.error && s.errors !== readError ? split(s.error) : [];
+  const home = text => /「左臂回原位」/.test(text) && s.arm.pose !== "park" ? "home" : "";          // 说明里叫人点它，主按钮就是它
+  if (title) return { title, hint: todo, bad: !title.startsWith("已经"), act: home(todo) || go || (s.arm.pose === "away" ? "home" : ""), again: true };
+  if (s.board === "hand") return { title: "木板上方有手", hint: "拿开以后会自动重新看一遍。", unsure: true };
+  if (s.board.startsWith("blind ")) { const [t, h] = split(s.board.slice(6)); return { title: t, hint: h, bad: true, unsure: true, act: home(h) }; }
+  if (!s.stage.objects) return { title: "正在看木板", hint: "刚打开，第一次要等几秒。" };
+  const up = s.arm.pose === "folded" ? "左臂现在趴着，开始后会先慢慢起来。" : "";
+  if (n) return { title: `选了 ${n} 个`, hint: "按编号的顺序抓，别的不碰。" + up, act: go, clear: true };
+  if (free.length) return { title: `木板上有 ${free.length} 个东西`, hint: `点画面里的东西，可以只抓那几个，按你点的顺序。${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go };
+  if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}` };
+  return { title: "木板是空的", hint: `把东西放进虚线框里，手拿开以后会自动圈出来。${up}` };
 }
 
-/* ---------- 开始：点第一下问一句，再点一下手臂才动 ---------- */
+const ACTS = {
+  go: { text: now => now.again && !picks.length ? "接着抓" : picks.length ? "抓选中的" : "全部抓走", count: () => picks.length || things().filter(canPick).length, sure: true, run: () => send("/api/run", { speed, picks, look: state.stage.look }) },
+  finish: { text: () => "抓完这个就停", calm: true, run: () => send("/api/finish") },
+  home: { text: () => "左臂回原位", run: () => send("/api/park", { speed }) },
+  release: { text: () => "松开夹爪", run: () => send("/api/park", { speed }) },
+};
+
 $("go").onclick = () => {
-  if (Date.now() > sureUntil) { sureUntil = Date.now() + 5000; setTimeout(draw, 5050); return draw(); }
+  const act = ACTS[situation().act];
+  if (!act) return;
+  if (act.sure && Date.now() > sureUntil) { sureUntil = Date.now() + 5000; setTimeout(draw, 5050); return draw(); }      // 点第一下问一句，再点一下左臂才动
   sureUntil = 0;
   $("go").disabled = true;
-  if (state.stage) send("/api/run", { speed, picks, look: state.stage.look });
-  else send("/api/loop", { speed, prompt: "", use_sam: true, max_cycles: 30 });
+  act.run();
 };
 $("look").onclick = () => send("/api/plan", { prompt: "", use_sam: true });
 $("park").onclick = () => send("/api/park", { speed });
-$("one").onclick = () => { if (confirm(`左臂会以 ${speed}% 的速度抓走一个东西。周围没人了吗？`)) send("/api/execute", { speed, prompt: "", use_sam: true }); };      // 旧后台不能点选时用
 
-/* ---------- 文字 ---------- */
-function headline() {
-  const s = state, n = things().filter(canPick).length, seen = s.stage ? (s.stage.objects ? n : null) : s.scene_info?.num_objects;
-  if (s.stopping) return ["正在停下", ""];
-  if (s.busy) {
-    if (s.mode === "planning") return ["正在看木板", "手臂不动，马上就好。"];
-    if (s.mode === "parking") return ["左臂正在回原位", ""];
-    const total = s.stage ? s.goal || 0 : 0, now = (s.run?.placed || 0) + 1;
-    return [total > 1 ? `第 ${Math.min(now, total)} 个，共 ${total} 个` : "正在抓", "人和手请离开木板和竹篮。"];
-  }
-  if (s.error) return ["停下来了", "看一下下面的原因。处理好以后点「左臂回原位」。"];
-  if (!s.arm.seen) return ["左臂没有连上", "检查左臂电源和 CAN 线，连上以后这里会自己变。"];
-  if (seen === undefined || seen === null) return ["还没看过木板", "点「重新看一眼」，找出木板上的东西。"];
-  if (!seen) return ["木板上没有能抓的", "放好东西以后，点「重新看一眼」。"];
-  if (!s.stage) return [`木板上有 ${seen} 个东西`, "会一个个放进右边的竹篮。"];
-  return picks.length ? [`选了 ${picks.length} 个`, "按编号的顺序抓，其他的不碰。再点一下可以取消。"]
-                      : [`木板上有 ${n} 个东西`, "点照片里的东西来选，按点的顺序抓。不选就全部抓走。"];
+function drawSpeeds() {
+  if (same($("speed"), [state.speeds, speed])) return;
+  if (!state.speeds.includes(speed)) speed = state.speeds.includes(50) ? 50 : state.speeds[0];
+  $("speed").replaceChildren(...state.speeds.map(v => {
+    const i = el("input", { type: "radio", name: "speed", id: "speed" + v, value: v, checked: v === speed });
+    i.onchange = () => { speed = v; localStorage.speed = v; sureUntil = 0; draw(); $("speed" + v).focus(); };
+    return el("label", {}, i, el("span", {}, SPEED_NAMES[v] || "", el("small", { textContent: v + "%" })));
+  }));
 }
 
-function health() {
-  const s = state, out = [];
-  for (const [k, name] of [["cam_high", "俯视相机"], ["cam_low", "侧面相机"]]) out.push([s.cameras[k].open ? name : name + "没有画面", !s.cameras[k].open]);
-  const a = s.arm, fine = a.seen && a.arm_status === 0;
-  out.push([!a.seen ? "左臂没连上" : fine ? (a.parked ? "左臂在原位" : "左臂正常") : `左臂：${a.status_text}`, !fine]);
-  const key = JSON.stringify(out);
-  if ($("health").dataset.key !== key) { $("health").dataset.key = key; $("health").replaceChildren(...out.map(([t, bad]) => el("span", { textContent: t, className: bad ? "bad" : "" }))); }
-  put($("lost"), s.cameras.cam_high.open ? "" : `俯视相机没有画面。${s.cameras.cam_high.error || "可能被别的程序占用了。"}`);
-  $("lost").classList.toggle("show", !s.cameras.cam_high.open);
-}
-
+/* ---------- 刚才、细节 ---------- */
+const lines = () => state.logs.map(l => { const m = /^\[([\d:]+)\] ([^\n]*)/.exec(l); return m ? { t: m[1], text: m[2].replace(/^[^\p{L}\p{N}「]+/u, "") } : null; }).filter(l => l && !/统计|SAM/.test(l.text));
 function news() {
-  const lines = state.events || state.logs.filter(l => !/统计|SAM/.test(l)).map(l => { const m = /^\[([\d:]+)\] ([^]*)$/.exec(l); return m ? { t: m[1], text: m[2] } : { t: "", text: l }; });
-  const last = lines.slice(-5).reverse(), key = JSON.stringify(last);
-  if ($("news").dataset.key === key) return;
-  $("news").dataset.key = key;
-  $("news").replaceChildren(...last.map(e => el("li", {}, el("time", { textContent: e.t }), el("span", { textContent: e.text.replace(/^[^\p{L}\p{N}「]+/u, "") }))));
+  const last = lines().slice(-6).reverse();
+  if (!same($("news"), last)) $("news").replaceChildren(...last.map(e => el("li", {}, el("time", { textContent: e.t }), el("span", { textContent: e.text }))));
 }
-
-function facts() {
+function details() {
   const s = state, p = s.plan_summary, b = s.scene_info, rows = [];
   if (s.arm.joints_deg) rows.push(["关节 1 到 6", s.arm.joints_deg.map(v => v.toFixed(1) + "°").join("  ")]);
   if (s.arm.gripper_mm != null) rows.push(["手指张开", s.arm.gripper_mm.toFixed(1) + " 毫米"]);
+  if (s.arm.seen) rows.push(["左臂状态", `${s.arm.ctrl_text}，${s.arm.status_text}`]);
   if (b) rows.push(["竹篮", b.basket_found ? `篮沿高 ${b.basket_rim_cm} 厘米，提手高 ${b.basket_handle_cm} 厘米` : "没看清"]);
+  if (b?.seconds != null) rows.push(["认一遍用了", b.seconds + " 秒"]);
   if (p?.ok) rows.push(["预计成功率", Math.round(p.grasp_score * 100) + "%"], ["夹的宽度", p.grasp_width_mm + " 毫米"], ["离别的东西最近", p.min_obs_clearance_mm + " 毫米"]);
-  const key = JSON.stringify(rows);
-  if ($("facts").dataset.key !== key) { $("facts").dataset.key = key; $("facts").replaceChildren(...rows.map(r => el("tr", {}, ...r.map(t => el("td", { textContent: t }))))); }
-  const log = s.logs.join("\n");
-  if ($("log").textContent !== log) { $("log").textContent = log; $("log").scrollTop = 1e6; }
-  const past = [["最近一次", s.overview_url || ""], ...(s.history || []).map(h => [h.id.replace(/^web_\d{4}(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)(?:_\d+)?$/, "$1 月 $2 日 $3:$4:$5"), h.url])], pk = JSON.stringify(past);
-  if (pk !== pastDrawn) {
+  if (!same($("facts"), rows)) $("facts").replaceChildren(...rows.map(r => el("tr", {}, ...r.map(t => el("td", { textContent: t })))));
+  put($("log"), [...s.logs].reverse().join("\n"));
+  const past = [["最近一次", s.overview_url || ""], ...(s.history || []).map(h => [h.id.replace(/^web_\d{4}(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)(?:_\d+)?$/, "$1 月 $2 日 $3:$4:$5"), h.url])];
+  if (!same($("past"), past)) {
     const keep = $("past").selectedIndex > 0 ? $("past").value : null;
-    pastDrawn = pk;
     $("past").replaceChildren(...past.map(([t, u]) => el("option", { textContent: t, value: u })));
     if (keep) $("past").value = keep;
-    show();
+    picture();
   }
 }
-const show = () => { const u = $("past").value; $("picture").hidden = !u; if (u && $("picture").getAttribute("src") !== u) $("picture").src = u; };
-$("past").onchange = show;
+const picture = () => { const u = $("past").value; $("picture").hidden = !u; if (u && $("picture").getAttribute("src") !== u) $("picture").src = u; };
+$("past").onchange = picture;
 
 /* ---------- 每半秒刷新一次 ---------- */
 function draw() {
   if (!state) return;
-  const s = state, run = s.busy && s.mode !== "planning";
-  if (s.stage && s.stage.look !== look) { look = s.stage.look; picks = picks.filter(i => things().some(o => o.id === i && canPick(o))); }
-  document.body.classList.toggle("moving", run);
-  $("stage").classList.toggle("running", s.busy);
-  const [t, h] = headline();
-  put($("title"), t); put($("hint"), h);
-  const trouble = $("trouble");
-  if (s.error) { put(trouble, s.error); trouble.classList.add("show"); }
-  else if (Date.now() > +(trouble.dataset.until || 0)) trouble.classList.remove("show");
-  health(); drawSpeeds(); drawMarks(); news(); facts();
-  const left = things().filter(canPick).length, sure = Date.now() < sureUntil, count = picks.length || left;
-  put($("go-text"), run && s.mode !== "parking" ? "正在抓" : sure ? "周围没人？再点一下" : s.stage && picks.length ? "抓选中的" : "全部抓走");
-  put($("go-n"), sure || run ? "" : s.stage && count ? String(count) : "");
+  const s = state, moving = s.busy && s.mode !== "planning", running = moving && s.mode !== "parking";
+  if (s.stage.look !== look) {                             // 重新认过了：选过的跟着换成新的编号
+    look = s.stage.look;
+    const now = picks.map(i => things().find(o => o.id === i || o.also?.includes(i)));
+    picks = [...new Set(now.filter(o => o && canPick(o)).map(o => o.id))];
+  }
+  if (moving) { picks = picks.filter(i => !s.stage.objects || things().some(o => o.id === i && canPick(o))); readError = Math.min(readError, s.errors); }
+  const now = situation(), act = ACTS[now.act], sure = !!act?.sure && Date.now() < sureUntil;
+  document.body.classList.toggle("moving", moving);
+  $("stage").classList.toggle("locked", s.busy);
+  $("stage").classList.toggle("unsure", !!now.unsure);
+  put($("title"), now.title);
+  $("title").classList.toggle("bad", !!now.bad);
+  if (!same($("hint"), [now.hint, now.clear])) {
+    const again = el("button", { type: "button", textContent: "全不选" });
+    again.onclick = () => { picks = []; sureUntil = 0; draw(); };
+    $("hint").replaceChildren(now.hint || "", ...(now.clear ? [" ", again] : []));
+  }
+  put($("go").firstElementChild, sure ? "周围没人？再点一下" : act ? act.text(now) : running ? "抓完这个就停" : "全部抓走");
+  put($("go").lastElementChild, act?.count && !sure ? String(act.count()) : "");
   $("go").classList.toggle("sure", sure);
-  $("go").disabled = s.busy || !s.arm.seen || (!!s.stage?.objects && !left);
-  $("look").disabled = $("park").disabled = $("one").disabled = s.busy;
-  $("one").hidden = !!s.stage;
-  $("steps").hidden = !run && !s.steps.some(x => x.status === "error");
+  $("go").classList.toggle("calm", running);
+  $("go").disabled = !act;
+  $("pair").hidden = $("pace").hidden = running;
+  $("park").disabled = s.busy || !!s.trouble || ["home", "release"].includes(now.act);
+  $("look").disabled = s.busy;
+  drawSpeeds();
+  $("steps").hidden = !running;
   [...$("steps").children].forEach((li, i) => {
     const own = s.steps.filter(x => STEPS[i].includes(x.key)).map(x => x.status);
     li.className = own.includes("error") ? "error" : own.includes("running") ? "running" : own.every(x => x === "done") ? "done" : "";
   });
-  put($("placed"), String(s.cycle_count));
-  $("pace").hidden = !s.run?.seconds;
-  if (s.run?.seconds) put($("each"), s.run.seconds.toFixed(1));
+  $("tally").hidden = !s.cycle_count;
+  if (!same($("tally"), [s.cycle_count, s.run.placed, s.run.seconds]))
+    $("tally").replaceChildren("已放进竹篮", el("b", { textContent: s.cycle_count }), "个", ...(s.run.placed > 1 ? ["，平均", el("b", { textContent: s.run.seconds.toFixed(1) }), "秒一个"] : []));
+  const a = s.arm, bad = !a.seen || !!s.trouble;
+  $("arm").classList.toggle("bad", bad);
+  put($("arm").lastElementChild, moving ? "左臂在动" : bad ? s.trouble?.title || POSES.none : POSES[a.pose] || "左臂正常");
+  const lost = !s.cameras.cam_high.open;
+  $("dark").hidden = !lost || view === "side" || view === "more";
+  if (lost) put($("dark"), "等俯视相机的画面");
+  if (s.area && !same($("area"), s.area)) $("area").setAttribute("points", s.area.map(p => p.join()).join(" "));
+  drawMarks(); news(); details();
 }
 
 async function poll() {
   if (asked) return;
   asked = true;
   try {
-    state = await (await fetch("/api/state")).json();
+    const r = await fetch("/api/state", { signal: AbortSignal.timeout(4000) });
+    state = await r.json();
+    missed = 0;
+    if (page && state.page !== page && !state.busy) location.reload();          // 网页更新过了
+    page = state.page;
     draw();
-  } catch {
-    put($("title"), "连不上后台"); put($("hint"), "控制台程序可能停了，重新启动以后这里会自己恢复。");
-    $("go").disabled = true;
+  } catch (e) {
+    if (e instanceof TypeError || e.name === "TimeoutError" || !state) missed++; else console.error(e);
+    if (missed > 1) {
+      put($("title"), "连不上后台"); $("title").classList.add("bad");
+      $("hint").dataset.key = ""; put($("hint"), "控制台程序可能停了，或者网断了。恢复以后这里会自己好。");
+      $("go").disabled = $("park").disabled = $("look").disabled = true;
+    }
   } finally { asked = false; }
 }
+const resized = new ResizeObserver(() => { $("frame").classList.remove("glide"); aim(); });
+resized.observe($("stage"));
+show("board");
 poll();
-setInterval(poll, 500);
+setInterval(poll, 400);
 }
 </script>
 </body>

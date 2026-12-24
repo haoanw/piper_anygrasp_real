@@ -21,7 +21,7 @@ from .. import RUNS_DIR
 from ..brain import Stage
 from ..config import load_bench_config
 from ..mind import OtherProcess
-from ..pipeline import Arm, PickPipeline
+from ..pipeline import FULL_FRAMES, QUICK_FRAMES, SHADED, Arm, PickPipeline
 from ..robot_left import OperatorStopped, RobotError, SafeLeftArm
 from ..segment import SensingError
 from .arm_watcher import LeftArmWatcher
@@ -29,6 +29,8 @@ from .camera_stream import LiveCameras
 
 HTML_PATH = Path(__file__).with_name("index.html")
 SPEEDS = (25, 50, 75, 100)  # 网页上能选的速度（百分比）
+WATCHED_S = 10.0            # 这么久没人开着网页，就不自动看了
+PEEK_S, CALM_S = 0.4, 15.0  # 没在抓的时候多久看一眼木板；老是说变了、重新认又没变，就慢慢放宽到这么久认一遍
 
 STEPS_TEMPLATE = [
     ("capture", "双目拍照"),
@@ -45,7 +47,8 @@ STEPS_TEMPLATE = [
 class GraspController:
     """网页和抓取流程之间的一层：保证同时只跑一个任务，把进度、计划、日志交给网页。抓取本身都在 PickPipeline 里。"""
 
-    def __init__(self, *, cameras: Any = None, watcher: Any = None, open_arm: Callable[[int], ContextManager[Arm]] | None = None, mind: Any = None) -> None:
+    def __init__(self, *, cameras: Any = None, watcher: Any = None, open_arm: Callable[[int], ContextManager[Arm]] | None = None, mind: Any = None, watch: bool = True) -> None:
+        """watch: 没在抓的时候，要不要自己看着木板、有变化就重新认。"""
         self.cfg = load_bench_config()
         self.mind = mind if mind is not None else OtherProcess(self.cfg)         # 看和想在另一个进程里，一启动就开始热身
         self.cameras = cameras if cameras is not None else LiveCameras(self.cfg)
@@ -61,6 +64,14 @@ class GraspController:
         self._steps: list[dict[str, str]] = [{"key": k, "name": n, "status": "idle"} for k, n in STEPS_TEMPLATE]
         self._logs: collections.deque[str] = collections.deque(maxlen=240)
         self._last_error: str | None = None
+        self._errors = 0                                  # 出过几次错：网页据此知道是不是新的
+        self._ending = threading.Event()                  # 抓完手上这个就停
+        self._held = False                                # 回了原位，但手里可能还夹着东西
+        self._closing = threading.Event()
+        self._eye = threading.Lock()                      # 谁在用相机认木板：抓取任务，或者没事时的自动看
+        self._asked = time.monotonic()                    # 网页上次来问状态的时刻
+        self._board = ""                                  # 木板现在怎么了：空的是正常；hand 上面有手；blind 看不清，后面跟着原因
+        self._boot = f"{int(time.time())}"                # 物体的编号只在后台这次开着的时候有效
         self._stage: Stage | None = None                  # 最近一次认出来的东西
         self._look_id = ""                                # 它是哪张照片
         self._marks: dict[int, dict[str, Any]] = {}       # 从那以后，每个物体的状态变成了什么
@@ -83,10 +94,15 @@ class GraspController:
             step=self._set_step,
             publish=self._publish,
             stopped=self._stop_event.is_set,
+            enough=self._ending.is_set,
         )
-        self._log("系统已就绪。先点「重新看一眼」，找出木板上的东西。")
+        self._log("准备好了。")
+        self._watcher = threading.Thread(target=self._watch_board, name="board-watch", daemon=True)
+        if watch:
+            self._watcher.start()
 
     def close(self) -> None:
+        self._closing.set()
         self._stop_event.set()
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(3.0)
@@ -105,7 +121,7 @@ class GraspController:
         if got is not None:
             return got
         if self._mode != "planning":
-            raise RobotError("读不到左臂的关节角（CAN 没有反馈），不能动。请检查左臂电源和 CAN 连接")
+            raise RobotError("左臂没有连上。检查左臂的电源和 CAN 线，再点一次")
         self._log("警告：读不到左臂的关节角，按它停在原位来看，结果只能参考。")
         return self.cfg.left_arm.park.copy(), float(self.cfg.safety["gripper_open_m"])
 
@@ -125,7 +141,8 @@ class GraspController:
     def _publish(self, **info: Any) -> None:
         with self._lock:
             if "stage" in info:
-                self._stage, self._look_id, self._marks, self._last_plan_summary = info["stage"], info.get("run_id", ""), {}, None
+                self._stage, self._look_id, self._marks, self._last_plan_summary = info["stage"], f"{self._boot}.{info['stage'].number}", {}, None
+                self._board = ""
             if "run_id" in info:
                 self._last_run_id = info["run_id"]
             for number, text in (info.get("why") or {}).items():
@@ -170,7 +187,10 @@ class GraspController:
 
     # ---- 给网页看的状态 ----
     def state(self) -> dict[str, Any]:
-        history, shown = self._list_history(), self.overview_path()
+        history, shown, trouble, page = self._list_history(), self.overview_path(), self.watcher.trouble(), int(HTML_PATH.stat().st_mtime)
+        self._asked = time.monotonic()
+        now = self.watcher.current_q_model()
+        holding = trouble is None and now is not None and self.pipe.may_hold(*now)
         with self._lock:
             stage = self._stage
             objects = [{**o, **self._marks.get(o["id"], {})} for o in stage.objects] if stage is not None else []
@@ -182,6 +202,7 @@ class GraspController:
                 "mode": self._mode,
                 "stopping": self._stop_event.is_set() and self._busy,
                 "cameras": self.cameras.status(),
+                "area": self.cameras.board_outline(),           # 能抓的范围，画在俯视画面上
                 "arm": self.watcher.snapshot(),
                 "steps": [dict(s) for s in self._steps],
                 "stage": {"look": self._look_id, "objects": objects} if stage is not None else {"look": "", "objects": None},
@@ -195,6 +216,13 @@ class GraspController:
                 "run_id": self._last_run_id,
                 "cycle_count": self._cycle_count,
                 "error": self._last_error,
+                "errors": self._errors,
+                "trouble": trouble,             # 左臂现在为什么不能动、该怎么办；能动是 null
+                "board": self._board,
+                "ending": self._ending.is_set() and self._busy,
+                "held": self._held,             # 已经回了原位，但手里可能还夹着东西：再回一次原位就会松开
+                "holding": holding and not self._busy,          # 停在半路，手里可能夹着东西
+                "page": page,                   # 网页文件变了，开着的网页就自己刷新
                 "logs": list(self._logs)[-120:],
                 "history": history,
             }
@@ -223,7 +251,58 @@ class GraspController:
     # ---- 任务 ----
     def stop(self) -> None:
         self._stop_event.set()
-        self._log("🛑 收到急停！左臂停在当前位置。")
+        if self._busy:
+            self._log("🛑 按了急停。")
+
+    def finish(self) -> None:
+        """抓完手上这个就停。"""
+        if self._busy and self._mode == "looping" and not self._ending.is_set():
+            self._ending.set()
+            self._log("抓完手上这个就停。")
+
+    # ---- 没在抓的时候，自己看着木板 ----
+    def _watch_board(self) -> None:
+        """东西放好、手拿开以后，自动认一遍，网页上直接就能选。不动手臂。"""
+        self._changed, self._calm, self._last_pose = 0, 0.0, None
+        wait = PEEK_S
+        while not self._closing.wait(wait):
+            wait = PEEK_S
+            if self._busy or time.monotonic() - self._asked > WATCHED_S or not self._eye.acquire(blocking=False):
+                continue
+            try:
+                self._peek()
+            except SensingError as exc:
+                self._board, wait = f"blind {exc}", 1.5
+            except Exception as exc:
+                self._board, wait = f"blind {exc}", 3.0
+            finally:
+                self._eye.release()
+
+    def _peek(self) -> None:
+        now = self.watcher.current_q_model()
+        if now is None or not all(c["open"] for c in self.cameras.status().values()):
+            self._board = ""                              # 网页上另外会说左臂没连上、相机没画面
+            return
+        moved, self._last_pose = self._last_pose is None or float(np.abs(now[0] - self._last_pose).max()) > 0.004, now[0]
+        if moved:                                         # 有人正在搬手臂，等它停下
+            return
+        shown = self._stage
+        aside = shown is not None and shown.hidden > SHADED and float(np.abs(now[0] - shown.seen_from).max()) > 0.05       # 刚才挡着木板的手臂挪开了
+        if shown is not None and not aside:
+            look = self.mind.ask("glance", self.cameras.snap(QUICK_FRAMES).result()["cam_high"], *now).result()
+            if look.hand:
+                self._board, self._changed = "hand", 0
+                return
+            if look.ok:
+                self._board, self._changed, self._calm = "", 0, 0.0
+                return
+            self._changed += 1
+            if self._changed < 2 + self._calm / PEEK_S:           # 连着两眼都说变了，才重新认；刚认过又说变了，就再等等
+                return
+            self._calm = min(CALM_S, 2.0 * self._calm + 0.8)
+        stage = self.mind.ask("see", self.cameras.snap(FULL_FRAMES).result(), *now).result()
+        self._changed = 0
+        self._publish(stage=stage)
 
     def _start_job(self, mode: str, target: Callable[[], None]) -> tuple[bool, str]:
         with self._lock:
@@ -232,21 +311,24 @@ class GraspController:
             self._busy = True
             self._mode = mode
             self._last_error = None
+            self._held = False
             self._stop_event.clear()
+            self._ending.clear()
 
         def _runner() -> None:
             error = None
             try:
-                target()
+                with self._eye:                           # 自动看的那一遍没看完，就等它看完（不到两秒）
+                    target()
             except OperatorStopped as exc:
                 error = str(exc)
-                self._log(f"🛑 已安全停止：{exc}。要继续的话先点「左臂回原位」。")
+                self._log(f"🛑 {exc}。")
             except SensingError as exc:
                 error = str(exc)
-                self._log(f"⚠️ 照片不可靠：{exc}")
+                self._log(f"⚠️ {exc}。")
             except RobotError as exc:
                 error = str(exc)
-                self._log(f"⚠️ 左臂停下了：{exc}")
+                self._log(f"⚠️ {exc}。")
             except Exception as exc:
                 error = str(exc)
                 self._log(f"❌ 运行出错：{exc}")
@@ -254,6 +336,7 @@ class GraspController:
             finally:
                 with self._lock:
                     self._last_error = error
+                    self._errors += error is not None
                     self._busy = False
                     self._mode = "idle"
                     self._picks = None
@@ -284,23 +367,29 @@ class GraspController:
     def start_run(self, picks: list[int] | None, look: str, speed: int, *, prompt: str = "", use_sam: bool = True, max_attempts: int = 60, only_one: bool = False) -> tuple[bool, str]:
         """像流水线一样抓。picks: 按这个顺序只抓这几个，None 是全部抓走。look: 这些编号是哪张照片上的。"""
         with self._lock:
-            known = self._stage if self._stage is not None and look == self._look_id and not prompt else None
-        if picks and known is None:
-            return False, "木板上的东西已经重新认过了，请再选一次。"
+            known = self._stage if not prompt else None
+        if picks and (known is None or not look.startswith(self._boot + ".")):
+            return False, "后台刚重启过，请再选一次。"
+        if (bad := self.watcher.trouble()) is not None:
+            return False, f"{bad['title']}。{bad['todo']}"
 
         def job() -> None:
             self._begin()
             self._log(f"🔁 开始抓{f'选中的 {len(picks)} 个' if picks else '，一直到木板清空'}（速度 {speed}%）。")
-            self.pipe.run(picks=picks or None, prompt=prompt, use_sam=use_sam, speed_percent=speed, max_attempts=max_attempts, only_one=only_one, known=known)
+            self.pipe.run(picks=picks or None, prompt=prompt, use_sam=use_sam, speed_percent=speed, max_attempts=max_attempts, only_one=only_one,
+                          known=self._stage if known is not None else None)
 
         return self._start_job("executing" if only_one else "looping", job)
 
     def start_park(self, speed: int) -> tuple[bool, str]:
+        if (bad := self.watcher.trouble()) is not None:
+            return False, f"{bad['title']}。{bad['todo']}"
+
         def job() -> None:
             self._reset_steps()
             self._set_step("park", "running")
             self._log("左臂回原位…")
-            self.pipe.park(speed)
+            self._held = self.pipe.park(speed)
             self._set_step("park", "done")
             self._log("✅ 左臂已回到原位。")
 
@@ -314,12 +403,15 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _send_bytes(self, data: bytes, ctype: str, code: int = 200) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):          # 网页没等到就关了
+            pass
 
     def _send_json(self, obj: Any, code: int = 200) -> None:
         self._send_bytes(json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", code)
@@ -394,6 +486,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/stop":
             self.ctrl.stop()
+            self._send_json({"ok": True})
+        elif path == "/api/finish":
+            self.ctrl.finish()
             self._send_json({"ok": True})
         elif path == "/api/plan":
             ok, msg = self.ctrl.start_plan(prompt, use_sam)

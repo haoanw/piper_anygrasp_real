@@ -38,6 +38,7 @@ NEARBY_M = 0.10            # 离下一个要抓的物体这么近的东西，也
 CLOSE_M = 0.03             # 离刚抓走的物体这么近，就可能被带着动了，得看见了才算没动
 ARM_DOTS_M = 0.014         # 手臂表面的点大约隔这么远
 SOME = 0.40                # 至少看得见这么多，才判断得了动没动
+ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
 
 
@@ -53,6 +54,8 @@ class Thing:
     sure: bool = True                  # gone 是照片确认过的；False 是当时手臂挡着，只凭手指的读数
     why: str = ""                      # 抓不了的原因；空的就是能抓
     part_of: int | None = None         # 原来和这个编号看成一个，现在分开了
+    cut: bool = False                  # 拍照时手臂挨着它，可能挡住了一部分
+    also: list[int] = dataclasses.field(default_factory=list)      # 原来只露出几块，被当成了好几个：这些编号其实都是它
     grasps: Proposals | None = None
     target: ScenePerception | None = None
 
@@ -67,10 +70,17 @@ class Stage:
     """认完一张照片的结果：木板上有哪些物体。"""
 
     number: int                        # 第几次认的
-    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、part_of
+    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、part_of、also
     info: dict[str, Any]               # 给网页看的数
     fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在
     back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
+    hidden: float = 0.0                # 拍照时手臂挡住了木板的多少（0 到 1）：挡着的地方有没有东西，不知道
+    seen_from: np.ndarray | None = None      # 拍照时手臂的关节角
+
+    def renumber(self, ids: list[int]) -> list[int]:
+        """手臂挡着时被看成好几块的，换成现在的编号，顺序不变。"""
+        now = {i: o["id"] for o in self.objects for i in o["also"]}
+        return list(dict.fromkeys(now.get(i, i) for i in ids))
 
 
 @dataclasses.dataclass
@@ -210,7 +220,9 @@ class Brain:
             "basket_rim_cm": round(b.rim_z_m * 100.0, 1), "basket_handle_cm": round(b.handle_max_z_m * 100.0, 1), "basket_found": b.found,
             "basket_xy_m": [round(float(v), 3) for v in b.center_xy_m], "seconds": round(time.monotonic() - t0, 2),
         }
-        return Stage(self.number, self.listed(), info, fate, back)
+        board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
+        hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
+        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q))
 
     def listed(self) -> list[dict[str, Any]]:
         out = []
@@ -218,7 +230,7 @@ class Brain:
             outline, at = _outline(t.obj.mask_high)
             out.append({
                 "id": t.id, "name": t.name, "outline": outline, "at": at, "mm": [round(float(v) * 1000) for v in [*(t.obj.high - t.obj.low)[:2], t.obj.height_m]],
-                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "part_of": t.part_of,
+                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "part_of": t.part_of, "also": t.also,
             })
         return out
 
@@ -226,6 +238,9 @@ class Brain:
         """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的)。"""
         rgb = self.scene.views_board["cam_high"].rgb_bgr
         color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
+        edge = np.ones((2 * ARM_EDGE_PX + 1,) * 2, np.uint8)
+        arm = cv2.dilate(self.scene.robot_mask_high.astype(np.uint8), edge) > 0
+        cut = {id(o): bool((o.mask_high & arm).any()) for o in found}
         old = [t for t in self.things if not t.gone]
         last = next((t for t in old if tried is not None and t.id == tried[0]), None)
         rest, kept, back = [t for t in old if t is not last], [], []
@@ -233,7 +248,7 @@ class Brain:
         def keep(t: Thing, o: DetectedObject) -> None:
             found.remove(o)
             back.extend([t.id] if t.gone else [])
-            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, grasps=None, target=None))
+            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, target=None))
 
         def pair(things: list[Thing], fits) -> None:
             """一对一配起来，fits(物体, 新照片里的) 越小越像，None 是不可能。"""
@@ -250,6 +265,15 @@ class Brain:
         here = lambda t, o: _apart(t.obj, o) + looks(t, o) / 5000 if _apart(t.obj, o) < 0.025 and (_same_size(t.obj, o) or min(_covers(o, t.obj), _covers(t.obj, o)) > 0.6) else None        # noqa: E731
         pair(list(rest), here)
         pair([t for t in self.things if t.gone and not t.sure and t is not last], here)
+        # 上次只认出一部分（手臂挡着，或者轮廓没圈全）：大小、中心都不一样了，看原来那块现在是不是它身上的
+        shows = lambda t, o: max(_covers(o, t.obj), _covers(t.obj, o) if cut[id(o)] else 0.0)        # noqa: E731
+        enough = lambda t, o: 0.5 if t.cut or cut[id(o)] else 0.7        # noqa: E731
+        pair(list(rest), lambda t, o: 1.0 - shows(t, o) if shows(t, o) > enough(t, o) else None)
+        for t in list(rest):
+            whole = next((x for x in kept if _covers(x.obj, t.obj) > (0.5 if t.cut else 0.7)), None)
+            if whole is not None:
+                whole.also.append(t.id)
+                rest.remove(t)
         pair(list(rest), lambda t, o: _apart(t.obj, o) + looks(t, o) / 500 if _apart(t.obj, o) < 0.15 and _same_size(t.obj, o) and looks(t, o) < 60 else None)
 
         fate = "gone"
@@ -275,7 +299,7 @@ class Brain:
         for o in found:
             whole = next((t for t in old if _covers(t.obj, o) > 0.6), None)        # 原来和别的看成了一个，现在分开了
             self._ids += 1
-            kept.append(Thing(self._ids, o, color[id(o)], part_of=whole.id if whole is not None else None))
+            kept.append(Thing(self._ids, o, color[id(o)], cut=cut[id(o)], part_of=whole.id if whole is not None else None))
         for t in kept:
             if not t.obj.graspable:
                 t.why = t.obj.reason
@@ -313,7 +337,7 @@ class Brain:
                 text = f"{name}：预计成功率 {c.score * 100:.0f}%，夹宽 {c.width_m * 1000:.0f}mm，规划 {time.monotonic() - t1:.1f}s"
                 before = [x for x in todo if wanted is not None and wanted.index(x.id) < wanted.index(t.id)]
                 if before:
-                    text += f"（排在它前面的 {len(before)} 个现在被旁边的挤着，不好抓，放到后面）"
+                    text += f"（排在它前面的 {len(before)} 个现在不好抓，放到后面）"
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
                 self._coming = t.id if leaving is not None else None
@@ -429,7 +453,7 @@ class Brain:
         for t in sorted(near, key=lambda t: t is not up):
             others = np.logical_or.reduce([x.obj.mask_high for x in there if x is not t] + gone_masks + [np.zeros(view.depth_m.shape, bool)])
             look = now.look(t.obj.mask_high, others)
-            if look.seen <= SOME:
+            if look.seen <= (0.75 if t.cut and last is None else SOME):          # 手臂边上只露出一小条的，看不准
                 if t is up and last is not None and _gap(t.obj, last.obj) < CLOSE_M:
                     return Glance(False, True, "手臂挡住了下一个物体")
                 continue                             # 看不见，但离刚抓的那个远，不会被碰到

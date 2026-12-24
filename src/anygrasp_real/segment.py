@@ -376,6 +376,23 @@ def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
     return float(np.linalg.norm(np.median(lab[mask], axis=0) - np.median(lab[ring], axis=0)))
 
 
+LOW_M = 0.018              # 双目相机在凹槽、花纹旁边会测高，真机上量到过 13 毫米
+
+
+def flat_marks(outlines: list[Outline], groups: list[np.ndarray], blocked: np.ndarray) -> np.ndarray:
+    """木板上的凹槽、花纹、污渍：SAM 圈了出来，但没有算成物体的小块。"""
+    H, W = blocked.shape
+    taken = np.logical_or.reduce([blocked, *groups])
+    return np.logical_or.reduce([np.zeros((H, W), dtype=bool), *(o.mask for o in outlines if o.good and o.area < 6000 and (o.mask & taken).sum() < 0.3 * o.area)])
+
+
+def just_board(view: CameraView, m: np.ndarray, marks: np.ndarray, exclude: np.ndarray) -> bool:
+    """深度说 m 这里高一点，可是照片上除了花纹就是木板的颜色：没有东西，是深度测错了。"""
+    wide = cv2.dilate(marks.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    rest = m & ~wide
+    return bool(rest.sum() < 0.25 * m.sum() or contrast(view, rest, exclude | wide) < 7.0)
+
+
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:
     """SAM 只分出物体的一部分时（黑色物体、贴着夹爪），把与它相连、同样高的像素补进来。
 
