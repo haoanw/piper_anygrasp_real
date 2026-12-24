@@ -15,7 +15,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .collision import CollisionChecker, DistanceField
-from .config import BenchConfig, apply
+from .config import BenchConfig
 from .grasp import GraspCandidate, Proposals
 from .kinematics import PAD_Z_M, PiperKinematics
 from .perception import BasketAnalysis, DetectedObject, ScenePerception

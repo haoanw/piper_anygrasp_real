@@ -12,7 +12,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import gc
-from typing import Any
 
 import cv2
 import numpy as np

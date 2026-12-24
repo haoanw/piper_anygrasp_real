@@ -17,7 +17,9 @@ from .collision import COLLISION_DIR, FINGER_ORIGIN_Z, _read_obj, _spread
 from .config import BenchConfig
 from .kinematics import PiperKinematics
 
-PRIOR_M = 0.006            # 标定误差大概这么大；看不清的方向就按没有误差算
+PRIOR_M = np.array([0.004, 0.004, 0.003])          # 标定误差大概这么大；看不清的方向就按没有误差算
+FAT_PX = 1.0               # 照片里的轮廓会整体胀一点或缩一点（虚焦、阴影），大概这么多；每台相机当一个未知数一起估计
+WORTH = 20.0               # 轮廓点彼此不独立，一台相机最多当这么多个独立的点
 MIN_POINTS = 80            # 至少对上这么多个轮廓点才算数
 MAX_MISS_PX = 1.3          # 对好以后轮廓和边缘还差这么多，说明没对准
 MAX_SHIFT_M = np.array([0.012, 0.012, 0.007])      # 差得比这还多，就不是正常的标定误差了；高度方向更严，往下补多了会顶到木板
@@ -97,7 +99,7 @@ class GripperView:
         """views 的相机位姿要在 left_base 里。看不清时返回 None。"""
         T, shift = self.kin.fk_link6(q), np.zeros(3)
         for r in range(rounds):
-            A, b, miss, points = np.eye(3) / PRIOR_M**2, -shift / PRIOR_M**2, [], 0
+            A, b, miss, points = np.diag(1.0 / PRIOR_M**2), -shift / PRIOR_M**2, [], 0
             moved = T.copy()
             moved[:3, 3] += shift
             for view in views.values():
@@ -107,10 +109,11 @@ class GripperView:
                 w, n, d = got
                 uv = view.project(w)
                 J = np.column_stack([((view.project(w + 1e-4 * e) - uv) * n).sum(1) / 1e-4 for e in np.eye(3)])
-                weight = 1.0 / (1.0 + (d / 1.2) ** 2) * 50.0 / max(50.0, len(d))        # 轮廓点彼此不独立，一台相机最多当 50 个点
-                A += (J * weight[:, None]).T @ J
-                b += J.T @ (weight * d)
-                miss.append(float(np.median(np.abs(d))))
+                weight = min(1.0, WORTH / len(d)) / (1.0 + ((d - np.median(d)) / 1.2) ** 2)
+                Jw, m = J.T @ weight, weight.sum() + 1.0 / FAT_PX**2                    # 消掉"整体胀缩"这个未知数
+                A += (J * weight[:, None]).T @ J - np.outer(Jw, Jw) / m
+                b += J.T @ (weight * d) - Jw * (weight @ d) / m
+                miss.append(float(np.median(np.abs(d - np.median(d)))))
                 points += len(d)
             if not miss:
                 return None
