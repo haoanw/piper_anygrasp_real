@@ -112,37 +112,27 @@ def board_visibility(view: CameraView, cfg: BenchConfig, blocked: np.ndarray) ->
     return n / max(1, int(roi.sum())), float(np.isfinite(view.depth_m[free]).mean()) if n else 0.0
 
 
-def sam_board_masks(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_px: int = 11) -> list[np.ndarray]:
-    """在木板范围内均匀撒点提示 SAM，返回去重后的 (H, W) 轮廓（含物体的各个部分，已去掉手臂和木板边框）。"""
+def _sam_candidates(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[float, np.ndarray]]:
+    """对裁剪图 (h, w, 3) 里的每个提示点 (N, 2) 各要三个层次的轮廓，留下又准又稳的，返回 [(分数, (h, w) 轮廓)]。"""
     import torch
     from PIL import Image
     from transformers import SamModel, SamProcessor
 
-    H, W = view.depth_m.shape
-    base, raised = roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12)
-    hull = polygon_mask((H, W), base, raised)   # 高物体的顶部会伸出板面轮廓
-    inner = cv2.erode(polygon_mask((H, W), base).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
-    vs, us = np.nonzero(hull)
-    y0, y1, x0, x1 = max(0, vs.min() - 12), min(H, vs.max() + 13), max(0, us.min() - 12), min(W, us.max() + 13)
-    grid = [(x, y) for y in range(y0 + step_px // 2, y1, step_px) for x in range(x0 + step_px // 2, x1, step_px)
-            if hull[y, x] and not blocked[y, x]]
-    if not grid:
-        return []
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     processor = SamProcessor.from_pretrained("facebook/sam-vit-base", local_files_only=True)
+    batch = 16 if device == "cuda" else 64      # 显卡常常同时在跑训练：一次少算几个点，最多只占 3G 显存
+    if device == "cuda":
+        torch.cuda.set_per_process_memory_fraction(min(1.0, 3.2e9 / torch.cuda.get_device_properties(0).total_memory))
     model = SamModel.from_pretrained("facebook/sam-vit-base", local_files_only=True).to(device).eval()
     try:
-        crop = view.rgb[y0:y1, x0:x1]
         ch, cw = crop.shape[:2]
         enc = processor(Image.fromarray(crop), return_tensors="pt").to(device)
         rh, rw = (int(v) for v in enc["reshaped_input_sizes"][0])
-        pts = torch.tensor([[(x - x0) * rw / cw, (y - y0) * rh / ch] for x, y in grid], dtype=torch.float32, device=device)
+        pts = torch.tensor(points * [rw / cw, rh / ch], dtype=torch.float32, device=device)
         found: list[tuple[float, np.ndarray]] = []
         with torch.inference_mode():
             emb = model.get_image_embeddings(enc["pixel_values"])
-            for i in range(0, len(pts), 64):
-                p = pts[i : i + 64][None, :, None, :]
+            for i in range(0, len(pts), batch):
+                p = pts[i : i + batch][None, :, None, :]
                 out = model(
                     image_embeddings=emb,
                     input_points=p,
@@ -159,11 +149,36 @@ def sam_board_masks(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, ste
                 low = logit[keep][None, :, : -(-rh // 4), : -(-rw // 4)]
                 up = torch.nn.functional.interpolate(low, (ch, cw), mode="bilinear", align_corners=False)[0] > 0
                 found += [(float(q), m) for q, m in zip(iou[keep].cpu(), up.cpu().numpy())]
+        return found
     finally:
         del model
         gc.collect()
-        if torch.cuda.is_available():
+        if device == "cuda":
             torch.cuda.empty_cache()
+
+
+def sam_board_masks(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_px: int = 11) -> list[np.ndarray]:
+    """在木板范围内均匀撒点提示 SAM，返回去重后的 (H, W) 轮廓（含物体的各个部分，已去掉手臂和木板边框）。"""
+    import torch
+
+    H, W = view.depth_m.shape
+    base, raised = roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12)
+    hull = polygon_mask((H, W), base, raised)   # 高物体的顶部会伸出板面轮廓
+    inner = cv2.erode(polygon_mask((H, W), base).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    vs, us = np.nonzero(hull)
+    y0, y1, x0, x1 = max(0, vs.min() - 12), min(H, vs.max() + 13), max(0, us.min() - 12), min(W, us.max() + 13)
+    grid = [(x - x0, y - y0) for y in range(y0 + step_px // 2, y1, step_px) for x in range(x0 + step_px // 2, x1, step_px)
+            if hull[y, x] and not blocked[y, x]]
+    if not grid:
+        return []
+
+    crop, points = view.rgb[y0:y1, x0:x1], np.array(grid, dtype=np.float64)
+    try:
+        found = _sam_candidates(crop, points, "cuda" if torch.cuda.is_available() else "cpu")
+    except torch.cuda.OutOfMemoryError:      # 显存被训练占满了：慢一点，但结果一样
+        print("[感知] 显存不够，这次用 CPU 识别。", flush=True)
+        torch.cuda.empty_cache()
+        found = _sam_candidates(crop, points, "cpu")
 
     found.sort(key=lambda t: -t[0])
     roi_area, out_masks = int(polygon_mask((H, W), base).sum()), []
