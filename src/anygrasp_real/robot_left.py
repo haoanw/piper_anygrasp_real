@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import collections
 import fcntl
 import os
 import signal
@@ -29,10 +30,12 @@ for _p in (str(ROBOSYN_DIR), str(THIRD_PARTY_DIR)):
 HZ = 50.0
 TOP_SPEED, TOP_ACCEL = 2.2, 5.0     # 速度调到 100% 时，每个关节最快 2.2 rad/s（126°/s，固件上限 180°/s）、5 rad/s²
 MAX_STEP_RAD = 0.055        # 相邻两个控制周期的目标最多差这么多（100% 速度时是 0.044）
-TRACK_TOL_RAD, TRACK_LAG_S = 0.25, 0.17      # 实测落后指令超过 0.25 rad，或者 0.12 rad + 速度 × 0.17 秒，就当被挡住了，马上停（真机平时落后 0.10~0.15 秒）
+DELAY_S = 0.20              # 手臂总是落后指令 0.05~0.19 秒，越快越多。所以不看落后多少，看实测位置离开"最近这么久的指令走过的范围"多远：
+                            # 真机量过（2026-12-24，16 次，最快 2.2 rad/s），没碰到东西时离开不到 0.1°
+OFF_RAD = 0.07              # 走路时离开这么多（4°），就是被挡住了，马上停
 FINE_TOL_RAD = 0.003        # 停稳的判据：误差不到 0.2°
 QUIET_RAD, QUIET_S = 0.0005, 0.10            # 或者这么久几乎不动了
-APPROACH_TOL_RAD = 0.15     # 伸下去的途中落后指令这么多，说明手指撞到了东西
+APPROACH_TOL_RAD = 0.05     # 伸下去的途中离开这么多（3°），说明手指撞到了东西
 PRESSED_RAD = 0.008         # 到了终点还差这么多，说明手指顶在了东西上
 BRAKE_S = 0.30              # 中途叫停时，沿着路线用这么久刹住
 WAKE_PERCENT = 15           # 从断电趴着的姿势起身时，固件的限速
@@ -97,7 +100,7 @@ class Moves:
         return self._last_cmd.copy() if self._last_cmd is not None else self.read()[0]
 
     # ---- 手臂 ----
-    def glide(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, tol_rad: float | None = None) -> float:
+    def glide(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, tol_rad: float = OFF_RAD) -> float:
         """从现在的位置不停顿地走完 path（密集的关节路径点）。返回 0；被挡住、落后太多时停在原地，返回落后多少（rad）。
 
         during(走了几秒, 手指读数, 还剩几秒)：每个控制周期叫一次，用来在路上张合手指、提前拍照。它返回 True，就沿着路线刹停。
@@ -105,18 +108,18 @@ class Moves:
         path, here = np.asarray(path, dtype=np.float64), self.target()
         if float(np.abs(path[0] - here).max()) > 1e-4:
             path = np.vstack([here, path])
-        top = float(np.max(speed))
         motion = timed(path, speed if np.ndim(speed) == 0 or len(speed) == len(path) else np.r_[speed[0], speed], accel)
-        tol = max(TRACK_TOL_RAD, 0.12 + TRACK_LAG_S * top) if tol_rad is None else tol_rad
         t, rate, stop = 0.0, 1.0, False
+        asked = collections.deque([here] * (round(DELAY_S * HZ) + 1), maxlen=round(DELAY_S * HZ) + 1)        # 最近的指令
         while t < motion.seconds - 1e-6 and rate > 0.0:
             rate = max(0.0, rate - 1.0 / HZ / BRAKE_S) if stop else 1.0
             t = min(t + rate / HZ, motion.seconds)
             q = motion.at(t)
             q_meas, w = self._step(q)
-            lag = float(np.abs(q_meas - q).max())
+            asked.append(q)
+            lag, band = float(np.abs(q_meas - q).max()), np.array(asked)
             self.worst_lag = max(self.worst_lag, lag)
-            if lag > tol:
+            if float(np.maximum(band.min(0) - q_meas, q_meas - band.max(0)).max()) > tol_rad:
                 self.hold_here()
                 return lag
             if during is not None and during(t, w, motion.seconds - t):
