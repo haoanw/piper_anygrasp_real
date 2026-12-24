@@ -241,6 +241,23 @@ def main() -> None:
     check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个，没抓的 {len(there)} 个都说了原因",
           s["error"] is None and s["arm"]["pose"] == "look" and all(o["note"] or o["why"] for o in there) and len(world.on_board()) <= max(len(there), left - 1))
 
+    count, there = s["cycle_count"], len(world.on_board())
+    code, _ = call("/api/dry", {"speed": 100, "count": 2})
+    s = wait()
+    empty = len(world.on_board()) == there
+    T, a = items[0][2], world.adr[0]                       # 人往木板上放回一个
+    world.d.qpos[a : a + 7], world.where[0] = np.r_[T[:3, 3], C.K._quat(T[:3, :3])], "board"
+    world.d.qvel[:] = 0.0
+    C.K.mujoco.mj_forward(world.m, world.d)
+    said = [line for line in s["logs"] if "空跑 2 个" in line]
+    for _ in range(12):                                    # 空跑完，没事时自己看木板：真的东西要重新认出来
+        ctrl._peek()
+        time.sleep(0.05)
+    s = call("/api/state")[1]
+    seen = len([o for o in s["stage"]["objects"] if o["state"] != "done"])
+    check(f"空跑测速：左臂走一遍，不碰东西，不算进数目，完了放上去的东西照样认得出来（认出 {seen} 个；{said[-1][11:42] if said else '没跑完'}）",
+          code == 200 and s["error"] is None and bool(said) and s["cycle_count"] == count and empty and seen >= 1)
+
     watcher.online = False
     code, m = call("/api/run", {"speed": 25})
     check("读不到关节角时不动手臂", code == 409 and "CAN" in m["message"])

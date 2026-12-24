@@ -477,7 +477,7 @@ class Brain:
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
         """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。"""
-        if self.pretend:                       # 照样比一遍，只为了花掉一样的时间
+        if self.pretend and taken is not None:       # 照样比一遍，只为了花掉一样的时间
             look = self._compare(view, q, opening_m, taken, upcoming)
             t = next((t for t in self.things if t.id == taken and not t.gone), None)
             if t is not None:
