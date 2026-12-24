@@ -82,7 +82,7 @@ def main() -> None:
             judge.randomize(rng)
             T6 = np.eye(4)
             T6[:3, :3], T6[:3, 3] = R, tip - 0.143 * R[:, 2]
-            return judge.run(T6, opening, err=np.append(rng.normal(0, [0.0030, 0.0030, 0.0015]), rng.normal(0, np.radians(2.0))))["ok"]
+            return judge.run(T6, opening, err=K.random_error(rng))["ok"]
 
         # 几何方法的抓法：成功的拿来教方向和宽度
         R, tip = gs.sample(solid)

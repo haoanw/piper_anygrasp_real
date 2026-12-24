@@ -81,7 +81,7 @@ def main() -> None:
         for i in range(len(Rs)):
             T6 = np.eye(4)
             T6[:3, :3], T6[:3, 3] = Rs[i], ev.tip[i] - 0.143 * Rs[i][:, 2]
-            err = np.append(rng.normal(0, [0.0030, 0.0030, 0.0015]), rng.normal(0, np.radians(2.0)))
+            err = K.random_error(rng)
             judge.randomize(rng)
             r = judge.run(T6, float(ev.opening[i]), err=err)
             res.append([r["ok"], r["rise_mm"], r["held_mm"], r["pushed_mm"], r["press_n"]])

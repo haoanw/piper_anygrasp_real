@@ -26,6 +26,7 @@ from .segment import SensingError
 from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
+SURE = 0.90                     # 预计成功率到这么高就不再比较别的物体，直接抓
 AT_POSE_RAD = 0.08              # 离停靠位/拍照位这么近就算在那里
 FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
 ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么高，顶着的就是木板
@@ -285,30 +286,19 @@ class PickPipeline:
             objects = list(scene.objects)
         plan, shown = None, []
         self.step("grasp", "running")
-        for obj in [*objects, *_joined(objects)]:         # 单个都不行时，再把挨在一起的当成一个整体来抓
-            self._check_stop()
-            name = f"{obj.label} {self._size_text(obj)}"
-            before = next((t for t in tried or () if t.obj is obj or (_apart(t.obj, obj) < 0.03 and _same_size(t.obj, obj))), None)
-            if before is not None and len(before.failed) >= TRIES_PER_OBJECT:
-                why.append(f"{name}：换了 {len(before.failed)} 种抓法都没抓起来")
-                continue
-            t0 = time.monotonic()
-            target = retarget(self.cfg, scene, obj)
-            grasps = propose_grasps(self.cfg, self.kin, target, obj)
-            if not grasps.candidates:
-                why.append(f"{name}：{grasps.reason}")
-                continue
+        for obj, target, grasps, before, seconds in self._by_confidence(scene, objects, tried or [], why):
             t1 = time.monotonic()
             plan, stats = self.planner.plan(target, grasps, look.q, look.opening_m, avoid=before.failed if before else None)
             shown = grasps.candidates
+            name = f"{obj.label} {self._size_text(obj)}"
             if plan is None:
-                why.append(f"{name}：{explain_failure(stats)}")
+                why.append(f"{name}：{explain_failure(stats)}{self._cut_hint(obj)}")
                 self.log(f"{name} 没有走得通的抓法（{explain_failure(stats)}），统计 {stats}")
                 continue
             c = plan.candidate
             self.log(
                 f"抓 {name}：{len(shown)} 种抓法里选第 {plan.candidate_index + 1} 种，预计成功率 {c.score * 100:.0f}%，"
-                f"夹宽 {c.width_m * 1000:.0f}mm，离障碍最近 {plan.min_obs_clearance_mm:.0f}mm（选抓法 {t1 - t0:.1f}s，规划 {time.monotonic() - t1:.1f}s）"
+                f"夹宽 {c.width_m * 1000:.0f}mm，离障碍最近 {plan.min_obs_clearance_mm:.0f}mm（选抓法 {seconds:.1f}s，规划 {time.monotonic() - t1:.1f}s）"
             )
             scene = target
             break
@@ -321,6 +311,34 @@ class PickPipeline:
         (look.run_dir / "plan_summary.json").write_text(json.dumps(summary or {"ok": False, "why": why}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         self.publish(plan=plan, plan_summary=summary, overview=overview)
         return plan, why
+
+    @staticmethod
+    def _cut_hint(obj: DetectedObject) -> str:
+        return "。它有一部分在相机画面外，往木板中间挪一挪就好抓了" if obj.cut_off else ""
+
+    def _by_confidence(self, scene: ScenePerception, objects: list[DetectedObject], tried: list[Tried], why: list[str]):
+        """逐个给出 (物体, 场景, 抓法, 之前失败的记录, 用时)：有把握的先抓，其余按预计成功率从高到低；都不行时，再把挨在一起的当成一个整体来抓。"""
+        for group in (objects, _joined(objects)):
+            unsure = []
+            for obj in group:
+                self._check_stop()
+                name = f"{obj.label} {self._size_text(obj)}"
+                before = next((t for t in tried if t.obj is obj or (_apart(t.obj, obj) < 0.03 and _same_size(t.obj, obj))), None)
+                if before is not None and len(before.failed) >= TRIES_PER_OBJECT:
+                    why.append(f"{name}：换了 {len(before.failed)} 种抓法都没抓起来{self._cut_hint(obj)}")
+                    continue
+                t0 = time.monotonic()
+                target = retarget(self.cfg, scene, obj)
+                grasps = propose_grasps(self.cfg, self.kin, target, obj)
+                if not grasps.candidates:
+                    why.append(f"{name}：{grasps.reason}{self._cut_hint(obj)}")
+                    continue
+                item = (obj, target, grasps, before, time.monotonic() - t0)
+                if grasps.candidates[0].score >= SURE and before is None:
+                    yield item
+                else:
+                    unsure.append(item)
+            yield from sorted(unsure, key=lambda it: -it[2].candidates[0].score * (0.5 if it[3] else 1.0))
 
     # ---------------------------------------------------------------- 执行
     def execute(self, plan: PlannedPickAndPlace, speed_percent: int) -> Attempt:

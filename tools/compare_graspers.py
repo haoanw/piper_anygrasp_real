@@ -121,7 +121,7 @@ def run(part: int, n: int, out: str, budget: float) -> None:
                 judge.randomize(r)
                 T6 = np.eye(4)
                 T6[:3, :3], T6[:3, 3] = R_, tip_ - 0.143 * R_[:, 2]
-                return judge.run(T6, opening, err=np.append(r.normal(0, [0.0030, 0.0030, 0.0015]), r.normal(0, np.radians(2.0))))["ok"]
+                return judge.run(T6, opening, err=K.random_error(r))["ok"]
 
             row = {"k": k, "seed": seed, "name": name, "cut": cut, "size": np.round((o.high - o.low) * 1000).tolist(), "n_geo": len(R), "n_cgn": len(raw), "n_reach": int(reach.sum()), "t_cgn": round(t_cgn, 1)}
             done: dict[bytes, float] = {}

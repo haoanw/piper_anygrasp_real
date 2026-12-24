@@ -72,6 +72,12 @@ class DetectedObject:
         return float(self.high[2])
 
     @functools.cached_property
+    def cut_off(self) -> bool:
+        """有一部分伸出了 cam_high 的画面，形状看不全。"""
+        m = self.mask_high
+        return bool(m[0].any() or m[-1].any() or m[:, 0].any() or m[:, -1].any())
+
+    @functools.cached_property
     def points_left(self) -> np.ndarray:
         return apply(self.T_left_board, self.points)
 

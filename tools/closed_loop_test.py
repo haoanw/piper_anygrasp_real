@@ -3,7 +3,8 @@
 用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many]
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
-物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，ONLY="名字 名字 ..." 时只用这些。
+CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准差）改成 5 mm，用来看成功率对标定有多敏感。
+物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，OBJECTS=flat 时用随机的薄片和细杆，ONLY="名字 名字 ..." 时只用这些。
 """
 
 import dataclasses
@@ -27,6 +28,8 @@ from anygrasp_real.segment import SensingError  # noqa: E402
 
 
 def pick_object(rng: np.random.Generator) -> tuple[str, list | None]:
+    if os.environ.get("OBJECTS") == "flat":
+        return K.made_up_object(rng, ("flat", "rod"))
     only = os.environ.get("ONLY", "").split() or (K.NAMES if os.environ.get("OBJECTS") == "robotwin" else [])
     if only:
         name = str(rng.choice(only))
@@ -74,6 +77,7 @@ class Bench:
         if os.environ.get("LOOK") == "park":
             self.cfg = dataclasses.replace(self.cfg, left_arm=dataclasses.replace(self.cfg.left_arm, look_joint1_deg=None))
         self.seed, self.offset = int(os.environ.get("SEED", "0")), float(os.environ.get("READING_OFFSET_MM", "0")) / 1000.0
+        self.calib = float(os.environ.get("CALIB_MM", "3")) / 3.0
 
     def scene(self, k: int, many: bool):
         """返回 (物体列表, 仿真世界, 手臂, 随机数发生器, 物理参数)。"""
@@ -83,10 +87,10 @@ class Bench:
         phys = {"mu": float(rng.uniform(0.35, 0.65)), "grip_n": float(rng.uniform(4.0, 9.0)), "density": float(rng.uniform(0.6, 1.8))}
         world = K.World(cfg, [(p, T) for _, p, T in items], **phys, basket=self.basket)
         # 标定误差：同一个场景里不变，所以重试时也还在
-        yaw, err = rng.normal(0, np.radians(1.5)), np.eye(4)
+        yaw, err = rng.normal(0, np.radians(1.5)) * self.calib, np.eye(4)
         err[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
         centre = np.append(np.mean([cfg.board["x_range_m"], cfg.board["y_range_m"]], axis=1), 0.0)
-        err[:3, 3] = centre - err[:3, :3] @ centre + rng.normal(0, [0.003, 0.003, 0.002])
+        err[:3, 3] = centre - err[:3, :3] @ centre + rng.normal(0, [0.003, 0.003, 0.002]) * self.calib
         return items, world, K.SimArm(cfg, K.PiperKinematics(cfg.left_arm), world, err, self.offset), rng, phys
 
     def run(self, k: int, many: bool, arm_type=None) -> dict:

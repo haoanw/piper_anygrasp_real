@@ -38,6 +38,8 @@ OBJ_DIR = Path("/home/phl/workspace/RoboTwin/assets/objects")
 GSO_DIR = Path(__file__).resolve().parents[1] / "assets_web/gso/models"      # 谷歌扫描的 1030 件日用品，下载方法见 README
 CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
 GRIP_N = 6.0
+# 接触硬度：每 10 N 约陷进去 0.3 mm，像指尖的橡胶垫。MuJoCo 默认的软得多（陷进 2.5 mm），薄片会被挤飞，轻的东西也夹不牢
+STIFF = '<default><geom solref="0.005 1"/></default>'
 MU_FINGER, MU_BOARD = 0.5, 0.4
 
 
@@ -152,11 +154,21 @@ def _block(size, at=(0.0, 0.0, 0.0)) -> trimesh.Trimesh:
     return m
 
 
-def made_up_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
+MADE_UP = ("box", "cylinder", "prism", "ellipsoid", "frustum", "bottle", "tool", "spoon", "angle", "stone", "cup", "mug", "flat", "flat", "flat", "rod", "rod")
+
+
+def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -> tuple[str, list[trimesh.Trimesh]]:
     """程序生成的形状：模型库里没有的东西也要能抓。返回 (名字, 凸块列表)，米，z 朝上。"""
     u = lambda a, b: float(np.exp(rng.uniform(np.log(a), np.log(b))))       # noqa: E731
-    kind = str(rng.choice(["box", "cylinder", "prism", "ellipsoid", "frustum", "bottle", "tool", "spoon", "angle", "stone", "cup", "mug"]))
-    if kind == "box":
+    kind = str(rng.choice(kinds))
+    if kind == "flat":          # 卡片、硬币、尺子、垫片
+        r, t = u(0.010, 0.042), u(0.003, 0.010)
+        parts = [_block([u(0.012, 0.085), u(0.03, 0.16), t])] if rng.random() < 0.6 else [_tube(r, r, t, 0.0)]
+    elif kind == "rod":         # 笔、筷子、螺丝刀，平躺着
+        r = u(0.003, 0.009)
+        parts = [_tube(r, r, u(0.06, 0.17), 0.0, int(rng.choice([6, 16])))]
+        parts[0].apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
+    elif kind == "box":
         parts = [_block([u(0.012, 0.085), u(0.012, 0.16), u(0.008, 0.16)])]
     elif kind == "cylinder":
         r = u(0.005, 0.042)
@@ -235,6 +247,11 @@ def random_spot(rng: np.random.Generator) -> np.ndarray:
     return rng.uniform([0.20, -0.08], [0.39, 0.09])
 
 
+def random_error(rng: np.random.Generator) -> np.ndarray:
+    """一次抓取的随机误差：标定、识别和手臂加在一起，水平 3 mm、高度 2 mm、转角 2°（标准差）。"""
+    return np.append(rng.normal(0, [0.003, 0.003, 0.002]), rng.normal(0, np.radians(2.0)))
+
+
 def is_cut(mask: np.ndarray) -> bool:
     """物体的轮廓有没有碰到画面边缘，也就是有一部分在画面外。"""
     return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
@@ -282,25 +299,37 @@ def _gripper() -> tuple[dict[str, bytes], dict[str, list[str]]]:
     return _GRIP
 
 
+def _hand(mu: float, grip_n: float) -> tuple[str, str, str]:
+    """夹爪：两指联动，每指 grip_n 牛。返回 (网格, 手的零件, 联动和驱动)。"""
+    _, names = _gripper()
+    geo = lambda key: "".join(f'<geom type="mesh" mesh="{n}" mass="0.02" friction="{mu} 0.01 0.0005" condim="4" contype="2" conaffinity="1"/>' for n in names[key])  # noqa: E731
+    finger = lambda key, joint, y: f'<body name="{key}" gravcomp="1"><joint name="{joint}" type="slide" axis="0 {y} 0" range="0 0.05" limited="true" damping="20"/>{geo(key)}</body>'  # noqa: E731
+    return (
+        "".join(f'<mesh name="{n}" file="{n}.stl"/>' for v in names.values() for n in v),
+        geo("palm") + finger("fl", "jl", 1) + finger("fr", "jr", -1),
+        f'<equality><joint joint1="jl" joint2="jr" solref="0.004 1"/></equality><actuator><position name="g" joint="jl" kp="6000" dampratio="1" forcerange="-{2 * grip_n} {2 * grip_n}"/></actuator>',
+    )
+
+
+def _object_geoms(name: str, parts: list[trimesh.Trimesh], mass: float, mu: float) -> str:
+    return "".join(f'<geom type="mesh" mesh="{name}{i}" mass="{mass / len(parts):.6f}" friction="{mu} 0.01 0.0005" condim="4" group="1"/>' for i in range(len(parts)))
+
+
+OPTIONS = '<compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="20" noslip_iterations="10" integrator="implicitfast"><flag multiccd="enable"/></option>' + STIFF
+
+
 def _model(parts: list[trimesh.Trimesh], mass: float, with_gripper: bool) -> mujoco.MjModel:
-    ga, gn = _gripper()
     assets = {f"o{i}.stl": _stl(m) for i, m in enumerate(parts)}
     meshes = "".join(f'<mesh name="o{i}" file="o{i}.stl"/>' for i in range(len(parts)))
-    ogeoms = "".join(f'<geom type="mesh" mesh="o{i}" mass="{mass / len(parts):.6f}" friction="{MU_FINGER} 0.01 0.0005" condim="4" group="1"/>' for i in range(len(parts)))
-    grip = eq = act = ""
+    hand = drive = ""
     if with_gripper:
-        assets.update(ga)
-        meshes += "".join(f'<mesh name="{n}" file="{n}.stl"/>' for v in gn.values() for n in v)
-        geo = lambda key: "".join(f'<geom type="mesh" mesh="{n}" mass="0.02" friction="{MU_FINGER} 0.01 0.0005" condim="4" contype="2" conaffinity="1"/>' for n in gn[key])  # noqa: E731
-        grip = f'''<body name="hand" pos="0 0 1" gravcomp="1"><freejoint/>{geo("palm")}
-          <body name="fl" gravcomp="1"><joint name="jl" type="slide" axis="0 1 0" range="0 0.05" limited="true" damping="6"/>{geo("fl")}</body>
-          <body name="fr" gravcomp="1"><joint name="jr" type="slide" axis="0 -1 0" range="0 0.05" limited="true" damping="6"/>{geo("fr")}</body></body>'''
-        eq = '<equality><joint joint1="jl" joint2="jr" solref="0.004 1"/></equality>'
-        act = f'<actuator><position name="g" joint="jl" kp="900" dampratio="1" forcerange="-{2 * GRIP_N} {2 * GRIP_N}"/></actuator>'
-    xml = f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="20" noslip_iterations="10" integrator="implicitfast"><flag multiccd="enable"/></option>
-    <asset>{meshes}</asset><worldbody>
+        assets.update(_gripper()[0])
+        more, body, drive = _hand(MU_FINGER, GRIP_N)
+        meshes += more
+        hand = f'<body name="hand" pos="0 0 1" gravcomp="1"><freejoint/>{body}</body>'
+    xml = f'''<mujoco>{OPTIONS}<asset>{meshes}</asset><worldbody>
     <geom name="board" type="box" size="0.6 0.6 0.05" pos="0.3 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>
-    <body name="obj" pos="0.3 0 0.3"><freejoint name="oj"/>{ogeoms}</body>{grip}</worldbody>{eq}{act}
+    <body name="obj" pos="0.3 0 0.3"><freejoint name="oj"/>{_object_geoms("o", parts, mass, MU_FINGER)}</body>{hand}</worldbody>{drive}
     <size memory="60M"/></mujoco>'''
     return mujoco.MjModel.from_xml_string(xml, assets)
 
@@ -591,23 +620,15 @@ class World:
     def __init__(self, cfg: BenchConfig, items: list[tuple[list[trimesh.Trimesh], np.ndarray]], *, mu: float = MU_FINGER, grip_n: float = GRIP_N, density: float = 1.0,
                  basket: BasketAnalysis | None = None) -> None:
         self.cfg, self.parts, self.basket, n = cfg, [p for p, _ in items], basket, len(items)
-        ga, gn = _gripper()
-        assets, meshes, bodies = dict(ga), "".join(f'<mesh name="{k}" file="{k}.stl"/>' for v in gn.values() for k in v), ""
+        meshes, hand, drive = _hand(mu, grip_n)
+        assets, bodies = dict(_gripper()[0]), ""
         for j, parts in enumerate(self.parts):
-            mass = object_mass(parts) * density
             assets.update({f"o{j}_{i}.stl": _stl(p) for i, p in enumerate(parts)})
             meshes += "".join(f'<mesh name="o{j}_{i}" file="o{j}_{i}.stl"/>' for i in range(len(parts)))
-            geoms = "".join(f'<geom type="mesh" mesh="o{j}_{i}" mass="{mass / len(parts):.6f}" friction="{mu} 0.01 0.0005" condim="4"/>' for i in range(len(parts)))
-            bodies += f'<body name="obj{j}" pos="{j} 3 1"><freejoint name="oj{j}"/>{geoms}</body>'
-        geo = lambda key: "".join(f'<geom type="mesh" mesh="{k}" mass="0.02" friction="{mu} 0.01 0.0005" condim="4" contype="2" conaffinity="1"/>' for k in gn[key])  # noqa: E731
-        self.m = m = mujoco.MjModel.from_xml_string(f'''<mujoco><compiler angle="radian"/><option timestep="0.002" cone="elliptic" impratio="20" noslip_iterations="10" integrator="implicitfast"><flag multiccd="enable"/></option>
-        <asset>{meshes}</asset><worldbody>
+            bodies += f'<body name="obj{j}" pos="{j} 3 1"><freejoint name="oj{j}"/>{_object_geoms(f"o{j}_", parts, object_mass(parts) * density, mu)}</body>'
+        self.m = m = mujoco.MjModel.from_xml_string(f'''<mujoco>{OPTIONS}<asset>{meshes}</asset><worldbody>
         <geom name="board" type="box" size="4 4 0.05" pos="0 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>{bodies}{_basket_geoms(cfg, basket) if basket is not None else ""}
-        <body name="hand" pos="0 0 1" gravcomp="1"><freejoint name="hj"/>{geo("palm")}
-          <body name="fl" gravcomp="1"><joint name="jl" type="slide" axis="0 1 0" range="0 0.05" limited="true" damping="20"/>{geo("fl")}</body>
-          <body name="fr" gravcomp="1"><joint name="jr" type="slide" axis="0 -1 0" range="0 0.05" limited="true" damping="20"/>{geo("fr")}</body></body></worldbody>
-        <equality><joint joint1="jl" joint2="jr" solref="0.004 1"/></equality>
-        <actuator><position name="g" joint="jl" kp="6000" dampratio="1" forcerange="-{2 * grip_n} {2 * grip_n}"/></actuator>
+        <body name="hand" pos="0 0 1" gravcomp="1"><freejoint name="hj"/>{hand}</body></worldbody>{drive}
         <size memory="120M"/></mujoco>''', assets)
         self.d = d = mujoco.MjData(m)
         self.adr = [int(m.joint(f"oj{j}").qposadr[0]) for j in range(n)]
