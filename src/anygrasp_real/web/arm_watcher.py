@@ -51,11 +51,11 @@ class LeftArmWatcher:
             seen = (time.monotonic() - self._last_seen) < 1.0
             has_q = bool(seen and np.all(np.isfinite(self._raw_deg)))
             q_model_deg = None
-            parked = False
+            parked = at_look = False
             if has_q:
                 q_m = self.rig.raw_to_model(np.deg2rad(self._raw_deg))
                 q_model_deg = [round(float(np.rad2deg(v)), 1) for v in q_m]
-                parked = bool(np.max(np.abs(q_m - self.rig.park)) < 0.08)
+                parked, at_look = (bool(np.max(np.abs(q_m - q)) < 0.08) for q in (self.rig.park, self.rig.look))
             return {
                 "channel": self.rig.channel,
                 "seen": seen,
@@ -68,6 +68,7 @@ class LeftArmWatcher:
                 "joints_deg": q_model_deg,
                 "gripper_mm": round(float(self._gripper_mm), 1) if (seen and np.isfinite(self._gripper_mm)) else None,
                 "parked": parked,
+                "at_look": at_look,             # 停在拍照位：抓完一轮就停在这里
                 "error": self._error,
             }
 

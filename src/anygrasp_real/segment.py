@@ -150,6 +150,18 @@ def _load_sam(device: str) -> tuple:
     return _sam_loaded[device]
 
 
+def warm_up_sam() -> bool:
+    """先把模型读进来、空跑一遍，第一张照片就不用等。返回是不是在显卡上。"""
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        _sam_outlines(np.zeros((240, 320, 3), np.uint8), np.array([[160.0, 120.0]]), device)
+    except torch.cuda.OutOfMemoryError:
+        return False
+    return device == "cuda"
+
+
 def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[np.ndarray, float, bool, int]]:
     """在裁剪图 (h, w, 3) 的每个提示点 (N, 2) 上问 SAM，合并重复的答案，返回 [(轮廓, 分数, 好不好, whole)]。"""
     import torch
@@ -590,6 +602,18 @@ class SeenSpace:
         zone = in_board(p, cfg, 0.03).reshape(H, W) & (t > 0) & np.isfinite(height)
         depth = np.where(zone, t, view.depth_m)
         self.add(view, fit, np.where(blocked, np.nan, depth), margin_m)
+
+    def cleared(self, name: str, mask: np.ndarray) -> "SeenSpace":
+        """mask 里的物体拿走以后：在 name 这台相机里，那些像素看到的就是板面。"""
+        out = SeenSpace()
+        for view, fit, depth, margin in self.views:
+            if view.name == name:
+                v, u = np.nonzero(mask)
+                ray = np.column_stack([(u - view.cx) / view.fx, (v - view.cy) / view.fy, np.ones(len(u))]) @ view.T_left_cam[:3, :3].T
+                o, depth = view.T_left_cam[:3, 3], depth.copy()
+                depth[v, u] = (fit.c + fit.a * o[0] + fit.b * o[1] - o[2]) / (ray[:, 2] - fit.a * ray[:, 0] - fit.b * ray[:, 1])
+            out.views.append((view, fit, depth, margin))
+        return out
 
     def unknown(self, pts: np.ndarray) -> np.ndarray:
         free = np.zeros(len(pts), dtype=bool)

@@ -15,6 +15,7 @@ from typing import Any, Iterator
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 from .collision import CollisionChecker, Cloud, one_per_cell
 from .config import BenchConfig, apply
@@ -32,6 +33,7 @@ ROOMY_M = 0.008              # 粗筛时比最低要求还多出这么多，细�
 NEAR_TARGET_M = 0.006        # 移动到物体上方时，离物体本身最少留多少
 CORNERS_RAD = (CORNER_RAD, 0.2, 0.1, 0.05)       # 拐角从大到小试，哪个不碰东西用哪个
 PACE = (1.65, 3.75)          # 比较哪条路快时用的速度、加速度
+LEVEL_DEG = 20.0            # 搬运途中，重力方向在手里最好别转过这么多度：再多物体容易在手指间转动、滑脱
 CLEAR = 0.02                 # 手臂挡住的木板不到这么多，就算不挡相机了
 
 
@@ -82,6 +84,8 @@ class PlannedPickAndPlace:
     inside_basket: float                # 松手时物体有多少比例在篮口范围内
     clear_at: float                     # 搬运走到几成（0~1）以后，手臂不再挡着相机看木板
     hides: float                        # 停在篮子上方时，手臂挡住木板的比例
+    home_corner: float = 0.0            # 从松手的地方直接回拍照位时，在篮子上方那个拐角磨多圆
+    surroundings: np.ndarray | None = None      # 周围的东西和物体本身（left_base），中途要退回去时现找路用
 
     @property
     def pregrasp(self) -> np.ndarray:
@@ -176,6 +180,11 @@ def _turn_y(rad: np.ndarray) -> np.ndarray:
     return np.stack([c, o, s, o, i, o, -s, o, c], axis=-1).reshape(*np.shape(rad), 3, 3)
 
 
+def _turn_cost(deg: np.ndarray) -> np.ndarray:
+    """重力方向在手里转过这么多度的代价。"""
+    return np.asarray(deg) / 60.0 + np.maximum(0.0, np.asarray(deg) - LEVEL_DEG) / 20.0
+
+
 def _near_mask(xy: np.ndarray, reach_m: float, cell: float = 0.004):
     """返回一个函数：给定 (..., 2) 的点，判断离 xy 点集是否不到 reach_m（查表，比逐点求距离快得多）。"""
     lo = xy.min(0) - reach_m - cell
@@ -267,7 +276,7 @@ class PickToBasketPlanner:
 
     # ------------------------------------------------------------------ 放进篮子
     def _drop_poses(self, basket: BasketAnalysis, q_lift: np.ndarray, hull: np.ndarray) -> tuple[np.ndarray, ...] | None:
-        """在整个篮口里搜投放姿态，返回按代价从小到大排好的 (篮子上方的关节角, 松手的关节角, 物体在篮口里的比例, 松手时 TCP 的位置, 代价)。
+        """在整个篮口里搜投放姿态，返回按代价从小到大排好的 (篮子上方的关节角, 松手的关节角, 物体在篮口里的比例, 松手时 TCP 的位置, 代价, 其中歪了多少度的代价)。
 
         hull: 夹着的物体（link6 坐标系）。首选保持抓取时的姿态、只绕竖直方向转过去：重力方向在手里不变，物体不容易转动、滑脱。
         手腕够不到时让夹爪往外斜一些；再不行才用手腕相机朝上、斜着伸进篮子的姿态。
@@ -290,7 +299,8 @@ class PickToBasketPlanner:
         R = np.concatenate([kept.reshape(S, -1, 3, 3), up.reshape(S, -1, 3, 3)], axis=1)
         n_kept = len(yaw) * len(lean)
         swing = np.degrees(np.arccos(np.clip(np.einsum("sko,o->sk", R[:, :, 2], R0[2]), -1.0, 1.0)))        # 重力方向在手里转过的角度
-        cost = swing / 60.0 + np.where(np.arange(R.shape[1]) >= n_kept, 0.1, 0.0)
+        turn = _turn_cost(swing)
+        cost = turn + np.where(np.arange(R.shape[1]) >= n_kept, 0.1, 0.0)
 
         body = np.einsum("skij,mj->skmi", R, hull - com)
         xy = body[..., :2] + spots[:, None, None]
@@ -309,11 +319,11 @@ class PickToBasketPlanner:
                 T[..., :3, :3] = R
                 T[..., :3, 3] = np.concatenate([np.broadcast_to(spots[:, None], (*R.shape[:2], 2)), (basket.rim_z_m + z - bottom)[..., None]], axis=-1) - np.einsum("skij,j->ski", R, com)
                 pair.append(T.reshape(-1, 4, 4))
-            poses.append((*pair, (cost + extra).reshape(-1), inside.reshape(-1)))
-        T_high, T_drop, cost, inside = (np.concatenate(v) for v in zip(*poses))
+            poses.append((*pair, (cost + extra).reshape(-1), inside.reshape(-1), turn.reshape(-1)))
+        T_high, T_drop, cost, inside, turn = (np.concatenate(v) for v in zip(*poses))
         at = np.einsum("nij,j->ni", T_drop[:, :3, :3], tcp) + T_drop[:, :3, 3]
         ok = np.einsum("nj,j->n", T_high[:, 2, :3], tcp) + T_high[:, 2, 3] < CARRY_TOP_M
-        T_high, T_drop, cost, inside, at = T_high[ok], T_drop[ok], cost[ok], inside[ok], at[ok]
+        T_high, T_drop, cost, inside, at, turn = T_high[ok], T_drop[ok], cost[ok], inside[ok], at[ok], turn[ok]
 
         ref = np.tile(q_lift, (len(T_high), 1))
         ref[:, 0] += np.arctan2(T_high[:, 1, 3], T_high[:, 0, 3]) - np.arctan2(T_lift[1, 3], T_lift[0, 3])
@@ -324,7 +334,26 @@ class PickToBasketPlanner:
             return None
         cost = cost[ok] + 0.20 * np.abs(hi[ok] - q_lift).max(1)
         k = np.argsort(cost, kind="stable")
-        return hi[ok][k], lo[ok][k], inside[ok][k], at[ok][k], cost[k]
+        return hi[ok][k], lo[ok][k], inside[ok][k], at[ok][k], cost[k], turn[ok][k]
+
+    def _turned(self, a: np.ndarray, b: np.ndarray, level: np.ndarray, n: int = 10) -> np.ndarray:
+        """从 a 直接走到 b（关节角，(N, 6)，a 可以只有一个），途中重力方向在手里最多转过多少度。level: 抓着物体时重力在手里的方向。"""
+        s = np.linspace(0.0, 1.0, n + 1)[1:, None]
+        q = np.broadcast_to(a, b.shape)[:, None] + (b - a)[:, None] * s
+        down = self.kin.fk_batch(q.reshape(-1, 6))["link6"][:, 2, :3]
+        return np.degrees(np.arccos(np.clip(down @ level, -1.0, 1.0))).reshape(len(b), -1).max(1)
+
+    def _halfway(self, q0: np.ndarray, q1: np.ndarray) -> np.ndarray:
+        """q0 到每个 q1 (N, 6) 的中途：位置绕着底座转过一半，手的姿态也正好转过一半，这样途中手不会翻得比两头还歪。解不出来的是 NaN。"""
+        T0, T1 = self.kin.fk_link6(q0), self.kin.fk_batch(q1)["link6"]
+        a0, a1 = np.arctan2(T0[1, 3], T0[0, 3]), np.arctan2(T1[:, 1, 3], T1[:, 0, 3])
+        r, a = (np.hypot(T0[0, 3], T0[1, 3]) + np.hypot(T1[:, 0, 3], T1[:, 1, 3])) / 2.0, (a0 + a1) / 2.0
+        T = np.tile(np.eye(4), (len(q1), 1, 1))
+        half = Rotation.from_rotvec(Rotation.from_matrix(np.einsum("ji,njk->nik", T0[:3, :3], T1[:, :3, :3])).as_rotvec() / 2.0).as_matrix()
+        T[:, :3, :3] = np.einsum("ij,njk->nik", T0[:3, :3], half)
+        T[:, :3, 3] = np.stack([r * np.cos(a), r * np.sin(a), np.maximum(T0[2, 3], T1[:, 2, 3])], axis=1)
+        q, ok = self.kin.ik_batch(T, (q0 + q1) / 2.0)
+        return np.where(ok[:, None], q, np.nan)
 
     def _basket_route(self, scene: ScenePerception, q_home: np.ndarray, q_grasp: np.ndarray, lift: list[np.ndarray], vias: list[np.ndarray], opening: float,
                       carried: np.ndarray, cloud: Cloud, sight: BoardSight, stats: collections.Counter, limit: int = 8) -> dict[str, Any] | None:
@@ -334,7 +363,7 @@ class PickToBasketPlanner:
         if found is None:
             stats["basket_ik"] += 1
             return None
-        hi, lo, inside, at, cost = found
+        hi, lo, inside, at, cost, turn = found
         open_m, quick = float(self.cfg.safety["gripper_open_m"]), self.checker.quick_batch
         keep, spare = [], []
         for i in range(0, min(len(hi), 6000), 200):
@@ -353,7 +382,7 @@ class PickToBasketPlanner:
 
         def room_on_way(q0: np.ndarray, targets: np.ndarray, width: float, body: np.ndarray | None, n: int = 14) -> np.ndarray:
             a = np.linspace(0.0, 1.0, n + 1)[1:-1, None]
-            Q = q0 + (targets - q0)[:, None] * a
+            Q = np.broadcast_to(q0, targets.shape)[:, None] + (targets - q0)[:, None] * a
             return quick(Q.reshape(-1, 6), width, field, carried=body).reshape(len(targets), -1).min(1)
 
         keep, near = np.array(keep), np.array(spare)
@@ -362,46 +391,67 @@ class PickToBasketPlanner:
         hides = np.zeros(len(hi))
         hides[keep[first]] = sight.hidden(hi[keep[first]], open_m)
         cost = cost + 1.5 * np.maximum(0.0, hides - CLEAR)
-        first = first[np.argsort(np.where(near[first] >= ROOMY_M, 0.0, 1.0) + cost[keep[first]], kind="stable")]
-        ways = [[], *([v] for v in vias if room_on_way(q_lift, v[None], opening, hull)[0] >= 0.0)]
-        tight: list[tuple[float, int, list[np.ndarray]]] = []
+        # 每个松手姿态有几种走法：直接过去、中途把手摆正、从物体上方绕过去。各走法途中歪了多少，都算进代价里
+        ends, level = hi[keep[first]], self.kin.fk_link6(q_lift)[2, :3]
+        half = self._halfway(q_lift, ends)
+        some = np.isfinite(half[:, 0])
+        ways: list[tuple[float, np.ndarray | None, np.ndarray]] = [(0.0, None, self._turned(q_lift, ends, level))]
+        if some.any():
+            over = np.full(len(ends), 180.0)
+            over[some] = np.maximum(self._turned(q_lift, half[some], level), self._turned(half[some], ends[some], level))
+            ways.append((0.10, half, over))
+        for v in vias:
+            if room_on_way(q_lift, v[None], opening, hull)[0] >= 0.0:
+                ways.append((0.15, np.tile(v, (len(ends), 1)), np.maximum(self._turned(q_lift, v[None], level)[0], self._turned(v, ends, level))))
+        whole = cost[keep[first]] - turn[keep[first]]
+        rank = np.stack([whole + extra + _turn_cost(deg) for extra, _, deg in ways])                 # (走法, 松手姿态)
+        by = np.argsort(np.where(near[first] >= ROOMY_M, 0.0, 1.0) + rank.min(0), kind="stable")
+        tight: list[tuple[float, int, int]] = []
 
-        def walk(k: int, via: list[np.ndarray]) -> dict[str, Any] | None:
+        def walk(j: int, way: int) -> dict[str, Any] | None:
             """细查一条完整的路：抬起 → 篮子上方 → 松手 → 退出 → 需要时能回到拍照位。"""
+            k, via = int(keep[first[j]]), ways[way][1]
             q_hi, q_lo = hi[k], lo[k]
-            carry = [*via, q_hi, q_lo]
+            carry = [*([] if via is None else [via[j]]), q_hi, q_lo]
             corners, gap = self._smooth([q_lift, *carry], opening, cloud=cloud, carried=carried)
             if corners is not None:
                 back, gap_b = self._smooth([q_lo, q_hi, q_home], open_m, cloud=cloud)
                 if back is not None:
                     # 抬起的终点也尽量磨圆，不行就在那里停一下
                     turn, gap_t = self._round_corner(_lift_and_carry(q_grasp, lift, carry)[-len(carry) - 2], q_lift, carry[0], opening, cloud=cloud, carried=carried)
-                    return {"carry": carry, "corners": [turn, *corners], "xyz": at[k], "gap": min(gap, gap_b, gap_t), "inside": float(inside[k]), "hides": float(hides[k])}
+                    return {"carry": carry, "corners": [turn, *corners], "home_corner": back[0], "xyz": at[k], "gap": min(gap, gap_b, gap_t), "inside": float(inside[k]), "hides": float(hides[k])}
             stats["basket_detail"] += 1
             return None
 
         # 分批粗查，代价小的先来；宽裕的路马上细查，窄的留到最后
-        for part in (first[i : i + 20] for i in range(0, len(first), 20)):
-            idx = keep[part]
-            home = np.minimum(near[part], room_on_way(q_home, hi[idx], open_m, None))
-            for via in ways:
-                on = np.flatnonzero(home >= 0.0)
-                if not len(on):
-                    break
-                room = np.minimum(home[on], room_on_way(via[-1] if via else q_lift, hi[idx[on]], opening, hull))
-                rank = cost[idx[on]] + 10.0 * np.maximum(0.0, 0.015 - room) + 0.15 * len(via)
-                tight += [(float(rank[j]), int(idx[on[j]]), via) for j in np.flatnonzero((room >= 0.0) & (room < ROOMY_M))]
-                for j in np.argsort(rank)[: len(on)]:
-                    if room[j] < ROOMY_M:
-                        continue
-                    if limit <= 0:
-                        return None
-                    limit -= 1
-                    found_way = walk(int(idx[on[j]]), via)
-                    if found_way:
-                        return found_way
-        for _, k, via in sorted(tight, key=lambda t: t[0])[:limit]:
-            found_way = walk(k, via)
+        for part in (by[i : i + 20] for i in range(0, len(by), 20)):
+            home = np.minimum(near[first[part]], room_on_way(q_home, ends[part], open_m, None))
+            part = part[home >= 0.0]
+            if not len(part):
+                continue
+            room = np.full((len(ways), len(part)), -1.0)
+            for i, (_, via, _) in enumerate(ways):
+                on = np.arange(len(part)) if via is None else np.flatnonzero(np.isfinite(via[part, 0]))
+                if len(on):
+                    room[i, on] = np.minimum(home[home >= 0.0][on], room_on_way(q_lift if via is None else via[part[on]], ends[part[on]], opening, hull))
+                    if via is not None and i == 1 and some.any():
+                        room[i, on] = np.minimum(room[i, on], room_on_way(q_lift, via[part[on]], opening, hull))
+            price = rank[:, part] + 10.0 * np.maximum(0.0, 0.015 - room)
+            for n in np.argsort(price, axis=None):
+                i, j = np.unravel_index(int(n), price.shape)
+                if room[i, j] < 0.0:
+                    continue
+                if room[i, j] < ROOMY_M:
+                    tight.append((float(price[i, j]), int(part[j]), int(i)))
+                    continue
+                if limit <= 0:
+                    return None
+                limit -= 1
+                found_way = walk(int(part[j]), int(i))
+                if found_way:
+                    return found_way
+        for _, j, i in sorted(tight)[:limit]:
+            found_way = walk(j, i)
             if found_way:
                 return found_way
         stats["basket_way"] += 1
@@ -572,7 +622,7 @@ class PickToBasketPlanner:
                 obj=obj, candidate=cand, candidate_index=i, flip_sign=flip, T_left_link6_grasp=T, open_width_m=opening, drop_xyz_m=drop["xyz"],
                 ik_pos_err_mm=pe * 1000.0, ik_rot_err_deg=float(np.degrees(re)), min_obs_clearance_mm=worst * 1000.0 if worst < 900 else 999.0,
                 go=route[0], go_corners=route[1], approach_path=[*reversed(back[:-1]), q_grasp], lift_path=lift, carry=drop["carry"], carry_corners=drop["corners"],
-                inside_basket=drop["inside"], clear_at=1.0, hides=drop["hides"],
+                inside_basket=drop["inside"], clear_at=1.0, hides=drop["hides"], home_corner=drop["home_corner"],
             )
             plan.clear_at = self._clear_at(plan, sight, carried)
             return plan, dict(stats)

@@ -12,6 +12,68 @@ import numpy as np
 from ..cameras import CameraView, FPS, FRAME_SIZE, TOP_CAMERAS, make_view
 from ..config import BenchConfig, apply
 
+STALE_FRAMES = 2            # 管道里最多压着这么多旧画面（只在相机给不出曝光时刻时用）
+
+
+class Shot:
+    """正在拍的一张照片。只收"要拍"之后才曝光的画面：手臂刚停下的时候，管道里还压着它在动时的旧画面。"""
+
+    def __init__(self, cameras: "LiveCameras", frames: int, timeout_s: float) -> None:
+        self.cameras, self.frames = cameras, max(1, int(frames))
+        self.since_ms, self.end = time.time() * 1000.0, time.monotonic() + timeout_s
+        self.depths: dict[str, list[np.ndarray]] = {c: [] for c in TOP_CAMERAS}
+        self.color: dict[str, np.ndarray] = {}
+        self.stale = dict.fromkeys(TOP_CAMERAS, STALE_FRAMES)
+
+    def wants(self, cam: str, stamp_ms: float | None) -> bool:
+        """这一帧要不要。stamp_ms: 曝光的时刻；相机给不出准确时刻时是 None，那就跳过管道里可能压着的几帧。"""
+        if cam in self.color:
+            return False
+        if stamp_ms is not None:
+            return stamp_ms >= self.since_ms
+        self.stale[cam] -= 1
+        return self.stale[cam] < 0
+
+    def add(self, cam: str, depth: np.ndarray, color: np.ndarray) -> None:
+        self.depths[cam].append(depth)
+        if len(self.depths[cam]) >= self.frames:
+            self.color[cam] = color
+
+    def done(self) -> bool:
+        return len(self.color) == len(TOP_CAMERAS) or time.monotonic() > self.end or bool(self.cameras.missing())
+
+    def result(self) -> dict[str, CameraView]:
+        while not self.done():
+            time.sleep(0.003)
+        self.cameras.forget(self)
+        if len(self.color) < len(TOP_CAMERAS):
+            gone = self.cameras.missing()
+            raise RuntimeError(f"相机没有画面（{'；'.join(gone)}）" if gone else "相机出图太慢，这张没拍成")
+        return {c: self.cameras.view(c, self.color[c], middle(self.depths[c], self.cameras.depth_scale(c))) for c in TOP_CAMERAS}
+
+
+def _exposed_at(rs: Any, frames: Any) -> float | None:
+    """这一组画面是什么时候曝光的（毫秒，和 time.time() 同一个钟）。相机没有对时的话返回 None。"""
+    try:
+        both = [f for f in (frames.get_depth_frame(), frames.get_color_frame()) if f]
+        if all(f.get_frame_timestamp_domain() == rs.timestamp_domain.global_time for f in both):
+            return min(f.get_timestamp() for f in both)
+    except Exception:
+        pass
+    return None
+
+
+def middle(depths: list[np.ndarray], scale: float) -> np.ndarray:
+    """几帧原始深度逐像素取中值（米）。没测到的不参加，每一帧都没测到的是 NaN。"""
+    d = np.stack(depths).astype(np.float32) * float(scale)
+    d[(d <= 0.12) | (d >= 1.60)] = np.nan
+    if len(d) == 1:
+        return d[0]
+    d.sort(axis=0)                                       # NaN 都排到最后
+    n = np.isfinite(d).sum(axis=0)
+    lo, hi = (np.take_along_axis(d, np.maximum(k, 0)[None], axis=0)[0] for k in ((n - 1) // 2, n // 2 - (n == 0)))
+    return np.where(n > 0, 0.5 * (lo + hi), np.nan).astype(np.float32)
+
 
 class LiveCameras:
     """后台保持两台 RealSense 持续出流，自动重连；网页预览与规划抓拍共享同一套管道，零开关机延迟。"""
@@ -24,7 +86,7 @@ class LiveCameras:
         self._jpegs_roi: dict[str, bytes] = {}
         self._open: set[str] = set()
         self._errors: dict[str, str] = {}
-        self._wanted: dict[str, dict[str, Any]] = {}
+        self._shots: list[Shot] = []
         self._intrinsics: dict[str, tuple[dict[str, Any], float]] = {}
         self._board_poly_high: np.ndarray | None = None
         self._threads = [
@@ -50,43 +112,35 @@ class LiveCameras:
                 for cam in TOP_CAMERAS
             }
 
+    def missing(self) -> list[str]:
+        with self._lock:
+            return [f"{c}: {self._errors.get(c) or '未就绪'}" for c in TOP_CAMERAS if c not in self._open]
+
+    def depth_scale(self, cam: str) -> float:
+        with self._lock:
+            return self._intrinsics[cam][1]
+
+    def view(self, cam: str, color: np.ndarray, depth_m: np.ndarray) -> CameraView:
+        with self._lock:
+            intr = self._intrinsics[cam][0]
+        return make_view(self.cfg, cam, color, depth_m, intr)
+
+    def forget(self, shot: "Shot") -> None:
+        with self._lock:
+            self._shots = [x for x in self._shots if x is not shot]
+
     def latest_jpeg(self, cam: str, overlay_roi: bool = True) -> bytes | None:
         with self._lock:
             if overlay_roi and cam == "cam_high" and cam in self._jpegs_roi:
                 return self._jpegs_roi[cam]
             return self._jpegs.get(cam)
 
-    def capture_views(self, num_depth_frames: int = 7, timeout_s: float = 6.0) -> dict[str, CameraView]:
-        """从常驻管道瞬时抓取对齐 RGB-D（多帧中值降噪）。"""
-        jobs: dict[str, dict[str, Any]] = {}
+    def snap(self, frames: int, timeout_s: float = 6.0) -> "Shot":
+        """从现在起拍一张：马上返回，拍好以后从 Shot 里取。frames: 用几帧深度取中值，越多噪声越小、越慢（每秒 30 帧）。"""
+        shot = Shot(self, frames, timeout_s)
         with self._lock:
-            missing = [c for c in TOP_CAMERAS if c not in self._open]
-            if missing:
-                errs = "; ".join(f"{c}: {self._errors.get(c, '未就绪')}" for c in missing)
-                raise RuntimeError(f"相机未就绪（{', '.join(missing)}）：{errs}")
-            for cam in TOP_CAMERAS:
-                job = {"n": max(1, int(num_depth_frames)), "depths": [], "color": None, "done": threading.Event()}
-                jobs[cam] = job
-                self._wanted[cam] = job
-
-        views: dict[str, CameraView] = {}
-        try:
-            for cam, job in jobs.items():
-                if not job["done"].wait(timeout_s):
-                    raise RuntimeError(f"等待相机 {cam} 对齐 RGB-D 帧超时（{timeout_s:.1f}s）")
-                with self._lock:
-                    intr, scale = self._intrinsics[cam]
-                stack = np.stack(job["depths"], axis=0).astype(np.float32) * float(scale)
-                stack[(stack <= 0.12) | (stack >= 1.60)] = np.nan
-                with np.errstate(all="ignore"):
-                    depth_m = np.nanmedian(stack, axis=0).astype(np.float32)
-                views[cam] = make_view(self.cfg, cam, job["color"], depth_m, intr)
-            return views
-        finally:
-            with self._lock:
-                for cam in TOP_CAMERAS:
-                    if self._wanted.get(cam) is jobs.get(cam):
-                        self._wanted.pop(cam, None)
+            self._shots.append(shot)
+        return shot
 
     def _compute_board_poly(self, intr: dict[str, Any]) -> np.ndarray:
         T = self.cfg.T_left_from_cam("cam_high")
@@ -133,19 +187,17 @@ class LiveCameras:
                 while not self._closing.is_set():
                     frames = pipe.wait_for_frames(3000)
                     with self._lock:
-                        job = self._wanted.get(cam)
-                    if job is not None and not job["done"].is_set():
+                        shots = list(self._shots)
+                    if shots:
+                        stamp = _exposed_at(rs, frames)
+                        shots = [x for x in shots if x.wants(cam, stamp)]
+                    if shots:
                         both = align.process(frames)
-                        df = both.get_depth_frame()
-                        cf = both.get_color_frame()
+                        df, cf = both.get_depth_frame(), both.get_color_frame()
                         if df and cf:
-                            job["depths"].append(np.asanyarray(df.get_data()).copy())
-                            if len(job["depths"]) >= job["n"]:
-                                job["color"] = np.asanyarray(cf.get_data()).copy()
-                                job["done"].set()
-                                with self._lock:
-                                    if self._wanted.get(cam) is job:
-                                        self._wanted.pop(cam, None)
+                            depth, color = np.asanyarray(df.get_data()).copy(), np.asanyarray(cf.get_data()).copy()
+                            for x in shots:
+                                x.add(cam, depth, color)
                     now = time.monotonic()
                     if now - last_enc >= 0.08:  # ~12 FPS 网页预览
                         cf = frames.get_color_frame()

@@ -36,8 +36,8 @@
   },
   "safety": {
     "table_z_m": -0.027,
-    "default_speed_percent": 25,
-    "max_speed_percent": 50,
+    "default_speed_percent": 50,
+    "max_speed_percent": 100,
     "grip_force_n": 2.0,
     "gripper_open_m": 0.095,
     "min_obstacle_clearance_m": 0.016,

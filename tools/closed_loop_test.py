@@ -1,7 +1,9 @@
-"""整套流程的离线测试：渲染照片 → 识别、选抓法、规划 → 物理仿真里抓、搬、放 → 再拍照核对、重试。
+"""整套流程的离线测试：渲染照片 → 识别、选抓法、规划 → 物理仿真里抓、搬、放 → 接着抓下一个，直到木板清空。
 
-用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many]
-每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。
+用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many|flow|crowded]
+single 是一个物体，many 是散开的 2~4 个，flow 是散开的 5~8 个，crowded 是紧挨着的 5~8 个。
+每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。SPEED 是速度百分比，默认 50。
+仿真里有自己的时钟：手臂走路、手指张合、拍照、后台计算都要花时间，所以"几秒一个"和真机差不多。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
 AIM=0 时抓之前不看夹爪，用来比较这一步有没有用。
 CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准差）改成 5 mm，用来看成功率对标定有多敏感。
@@ -11,11 +13,13 @@ CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准�
 import dataclasses
 import json
 import os
+import pickle
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +27,9 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import simkit as K  # noqa: E402
 
 from anygrasp_real import perception as P  # noqa: E402
-from anygrasp_real.config import load_bench_config  # noqa: E402
+from anygrasp_real.brain import Brain  # noqa: E402
+from anygrasp_real.config import apply, load_bench_config  # noqa: E402
+from anygrasp_real.mind import Ready  # noqa: E402
 from anygrasp_real.pipeline import PickPipeline, RobotError  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 
@@ -66,6 +72,105 @@ def scatter(cfg, rng: np.random.Generator, count: int) -> list[tuple[str, list, 
     return out
 
 
+def crowd(cfg, rng: np.random.Generator, count: int, cell: float = 0.002) -> list[tuple[str, list, np.ndarray]]:
+    """随机挑物体，紧挨着摆在一起：相邻两个之间只留 1~8 mm。"""
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    shape = (int((x1 - x0) / cell), int((y1 - y0) / cell))
+    taken, out, middle = np.zeros(shape, np.uint8), [], rng.uniform([x0 + 0.09, y0 + 0.08], [x1 - 0.09, y1 - 0.08])
+    for _ in range(12 * count):
+        if len(out) >= count:
+            break
+        name, parts = pick_object(rng)
+        T = K.settle(parts, rng, np.zeros(2), bool(rng.integers(0, 2))) if parts else None
+        if T is None:
+            continue
+        v = np.concatenate([p.vertices for p in parts]) @ T[:3, :3].T + T[:3, 3]
+        if np.ptp(v[:, :2], axis=0).max() > 0.15 or v[:, 2].max() > 0.19:
+            continue
+        pts = np.concatenate([p.sample(3000) for p in parts]) @ T[:3, :3].T + T[:3, 3]
+        lo = pts[:, :2].min(0)
+        ij = np.floor((pts[:, :2] - lo) / cell).astype(int)
+        foot = np.zeros(ij.max(0) + 1, np.uint8)
+        foot[ij[:, 0], ij[:, 1]] = 1
+        foot = cv2.morphologyEx(np.pad(foot, 5), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        room = [n - m for n, m in zip(shape, foot.shape)]
+        if min(room) < 1:
+            continue
+        gap = 2 * int(rng.integers(1, 5)) + 1
+        hit = cv2.filter2D(cv2.dilate(taken, np.ones((gap, gap), np.uint8)).astype(np.float32), -1, foot.astype(np.float32), anchor=(0, 0), borderType=cv2.BORDER_CONSTANT)[: room[0], : room[1]]
+        free = np.argwhere(hit < 0.5)
+        if not len(free):
+            continue
+        at = np.array([x0, y0]) + (free + np.array(foot.shape) / 2) * cell
+        i, j = free[int(np.argmin(np.linalg.norm(at - middle, axis=1)))]
+        taken[i : i + foot.shape[0], j : j + foot.shape[1]] |= foot
+        T = T.copy()
+        T[:2, 3] += np.array([x0, y0]) + (np.array([i, j]) + 5) * cell - lo
+        out.append((name, parts, T))
+    return out
+
+
+class AfterAWhile:
+    """仿真时间到了才有的结果。"""
+
+    def __init__(self, arm, at: float, make) -> None:
+        self.arm, self.at, self.make = arm, at, make
+
+    def done(self) -> bool:
+        return self.arm.clock >= self.at - 1e-9
+
+    def result(self):
+        return self.make()
+
+
+class SimMind:
+    """后台那个"看和想"的进程：一件一件来，每件花多少仿真时间按显卡上量过的算。来回传的东西都复制一份，和真的隔着进程一样。"""
+
+    SECONDS = {"see": 1.3, "next": 1.0, "glance": 0.08, "draw": 0.12}
+
+    def __init__(self, cfg, arm) -> None:
+        self.brain, self.arm, self.free_at = Brain(cfg), arm, 0.0
+
+    def ask(self, what: str, *args, **kw) -> AfterAWhile:
+        args, kw = pickle.loads(pickle.dumps((args, kw)))
+        r = Ready.of(getattr(self.brain, what), *args, **kw)
+        if r.error is None:
+            r = Ready(pickle.loads(pickle.dumps(r.value)))
+        self.free_at = max(self.free_at, self.arm.clock) + self.SECONDS.get(what, 0.0)
+        return AfterAWhile(self.arm, self.free_at, r.result)
+
+
+class Photographer:
+    """仿真里的相机：手臂在哪就画在哪。"""
+
+    def __init__(self, bench: "Bench", world, arm, rng: np.random.Generator, checker) -> None:
+        self.bench, self.world, self.arm, self.rng, self.checker = bench, world, arm, rng, checker
+        self.scene = int(rng.integers(1 << 30))
+        self.last: dict = {}              # 最近拍的一张
+        self.cut: list[bool] = []         # 第一张照片里，物体有没有被画面边缘切掉一部分
+
+    def __call__(self) -> dict:
+        b, arm, cfg = self.bench, self.arm, self.bench.cfg
+        parked, clear = (np.abs(arm.q - q).max() < 0.08 for q in (cfg.left_arm.park, cfg.left_arm.look))
+        views, masks = K.render_views(cfg, b.bg_arm if parked else b.bg_clear, self.world.on_board(), b.base, self.rng, scene=self.scene)
+        if not parked and not clear:
+            w = arm.read()[1]
+            limbs = [p for name, p in self.checker.arm_points(arm.q, w).items() if name not in ("link7", "link8")]
+            K.paint_arm(views, apply(arm.err @ cfg.T_board_left, np.concatenate(limbs)), self.rng)
+            K.paint_gripper(views, arm._pose(arm.q), w, self.checker.camera_body, self.rng)
+        if not self.cut:
+            self.cut.extend(K.is_cut(m) for m in masks)
+        if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
+            grow = K.jitter_masks(masks, self.rng)
+            P.sam_outlines = lambda *a, **k: K.outlines(grow)
+        self.last = {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
+        return self.last
+
+    def snap(self, frames: int) -> AfterAWhile:
+        """30 帧/秒，加上传输的 0.05 秒。"""
+        return AfterAWhile(self.arm, self.arm.clock + 0.05 + frames / 30.0, self)
+
+
 class Bench:
     """一套固定的背景和配置，按编号生成并跑一个场景。同一个编号每次都是同样的物体和误差。"""
 
@@ -80,11 +185,12 @@ class Bench:
         self.seed, self.offset = int(os.environ.get("SEED", "0")), float(os.environ.get("READING_OFFSET_MM", "0")) / 1000.0
         self.calib = float(os.environ.get("CALIB_MM", "3")) / 3.0
 
-    def scene(self, k: int, many: bool):
+    def scene(self, k: int, kind: str):
         """返回 (物体列表, 仿真世界, 手臂, 随机数发生器, 物理参数)。"""
         cfg = self.cfg
-        rng = np.random.default_rng([self.seed, k, int(many)])
-        items = scatter(cfg, rng, int(rng.integers(2, 5)) if many else 1)
+        rng = np.random.default_rng([self.seed, k, ("single", "many", "flow", "crowded").index(kind)])
+        count = {"single": 1, "many": int(rng.integers(2, 5)), "flow": int(rng.integers(5, 9)), "crowded": int(rng.integers(5, 9))}[kind]
+        items = (crowd if kind == "crowded" else scatter)(cfg, rng, count)
         phys = {"mu": float(rng.uniform(0.35, 0.65)), "grip_n": float(rng.uniform(4.0, 9.0)), "density": float(rng.uniform(0.6, 1.8))}
         world = K.World(cfg, [(p, T) for _, p, T in items], **phys, basket=self.basket)
         # 标定误差：同一个场景里不变，所以重试时也还在
@@ -94,27 +200,11 @@ class Bench:
         err[:3, 3] = centre - err[:3, :3] @ centre + rng.normal(0, [0.003, 0.003, 0.002]) * self.calib
         return items, world, K.SimArm(cfg, K.PiperKinematics(cfg.left_arm), world, err, self.offset), rng, phys
 
-    def run(self, k: int, many: bool, arm_type=None) -> dict:
-        cfg, base = self.cfg, self.base
-        items, world, arm, rng, phys = self.scene(k, many)
-        if arm_type is not None:
-            arm.__class__ = arm_type
+    def run(self, k: int, kind: str) -> dict:
+        cfg = self.cfg
+        items, world, arm, rng, phys = self.scene(k, kind)
         lines: list[str] = []
-        cut: list[bool] = []         # 第一张照片里，物体有没有被画面边缘切掉一部分
         runs = Path(tempfile.mkdtemp(prefix="pag_loop_"))
-
-        def capture() -> dict:
-            on = world.on_board()
-            bg = self.bg_arm if np.abs(arm.q - cfg.left_arm.park).max() < 0.08 else self.bg_clear
-            views, masks = K.render_views(cfg, bg, on, base, rng)
-            if np.abs(arm.q - cfg.left_arm.park).max() > 0.08 and np.abs(arm.q - cfg.left_arm.look).max() > 0.08:      # 手在物体上方，相机看得到
-                K.paint_gripper(views, arm._pose(arm.q), arm.read()[1], pipe.checker.camera_body, rng)
-            if not cut:
-                cut.extend(K.is_cut(m) for m in masks)
-            if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
-                grow = K.jitter_masks(masks, rng)
-                P.sam_outlines = lambda *a, **k: K.outlines(grow)
-            return {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
         def new_dir() -> Path:
             d = runs / f"{len(list(runs.iterdir())):02d}"
@@ -122,33 +212,40 @@ class Bench:
             return d
 
         if os.environ.get("AIM") == "0":         # 不看夹爪，直接按标定的位置伸下去，用来比较
-            PickPipeline._aim = lambda self, arm, plan: (plan.approach_path, plan.lift_path)
-        pipe = PickPipeline(cfg, capture=capture, read_pose=arm.read, open_arm=lambda speed: arm, new_run_dir=new_dir, log=lines.append, save_photos=False)
+            PickPipeline._aim = lambda self, arm, plan, *a: (plan.approach_path, plan.lift_path)
+        mind = SimMind(cfg, arm)
+        camera = Photographer(self, world, arm, rng, mind.brain.checker)
+        pipe = PickPipeline(cfg, snap=camera.snap, mind=mind, read_pose=arm.read, open_arm=lambda speed: arm, new_run_dir=new_dir,
+                            log=lambda m: lines.append(f"{arm.clock:6.1f} {m}"), save_photos=False)
+        phases: list[dict] = []
+        note = pipe._note
+        pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))
         t0, trouble = time.time(), ""
         try:
-            res = pipe.run(max_attempts=4 * len(items) + 2)
+            res = pipe.run(max_attempts=4 * len(items) + 2, speed_percent=int(os.environ.get("SPEED", "50")))
         except (SensingError, RobotError) as exc:
             res, trouble = None, str(exc)
+        arm.calm()
         size = lambda p, T: (np.ptp(np.concatenate([q.vertices for q in p]) @ T[:3, :3].T, axis=0) * 1000).round().tolist()  # noqa: E731
         need = [K.object_mass(p) * phys["density"] * 9.81 / (2 * phys["mu"] * phys["grip_n"]) for _, p, _ in items]
         return {
-            "k": k, "objects": [n for n, _, _ in items], "sizes": [size(p, T) for _, p, T in items], "where": world.where, "cut": cut,
+            "k": k, "objects": [n for n, _, _ in items], "sizes": [size(p, T) for _, p, T in items], "where": world.where, "cut": camera.cut,
             "load": [round(v, 2) for v in need],      # 重量 ÷ 最大摩擦力，接近或超过 1 就是物理上夹不住
             "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
-            "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),
+            "clock": round(arm.clock, 1), "each": round(res.seconds, 2) if res else None, "looks": res.looks if res else 0, "phases": phases, "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),
         }
 
 
 def main() -> None:
     part, shards = (int(v) for v in sys.argv[1].split("/"))
-    many = len(sys.argv) > 3 and sys.argv[3] == "many"
+    kind = sys.argv[3] if len(sys.argv) > 3 else "single"
     bench = Bench()
     begin, budget = time.time(), float(os.environ.get("BENCH_SECONDS", "55"))
     with open(sys.argv[2], "w", encoding="utf-8") as out:
         for k in range(part, 100000, shards):
             if time.time() - begin > budget:
                 break
-            row = bench.run(k, many)
+            row = bench.run(k, kind)
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             out.flush()
 

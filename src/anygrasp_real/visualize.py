@@ -9,10 +9,18 @@ import numpy as np
 
 from .cameras import CameraView
 from .config import BenchConfig, apply
-from .grasp import GraspCandidate
 from .kinematics import TCP_Z_M, TIP_Z_M
 from .perception import BasketAnalysis, ScenePerception
 from .planner import PlannedPickAndPlace
+
+
+def _dots(img: np.ndarray, px: np.ndarray, color: tuple[int, int, int], size: int = 1) -> None:
+    """在一批像素位置 (N, 2) 上画 size×size 的点。"""
+    m = np.zeros(img.shape[:2], np.uint8)
+    p = np.round(px).astype(np.int64)
+    p = p[(p[:, 0] >= 0) & (p[:, 0] < img.shape[1]) & (p[:, 1] >= 0) & (p[:, 1] < img.shape[0])]
+    m[p[:, 1], p[:, 0]] = 1
+    img[(cv2.dilate(m, np.ones((size, size), np.uint8)) if size > 1 else m) > 0] = color
 
 
 def _board_corners_left(cfg: BenchConfig) -> np.ndarray:
@@ -34,11 +42,8 @@ def _rim_left(b: BasketAnalysis) -> np.ndarray:
 
 def _draw_basket(img: np.ndarray, view: CameraView, b: BasketAnalysis, drop: np.ndarray | None) -> None:
     """篮口（没看清时画红色）、提手和投放点。"""
-    H, W = img.shape[:2]
     if len(b.handle_points_left):
-        for u, v in np.round(view.project(b.handle_points_left[::4])).astype(np.int32):
-            if 0 <= u < W and 0 <= v < H:
-                cv2.circle(img, (int(u), int(v)), 1, (0, 80, 255), -1)
+        _dots(img, view.project(b.handle_points_left[::4]), (0, 80, 255), 3)
     cv2.polylines(img, [np.round(view.project(_rim_left(b))).astype(np.int32)], True, (0, 220, 255) if b.found else (0, 0, 255), 1)
     if drop is not None:
         u, v = np.round(view.project(drop)).astype(np.int32)
@@ -75,7 +80,6 @@ def render_overview(
     cfg: BenchConfig,
     views: dict[str, CameraView],
     scene: ScenePerception,
-    candidates: list[GraspCandidate],
     plan: PlannedPickAndPlace | None,
     out_path: Path,
 ) -> Path:
@@ -116,7 +120,7 @@ def render_overview(
             2,
         )
     else:
-        cv2.putText(p_high, f"NO FEASIBLE PLAN (cands={len(candidates)})", (8, H - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 255), 2)
+        cv2.putText(p_high, "NOTHING TO PICK", (8, H - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 255), 2)
 
     # --- 2. 右上：cam_low 侧面标注 ---
     if v_low is not None:
@@ -139,25 +143,18 @@ def render_overview(
     # --- 3. 左下：顶视 XY 地图（left_base 坐标系）---
     top_map = np.full((H, W, 3), 24, dtype=np.uint8)
 
-    def xy_to_px(x: float, y: float) -> tuple[int, int]:
+    def from_above(p: np.ndarray) -> np.ndarray:
         # y 从 +0.20 (左) 到 -0.58 (右)，x 从 0.62 (上) 到 -0.10 (下)
-        px = int(round((0.20 - y) / 0.78 * (W - 40) + 20))
-        py = int(round((0.62 - x) / 0.72 * (H - 40) + 20))
-        return px, py
+        return np.column_stack([(0.20 - p[:, 1]) / 0.78 * (W - 40) + 20, (0.62 - p[:, 0]) / 0.72 * (H - 40) + 20])
 
-    for pt in scene.obstacle_points_left[::2]:
-        px, py = xy_to_px(pt[0], pt[1])
-        if 0 <= px < W and 0 <= py < H:
-            top_map[py, px] = (110, 110, 110)
-    for pt in scene.basket.handle_points_left[::2]:
-        px, py = xy_to_px(pt[0], pt[1])
-        if 0 <= px < W and 0 <= py < H:
-            cv2.circle(top_map, (px, py), 2, (0, 100, 255), -1)
+    def xy_to_px(x: float, y: float) -> tuple[int, int]:
+        u, v = np.round(from_above(np.array([[x, y]])))[0]
+        return int(u), int(v)
+
+    _dots(top_map, from_above(scene.scene_points_left[::4]), (110, 110, 110))
+    _dots(top_map, from_above(scene.basket.handle_points_left[::2]), (0, 100, 255), 3)
     if scene.selected is not None:
-        for pt in scene.selected.points_left[::3]:
-            px, py = xy_to_px(pt[0], pt[1])
-            if 0 <= px < W and 0 <= py < H:
-                cv2.circle(top_map, (px, py), 2, (0, 255, 0), -1)
+        _dots(top_map, from_above(scene.selected.points_left[::3]), (0, 255, 0), 3)
     # 画木板 ROI 与左臂原点
     bx0, bx1 = cfg.board["x_range_m"]
     by0, by1 = cfg.board["y_range_m"]
@@ -177,10 +174,12 @@ def render_overview(
     # --- 4. 右下：前视 YZ 高度剖面（展示物体、竹篮提手高度与投放轨迹高度）---
     side_map = np.full((H, W, 3), 24, dtype=np.uint8)
 
+    def from_front(p: np.ndarray) -> np.ndarray:
+        return np.column_stack([(0.20 - p[:, 1]) / 0.78 * (W - 40) + 20, (0.46 - p[:, 2]) / 0.54 * (H - 40) + 20])
+
     def yz_to_px(y: float, z: float) -> tuple[int, int]:
-        px = int(round((0.20 - y) / 0.78 * (W - 40) + 20))
-        py = int(round((0.46 - z) / 0.54 * (H - 40) + 20))
-        return px, py
+        u, v = np.round(from_front(np.array([[0.0, y, z]])))[0]
+        return int(u), int(v)
 
     # 桌面与木板高度线
     c = _board_corners_left(cfg)
@@ -190,24 +189,15 @@ def render_overview(
     at = lambda y: lo[2] + slope * (y - lo[1]) - drop            # noqa: E731
     cv2.line(side_map, yz_to_px(0.20, at(0.20)), yz_to_px(-0.58, at(-0.58)), (90, 90, 90), 1)
     cv2.line(side_map, yz_to_px(hi[1], hi[2]), yz_to_px(lo[1], lo[2]), (0, 220, 255), 3)
-    for pt in scene.obstacle_points_left[::2]:
-        px, py = yz_to_px(pt[1], pt[2])
-        if 0 <= px < W and 0 <= py < H:
-            side_map[py, px] = (120, 120, 120)
-    for pt in scene.basket.handle_points_left[::2]:
-        px, py = yz_to_px(pt[1], pt[2])
-        if 0 <= px < W and 0 <= py < H:
-            cv2.circle(side_map, (px, py), 2, (0, 100, 255), -1)
+    _dots(side_map, from_front(scene.scene_points_left[::4]), (120, 120, 120))
+    _dots(side_map, from_front(scene.basket.handle_points_left[::2]), (0, 100, 255), 3)
     if scene.selected is not None:
-        for pt in scene.selected.points_left[::3]:
-            px, py = yz_to_px(pt[1], pt[2])
-            if 0 <= px < W and 0 <= py < H:
-                cv2.circle(side_map, (px, py), 2, (0, 255, 0), -1)
+        _dots(side_map, from_front(scene.selected.points_left[::3]), (0, 255, 0), 3)
     if drop_3d is not None:
         cv2.drawMarker(side_map, yz_to_px(drop_3d[1], drop_3d[2]), (0, 255, 255), cv2.MARKER_CROSS, 14, 2)
     cv2.putText(side_map, f"Front YZ Profile | rim={scene.basket.rim_z_m * 100:.1f}cm handle={scene.basket.handle_max_z_m * 100:.1f}cm", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (230, 230, 230), 1)
 
     grid = np.vstack([np.hstack([p_high, p_low]), np.hstack([top_map, side_map])])
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), grid)
+    cv2.imwrite(str(out_path), grid, [cv2.IMWRITE_PNG_COMPRESSION, 1])
     return out_path

@@ -21,9 +21,9 @@ from anygrasp_real import MODELS_DIR
 from anygrasp_real.cameras import CameraView, load_snapshot
 from anygrasp_real.collision import FINGER_ORIGIN_Z, CollisionChecker
 from anygrasp_real.config import BenchConfig, apply
-from anygrasp_real.kinematics import PiperKinematics
+from anygrasp_real.kinematics import TIP_Z_M, PiperKinematics
 from anygrasp_real.perception import BasketAnalysis, analyze_basket
-from anygrasp_real.robot_left import Gripping
+from anygrasp_real.robot_left import HZ, Moves, OperatorStopped
 from anygrasp_real.segment import Outline, fit_board_plane, in_board
 
 LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
@@ -429,27 +429,38 @@ def _steep_edges(depth: np.ndarray, obj: np.ndarray, down: float, rng: np.random
     return fat, cv2.GaussianBlur(near, (0, 0), 1.5)
 
 
+def _tint(parts: list[trimesh.Trimesh]) -> np.ndarray:
+    """物体的颜色（BGR）。同一个物体每张照片都一样。"""
+    r = np.random.default_rng([sum(len(p.faces) for p in parts), int(1e6 * np.abs(parts[0].bounds).sum())])
+    hsv = np.uint8([[[r.integers(0, 180), r.integers(20, 230), r.integers(50, 230)]]])
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0].astype(np.float32)
+
+
 def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.ndarray]], base_views: dict[str, CameraView], rng: np.random.Generator,
-                 blur_px: float = 5.0, noise_m: float = 0.0011, xy_err_m: float = 0.0015) -> tuple[dict[str, CameraView], list[np.ndarray]]:
-    """返回带物体的两台相机画面，以及 cam_high 里每个物体的真实轮廓。"""
+                 blur_px: float = 5.0, noise_m: float = 0.0011, xy_err_m: float = 0.0015, scene: int | None = None) -> tuple[dict[str, CameraView], list[np.ndarray]]:
+    """返回带物体的两台相机画面，以及 cam_high 里每个物体的真实轮廓。
+
+    scene: 场景编号。给了的话，对准误差、边缘往哪胖这些系统误差在同一个场景的每张照片里都一样（真机就是这样），只有噪声每张不同。
+    """
     if not parts_T:
         return {n: dataclasses.replace(v, depth_m=bg[f"{n}_depth"].copy(), rgb_bgr=bg[f"{n}_bgr"].copy()) for n, v in base_views.items()}, []
     out, masks = {}, []
-    for n, v in base_views.items():
+    for cam, (n, v) in enumerate(base_views.items()):
+        same = rng if scene is None else np.random.default_rng([scene, cam])
         depth, bgr = bg[f"{n}_depth"].copy(), bg[f"{n}_bgr"].copy()
         clean = CameraView(n, v.serial, bgr, depth, v.fx, v.fy, v.cx, v.cy, v.T_left_cam)
         p, _ = clean.unproject(z_min=0.14, z_max=1.5)
         fit = fit_board_plane(p, cfg)
         if fit is None:
             raise RuntimeError(f"{n} 背景拟合不出木板")
-        off = np.append(rng.normal(0, xy_err_m, 2), 0.0)
+        off = np.append(same.normal(0, xy_err_m, 2), 0.0)
         H, W = depth.shape
         front = np.full((H, W), np.inf)
         shade = np.zeros((H, W), np.float32)
         owner = np.full((H, W), -1)
         for k, (parts, T) in enumerate(parts_T):
             mesh = trimesh.util.concatenate(parts)
-            s, fi = trimesh.sample.sample_surface(mesh, 260000, seed=int(rng.integers(1 << 30)))
+            s, fi = trimesh.sample.sample_surface(mesh, 260000, seed=int(rng.integers(1 << 30)) if scene is None else len(mesh.faces))
             nrm = mesh.face_normals[fi] @ T[:3, :3].T
             w = s @ T[:3, :3].T + T[:3, 3]
             w = w + off
@@ -484,8 +495,8 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         blur = lambda d: cv2.GaussianBlur(np.where(good, d, 0).astype(np.float32), (0, 0), blur_px) / np.maximum(cv2.GaussianBlur(good.astype(np.float32), (0, 0), blur_px), 1e-3)     # noqa: E731
         solid = np.where(good, comp, blur(comp))
         # 模糊的边也不正好在轮廓上：实测往上偏 0~3 像素、往左偏 0~4 像素
-        soft = blur(_nearer(solid, int(rng.integers(0, 4)), int(rng.integers(0, 5))))
-        fat, steep = _steep_edges(solid, obj, abs(float(v.T_left_cam[2, 2])), rng)
+        soft = blur(_nearer(solid, int(same.integers(0, 4)), int(same.integers(0, 5))))
+        fat, steep = _steep_edges(solid, obj, abs(float(v.T_left_cam[2, 2])), same)
         soft = steep * fat + (1.0 - steep) * soft
         zone = cv2.dilate(obj.astype(np.uint8), np.ones((41, 41), np.uint8)) > 0
         noise = cv2.GaussianBlur(rng.normal(0, 1, (H, W)).astype(np.float32), (0, 0), 2.5)
@@ -493,10 +504,9 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         comp = np.where(zone & good, soft, comp) + np.where((obj | zone) & ~arm, noise, 0)
         if n == "cam_high":
             masks = [cv2.morphologyEx(((owner == k) & obj).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0 for k in range(len(parts_T))]
-        col = np.array([[60, 60, 200], [180, 120, 40], [60, 160, 60], [40, 170, 210]], np.float32)
-        for k in range(len(parts_T)):
+        for k, (parts, _) in enumerate(parts_T):
             m = (owner == k) & obj
-            bgr[m] = np.clip(col[k % 4] * cv2.blur(shade, (3, 3))[m][:, None], 0, 255).astype(np.uint8)
+            bgr[m] = np.clip(_tint(parts) * cv2.blur(shade, (3, 3))[m][:, None], 0, 255).astype(np.uint8)
         out[n] = CameraView(n, v.serial, bgr, comp.astype(np.float32), v.fx, v.fy, v.cx, v.cy, v.T_left_cam)
     return out, masks
 
@@ -519,6 +529,27 @@ def paint_gripper(views: dict[str, CameraView], T_board_link6: np.ndarray, openi
         for m, tone in ((big, 35), (box, 165)):
             a = cv2.GaussianBlur(cv2.resize(m, shown, interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0, (0, 0), 0.8)[..., None]
             v.rgb_bgr[:] = np.clip(v.rgb_bgr * (1 - a) + rng.normal(tone, 6, v.rgb_bgr.shape[:2])[..., None] * a, 0, 255).astype(np.uint8)
+
+
+def paint_arm(views: dict[str, CameraView], arm: np.ndarray, rng: np.random.Generator, spread_m: float = 0.007) -> None:
+    """把整条手臂画进照片：颜色和深度都画，边缘往外胖几个像素，像真的深度相机那样。arm: 手臂表面的点（木板坐标系）。"""
+    for v in views.values():
+        c = (arm - v.T_left_cam[:3, 3]) @ v.T_left_cam[:3, :3]
+        c = c[c[:, 2] > 0.08]
+        c = c[np.argsort(-c[:, 2])]
+        uv, H, W = np.column_stack([c[:, 0] / c[:, 2] * v.fx + v.cx, c[:, 1] / c[:, 2] * v.fy + v.cy]), *v.depth_m.shape
+        front = np.full((H, W), 9.0, np.float32)
+        for (x, y), z in zip(uv, c[:, 2]):
+            if -60 < x < W + 60 and -60 < y < H + 60:
+                cv2.circle(front, (int(round(x)), int(round(y))), int(np.ceil(v.fx * spread_m / z)), float(z), -1)
+        front = cv2.morphologyEx(front, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))          # 补上点和点之间的缝
+        scene = np.where(np.isfinite(v.depth_m), v.depth_m, 9.0)
+        near = _nearer(front, int(rng.integers(1, 5)), int(rng.integers(1, 5)))
+        hit, fat = front < scene - 0.004, near < scene - 0.004
+        v.depth_m[fat] = near[fat] + rng.normal(0, 0.002, int(fat.sum())).astype(np.float32)
+        v.depth_m[hit & (rng.random((H, W)) < 0.02)] = np.nan
+        a = cv2.GaussianBlur(hit.astype(np.float32), (0, 0), 0.8)[..., None]
+        v.rgb_bgr[:] = np.clip(v.rgb_bgr * (1 - a) + (60.0 + 90.0 * (front[..., None] % 0.05) / 0.05) * a, 0, 255).astype(np.uint8)
 
 
 def true_top_points(parts: list[trimesh.Trimesh], T: np.ndarray, cell: float = 0.0015) -> np.ndarray:
@@ -722,17 +753,26 @@ class World:
             self.d.qvel[self.dof[j] : self.dof[j] + 6] = 0.0
 
 
-class SimArm(Gripping):
-    """和 SafeLeftArm 接口一样的假手臂，夹爪在 World 里动。err: 整个场景固定的标定误差（木板坐标系 4x4）。"""
+class SimArm(Moves):
+    """和 SafeLeftArm 接口一样的假手臂，夹爪在 World 里动。err: 整个场景固定的标定误差（木板坐标系 4x4）。
 
-    TICK_S = 0.02
+    手臂跟随指令有滞后，手指有最快速度；clock 是仿真里一共过了多少秒。手附近没有物体、手里也没有东西时不跑物理。
+    """
+
+    # 从真机的录像数据里量的：关节落后指令 0.10~0.15 秒，手指约 0.1 秒后开始动，每秒 120~150 mm
+    DELAY_S, LAG_S, FINGER_DELAY_S, FINGER_MPS = 0.06, 0.06, 0.08, 0.14
 
     def __init__(self, cfg: BenchConfig, kin: PiperKinematics, world: World, err: np.ndarray, reading_offset_m: float = 0.0) -> None:
-        self.cfg, self.kin, self.world, self.err, self.err0, self.offset = cfg, kin, world, err, err, reading_offset_m
-        self.q = cfg.left_arm.park.copy()
-        self._grip_target_m = 0.095
-        self.active = False           # 手附近没有物体时不跑物理，直接跳过去
-        self.pressed_n = 0.0
+        super().__init__()
+        self.cfg, self.kin, self.world, self.err, self.offset = cfg, kin, world, err, reading_offset_m
+        self.q = self.q_seen = cfg.left_arm.park.copy()
+        self.clock, self.active, self._alone_s, self._drive, self.stop_event = 0.0, False, 0.0, 0.095, None
+        self._sent = [self.q.copy()] * (round(self.DELAY_S * HZ) + 1)                       # 已经发出、手臂还没照做的指令
+        self._sent_grip = [self._grip_target_m] * (round(self.FINGER_DELAY_S * HZ) + 1)
+        self._size = []
+        for parts in world.parts:
+            v = np.concatenate([p.vertices for p in parts])
+            self._size.append((v.mean(0), float(np.linalg.norm(v - v.mean(0), axis=1).max())))
 
     def __enter__(self) -> "SimArm":
         return self
@@ -740,69 +780,68 @@ class SimArm(Gripping):
     def __exit__(self, *_) -> None:
         pass
 
+    def _check_stop(self) -> None:
+        if self.stop_event is not None and self.stop_event.is_set():
+            self.hold_here()
+            raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
+
     def _pose(self, q: np.ndarray) -> np.ndarray:
         return self.err @ self.cfg.T_board_left @ self.kin.fk_link6(q)
 
     def read(self) -> tuple[np.ndarray, float]:
         f = self.world.f
-        return self.q.copy(), float(self.world.d.qpos[f] + self.world.d.qpos[f + 1]) - self.offset
+        return self.q_seen.copy(), float(self.world.d.qpos[f] + self.world.d.qpos[f + 1]) - self.offset
 
-    def _pause(self, seconds: float) -> None:
-        T = self._pose(self.q)
-        self.world.advance(T, T, seconds)
+    def _near(self, T: np.ndarray) -> bool:
+        """手离木板上的东西近不近，要不要跑物理。"""
+        tip = T[:3, 3] + TIP_Z_M * T[:3, 2]
+        for j, where in enumerate(self.world.where):
+            if where == "board":
+                P, (c, r) = self.world.pose(j), self._size[j]
+                at = P[:3, :3] @ c + P[:3, 3]
+                if np.linalg.norm((tip - at)[:2]) < r + 0.10 and tip[2] < at[2] + r + 0.05:
+                    return True
+        return False
 
-    def _send_gripper(self, width_m: float, force_n: float | None = None) -> None:
-        self._grip_target_m = float(np.clip(width_m, 0.0, 0.098))
-        self.world.d.ctrl[0] = (self._grip_target_m + self.offset) / 2.0
-        self._pause(0.1)
-
-    def set_gripper(self, width_m: float, *, wait_s: float = 0.8) -> float:
-        self._holding = False
-        self._send_gripper(width_m)
-        self._pause(wait_s)
-        return self.read()[1]
-
-    def _walk(self, points: list[np.ndarray], speed: float) -> None:
-        for q in points:
-            n = max(1, int(np.ceil(float(np.abs(q - self.q).max()) / max(speed, 0.05) / self.TICK_S)))
-            q0 = self.q
-            for k in range(1, n + 1):
-                nxt = q0 + (q - q0) * k / n
-                self.world.advance(self._pose(self.q), self._pose(nxt), self.TICK_S)
-                self.q = nxt
-                self._keep_squeezing(self.read()[1])
-                self.world.d.ctrl[0] = (self._grip_target_m + self.offset) / 2.0
-
-    def move_to(self, q_target: np.ndarray, *, max_joint_speed_rad_s: float, label: str = "") -> None:
-        if self.active and not self.world.touching():
-            self._pause(0.6)
-            self.world.sort_out()
-            self.active = False
+    def _tick(self, q: np.ndarray) -> tuple[np.ndarray, float]:
+        w, dt = self.world, 1.0 / HZ
+        self._last_cmd = np.array(q, dtype=np.float64)
+        self._sent, self._sent_grip = [*self._sent[1:], self._last_cmd], [*self._sent_grip[1:], self._grip_target_m]
+        before, self.q = self.q, self.q + (self._sent[0] - self.q) * (1.0 - np.exp(-dt / self.LAG_S))
+        self._drive += float(np.clip(self._sent_grip[0] + self.offset - self._drive, -self.FINGER_MPS * dt, self.FINGER_MPS * dt))
+        self.clock += dt
+        T0, T1 = self._pose(before), self._pose(self.q)
+        close = self._near(T1)
+        if close and not self.active:
+            self.active = True
+            w.place_hand(T0)
+        self.q_seen = self.q
         if self.active:
-            self._walk([np.asarray(q_target)], max_joint_speed_rad_s * 0.7)     # 真机按余弦加减速，平均比最高速慢
+            w.d.ctrl[0] = self._drive / 2.0
+            w.advance(T0, T1, dt)
+            hand = w.d.qpos[w.h : w.h + 3]
+            if np.linalg.norm(hand - T1[:3, 3]) > 0.0015:           # 手被顶住了，关节读数看得出来
+                T = T1.copy()
+                T[:3, 3] = hand
+                self.q_seen = self.kin.nudge(self.q, np.linalg.inv(self.err @ self.cfg.T_board_left) @ T)
+            self._alone_s = 0.0 if close or w.touching() else self._alone_s + dt
+            if self._alone_s > 0.6:
+                w.sort_out()
+                self.active = False
         else:
-            self.q, self.err = np.asarray(q_target).copy(), self.err0
-            self.world.place_hand(self._pose(self.q))
-
-    def move_path(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float, label: str = "") -> None:
-        self._walk(waypoints, max_joint_speed_rad_s)
-        self._pause(0.1)
-
-    def approach(self, waypoints: list[np.ndarray], *, max_joint_speed_rad_s: float) -> float:
-        self.active = True
-        self._way = [self.q, *waypoints]
-        self.move_path(waypoints, max_joint_speed_rad_s=max_joint_speed_rad_s)
-        w, end = self.world, self.q
-        gap = float(np.linalg.norm(w.d.qpos[w.h : w.h + 3] - self._pose(end)[:3, 3]))
-        if gap < 0.004:
-            return 0.0
-        self.hold_here()
-        return max(gap / 0.45, float(np.abs(self.q - end).max()))
+            w.d.qpos[w.f : w.f + 2] = self._drive / 2.0
+        return self.read()
 
     def hold_here(self) -> None:
-        """手指顶在东西上时卸掉压力：停在手现在的位置，关节读数也是那里的。"""
-        hand = self.world.d.qpos[self.world.h : self.world.h + 3].copy()
-        dense = [a + (b - a) * k / 5 for a, b in zip(self._way[:-1], self._way[1:]) for k in range(6)]
-        self.q = min(dense, key=lambda q: float(np.linalg.norm(self._pose(q)[:3, 3] - hand)))
-        self.err = self.err.copy()
-        self.err[:3, 3] += hand - self._pose(self.q)[:3, 3]
+        """手指顶在东西上时卸掉压力：停在手现在的位置。"""
+        self.q = self.q_seen.copy()
+        self._last_cmd = self.q.copy()
+        self._sent = [self.q.copy()] * len(self._sent)
+
+    def now(self) -> float:
+        return self.clock
+
+    def calm(self) -> None:
+        """全部停下来，等东西落稳，再看每个物体在哪。"""
+        self.rest(0.7)
+        self.world.sort_out()

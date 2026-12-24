@@ -83,10 +83,14 @@ class Motion:
 def timed(path: np.ndarray, speed: float | np.ndarray, accel: float, smooth_s: float = SMOOTH_S) -> Motion:
     """按最快的走法给路径排时间：每个关节不超过 speed（rad/s）和 accel（rad/s²），两头静止。speed 可以给每个点单独指定。"""
     path = np.asarray(path, dtype=np.float64)
+    limit = np.broadcast_to(np.asarray(speed, dtype=np.float64), len(path))
     ds = np.abs(np.diff(path, axis=0)).max(1) if len(path) > 1 else np.zeros(0)
+    if len(ds) and ds.max() > 2.5 * STEP_RAD:          # 相邻两点隔得太远：中间补上点，不然没法加速
+        at = np.concatenate([*(i + np.arange(n) / n for i, n in enumerate(np.maximum(1, np.ceil(ds / STEP_RAD)).astype(int))), [len(ds)]])
+        path, limit = np.stack([np.interp(at, np.arange(len(path)), p) for p in path.T], axis=1), np.interp(at, np.arange(len(path)), limit)
+        ds = np.abs(np.diff(path, axis=0)).max(1)
     keep = np.r_[True, ds > 1e-9]
-    path, ds = path[keep], ds[ds > 1e-9]
-    limit = np.broadcast_to(np.asarray(speed, dtype=np.float64), keep.shape)[keep].copy()
+    path, ds, limit = path[keep], ds[ds > 1e-9], limit[keep].copy()
     if not len(ds):
         return Motion(path, np.zeros(1), np.zeros(1), 0.0)
     s = np.r_[0.0, np.cumsum(ds)]

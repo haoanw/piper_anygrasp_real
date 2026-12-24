@@ -298,7 +298,7 @@ $("one").onclick = () => { if (confirm(`左臂会以 ${speed}% 的速度抓走�
 
 /* ---------- 文字 ---------- */
 function headline() {
-  const s = state, n = things().filter(canPick).length, seen = s.stage ? n : s.scene_info?.num_objects;
+  const s = state, n = things().filter(canPick).length, seen = s.stage ? (s.stage.objects ? n : null) : s.scene_info?.num_objects;
   if (s.stopping) return ["正在停下", ""];
   if (s.busy) {
     if (s.mode === "planning") return ["正在看木板", "手臂不动，马上就好。"];
@@ -344,7 +344,7 @@ function facts() {
   if ($("facts").dataset.key !== key) { $("facts").dataset.key = key; $("facts").replaceChildren(...rows.map(r => el("tr", {}, ...r.map(t => el("td", { textContent: t }))))); }
   const log = s.logs.join("\n");
   if ($("log").textContent !== log) { $("log").textContent = log; $("log").scrollTop = 1e6; }
-  const past = [["最近一次", s.overview_url || ""], ...(s.history || []).map(h => [h.id.replace(/^web_\d{4}(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)$/, "$1 月 $2 日 $3:$4:$5"), h.url])], pk = JSON.stringify(past);
+  const past = [["最近一次", s.overview_url || ""], ...(s.history || []).map(h => [h.id.replace(/^web_\d{4}(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)(?:_\d+)?$/, "$1 月 $2 日 $3:$4:$5"), h.url])], pk = JSON.stringify(past);
   if (pk !== pastDrawn) {
     const keep = $("past").selectedIndex > 0 ? $("past").value : null;
     pastDrawn = pk;
@@ -373,7 +373,7 @@ function draw() {
   put($("go-text"), run && s.mode !== "parking" ? "正在抓" : sure ? "周围没人？再点一下" : s.stage && picks.length ? "抓选中的" : "全部抓走");
   put($("go-n"), sure || run ? "" : s.stage && count ? String(count) : "");
   $("go").classList.toggle("sure", sure);
-  $("go").disabled = s.busy || !s.arm.seen || (s.stage && !left);
+  $("go").disabled = s.busy || !s.arm.seen || (!!s.stage?.objects && !left);
   $("look").disabled = $("park").disabled = $("one").disabled = s.busy;
   $("one").hidden = !!s.stage;
   $("steps").hidden = !run && !s.steps.some(x => x.status === "error");

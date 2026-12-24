@@ -14,7 +14,7 @@ import numpy as np
 from .config import BenchConfig
 
 FRAME_SIZE = (640, 480)
-FPS = 15
+FPS = 30
 TOP_CAMERAS = ("cam_high", "cam_low")
 
 
@@ -145,12 +145,17 @@ def capture_live_views(cfg: BenchConfig, num_depth_frames: int = 7) -> dict[str,
     return views
 
 
-def save_snapshot(views: dict[str, CameraView], out_dir: Path) -> Path:
+def save_snapshot(views: dict[str, CameraView], out_dir: Path, *, small: bool = False) -> Path:
+    """small: 省地方，彩色存 JPG，深度存成 0.1 mm 一级的 PNG。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {}
     for name, view in views.items():
-        cv2.imwrite(str(out_dir / f"{name}.png"), view.rgb_bgr)
-        np.save(out_dir / f"{name}_depth_m.npy", view.depth_m.astype(np.float32))
+        if small:
+            cv2.imwrite(str(out_dir / f"{name}.jpg"), view.rgb_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            cv2.imwrite(str(out_dir / f"{name}_depth.png"), np.nan_to_num(view.depth_m * 1e4).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        else:
+            cv2.imwrite(str(out_dir / f"{name}.png"), view.rgb_bgr)
+            np.save(out_dir / f"{name}_depth_m.npy", view.depth_m.astype(np.float32))
         meta[name] = {
             "serial": view.serial,
             "fx": view.fx,
@@ -169,10 +174,11 @@ def load_snapshot(cfg: BenchConfig, snap_dir: Path) -> dict[str, CameraView]:
     for name in TOP_CAMERAS:
         if name not in meta:
             continue
-        bgr = cv2.imread(str(snap_dir / f"{name}.png"), cv2.IMREAD_COLOR)
+        small = (snap_dir / f"{name}_depth.png").exists()
+        bgr = cv2.imread(str(snap_dir / f"{name}.{'jpg' if small else 'png'}"), cv2.IMREAD_COLOR)
         if bgr is None:
-            raise FileNotFoundError(f"找不到快照图像 {snap_dir / f'{name}.png'}")
-        depth = np.load(snap_dir / f"{name}_depth_m.npy").astype(np.float32)
+            raise FileNotFoundError(f"找不到快照图像 {snap_dir / name}")
+        depth = cv2.imread(str(snap_dir / f"{name}_depth.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1e4 if small else np.load(snap_dir / f"{name}_depth_m.npy").astype(np.float32)
         depth[(depth <= 0.12) | (depth >= 1.60)] = np.nan
         views[name] = make_view(cfg, name, bgr, depth, meta[name], rectified=bool(meta[name].get("rectified")))
     return views

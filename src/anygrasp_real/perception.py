@@ -311,6 +311,34 @@ def _make_object(cfg: BenchConfig, pts: np.ndarray, mask: np.ndarray, valid_rati
     return obj
 
 
+def _shed_neighbours(height: np.ndarray, m: np.ndarray, others: np.ndarray, reach_px: int = 12, rise_m: float = 0.006) -> np.ndarray:
+    """挨着更高的东西时，边上一圈的深度会被它带高，看着像一道能夹的薄墙。返回改正后的高度图：这一圈里比里面明显高的，换成里面最近处的高度。
+
+    m: 这个物体的轮廓；others: 其他物体的轮廓。
+    """
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach_px + 1, 2 * reach_px + 1))
+    strip = m & (cv2.dilate(others.astype(np.uint8), disc) > 0)
+    if not strip.any():
+        return height
+    known = np.isfinite(height)
+    clean = m & ~strip & known
+    if clean.sum() < 40:                 # 太小，整个都在边上：拿离得最远的四分之一当里面
+        far = cv2.distanceTransform((~others).astype(np.uint8), cv2.DIST_L2, 3)
+        clean = m & known & (far >= np.percentile(far[m], 75))
+        if clean.sum() < 10:
+            return height
+        strip = m & ~clean
+    share = np.maximum(cv2.blur(clean.astype(np.float32), (5, 5)), 1e-6)
+    level = cv2.blur(np.where(clean, height, 0.0).astype(np.float32), (5, 5)) / share
+    label = cv2.distanceTransformWithLabels((~clean).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)[1]
+    inner = np.zeros(int(label.max()) + 1, np.float32)
+    inner[label[clean]] = level[clean]
+    inner = inner[label]
+    tall = cv2.dilate(np.where(others & known, height, 0.0).astype(np.float32), disc)
+    bled = strip & known & (np.where(known, height, 0.0) > inner + rise_m) & (tall > np.where(known, height, 0.0) - 0.003)
+    return np.where(bled, inner, height).astype(height.dtype)
+
+
 def _find_objects(
     cfg: BenchConfig,
     v_high: CameraView,
@@ -356,11 +384,14 @@ def _find_objects(
         clean_top.append(float(np.percentile(h, 98)) if len(h) >= 40 else np.inf)
 
     ground = background_height(v_high, cfg, height, groups, blocked)
+    raw = height
     objects: list[DetectedObject] = []
     claimed_h = np.zeros(len(pts_h), dtype=bool)
     for k, m in enumerate(groups):
         mine = own_h == k
+        height = _shed_neighbours(raw, m & ~blocked, (owner >= 0) & (owner != k) & ~m)
         bad = near_arm[uv_h[:, 1], uv_h[:, 0]] & (pts_h[:, 2] > 1.3 * clean_top[k])
+        bad |= (height != raw)[uv_h[:, 1], uv_h[:, 0]] & np.isfinite(raw)[uv_h[:, 1], uv_h[:, 0]]
         claimed_h |= mine & bad
         mine &= ~bad
         p = pts_h[mine]
@@ -451,25 +482,30 @@ def _beside_outline(view: CameraView, target: np.ndarray, pts: np.ndarray, reach
     return ok
 
 
+def _belongs(views: dict[str, CameraView], pts: np.ndarray, obj: DetectedObject, objects: list[DetectedObject]) -> np.ndarray:
+    """哪些点（木板坐标系）是 obj 的，连同它边缘的拖影。挨着的其他物体的点不算。"""
+    pad = np.array([0.026, 0.026, 0.018])
+    mine = np.all((pts >= obj.low - pad) & (pts <= obj.high + pad), axis=1)
+    body = obj.surface if obj.surface is not None and len(obj.surface) else obj.points
+    around = np.flatnonzero(~mine & np.all((pts >= obj.low - 0.12) & (pts <= obj.high + 0.12), axis=1))
+    for v in views.values():
+        mine[around[_beside_outline(v, body, pts[around])]] = True
+    others = [o.points for o in objects if o is not obj]
+    if others and mine.any():
+        idx = np.flatnonzero(mine)
+        d_other = cKDTree(np.vstack(others)).query(pts[idx])[0]
+        d_self = cKDTree(obj.points).query(pts[idx])[0]
+        mine[idx[(d_other < 0.006) & (d_other < d_self)]] = False
+    return mine
+
+
 def _obstacle_points(cfg: BenchConfig, views: dict[str, CameraView], scene_pts_left: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
     """避障点云（left_base）：全场景减去要抓的目标、板面和桌面本身；木板上的其他物体始终保留。"""
     pts = apply(cfg.T_board_left, scene_pts_left)
     keep = pts[:, 2] > 0.012 - float(cfg.safety["table_below_board_m"])
     keep &= ~(in_board(pts, cfg, 0.02) & (pts[:, 2] <= 0.007))
     if selected is not None:
-        pad = np.array([0.026, 0.026, 0.018])
-        target = np.all((pts >= selected.low - pad) & (pts <= selected.high + pad), axis=1)
-        body = selected.surface if selected.surface is not None and len(selected.surface) else selected.points
-        around = np.flatnonzero(~target & np.all((pts >= selected.low - 0.12) & (pts <= selected.high + 0.12), axis=1))
-        for v in views.values():
-            target[around[_beside_outline(v, body, pts[around])]] = True
-        others = [o.points for o in objects if o is not selected]
-        if others and target.any():
-            idx = np.flatnonzero(target)
-            d_other = cKDTree(np.vstack(others)).query(pts[idx])[0]
-            d_self = cKDTree(selected.points).query(pts[idx])[0]
-            target[idx[(d_other < 0.006) & (d_other < d_self)]] = False
-        keep &= ~target
+        keep &= ~_belongs(views, pts, selected, objects)
     obs = scene_pts_left[keep]
     if len(obs):
         obs = _drop_isolated(obs[one_per_cell(obs, 0.006)], 0.015, 4)
@@ -492,6 +528,16 @@ def retarget(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> S
     """换一个目标物体：只重算避障点云，不重新拍照。"""
     return dataclasses.replace(
         scene, selected=obj, obstacle_points_left=_obstacle_points(cfg, scene.views_board, scene.scene_points_left, scene.objects + scene.skipped, obj)
+    )
+
+
+def without(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
+    """obj 已经拿走了：把它从场景里去掉，不重新拍照。"""
+    pts = scene.scene_points_left
+    mine = _belongs(scene.views_board, apply(cfg.T_board_left, pts), obj, scene.objects + scene.skipped)
+    return dataclasses.replace(
+        scene, scene_points_left=pts[~mine], objects=[o for o in scene.objects if o is not obj], skipped=[o for o in scene.skipped if o is not obj],
+        selected=None if scene.selected is obj else scene.selected, space=scene.space.cleared("cam_high", obj.mask_high) if scene.space is not None else None,
     )
 
 

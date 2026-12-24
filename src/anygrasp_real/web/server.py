@@ -18,16 +18,17 @@ from typing import Any, Callable, ContextManager
 import numpy as np
 
 from .. import RUNS_DIR
+from ..brain import Stage
 from ..config import load_bench_config
-from ..pipeline import Arm, Look, PickPipeline
-from ..planner import PlannedPickAndPlace
+from ..mind import OtherProcess
+from ..pipeline import Arm, PickPipeline
 from ..robot_left import OperatorStopped, RobotError, SafeLeftArm
 from ..segment import SensingError
 from .arm_watcher import LeftArmWatcher
 from .camera_stream import LiveCameras
 
 HTML_PATH = Path(__file__).with_name("index.html")
-PLAN_VALID_S = 180.0        # 规划好的计划放久了就不能直接执行：东西可能被动过
+SPEEDS = (25, 50, 75, 100)  # 网页上能选的速度（百分比）
 
 STEPS_TEMPLATE = [
     ("capture", "双目拍照"),
@@ -37,17 +38,19 @@ STEPS_TEMPLATE = [
     ("approach", "接近并夹住"),
     ("lift", "抬起、搬运"),
     ("drop", "放进竹篮"),
-    ("park", "回到出发位置"),
+    ("park", "转回拍照位"),
 ]
 
 
 class GraspController:
     """网页和抓取流程之间的一层：保证同时只跑一个任务，把进度、计划、日志交给网页。抓取本身都在 PickPipeline 里。"""
 
-    def __init__(self, *, cameras: Any = None, watcher: Any = None, open_arm: Callable[[int], ContextManager[Arm]] | None = None) -> None:
+    def __init__(self, *, cameras: Any = None, watcher: Any = None, open_arm: Callable[[int], ContextManager[Arm]] | None = None, mind: Any = None) -> None:
         self.cfg = load_bench_config()
+        self.mind = mind if mind is not None else OtherProcess(self.cfg)         # 看和想在另一个进程里，一启动就开始热身
         self.cameras = cameras if cameras is not None else LiveCameras(self.cfg)
         self.watcher = watcher if watcher is not None else LeftArmWatcher(self.cfg.left_arm)
+        self.speeds = [v for v in SPEEDS if v <= int(self.cfg.safety["max_speed_percent"])]
 
         self._lock = threading.Lock()
         self._busy = False
@@ -58,16 +61,21 @@ class GraspController:
         self._steps: list[dict[str, str]] = [{"key": k, "name": n, "status": "idle"} for k, n in STEPS_TEMPLATE]
         self._logs: collections.deque[str] = collections.deque(maxlen=240)
         self._last_error: str | None = None
-        self._ready: tuple[Look, PlannedPickAndPlace, str, float] | None = None      # 等着执行的计划：(照片, 计划, 指定的物体, 规划时间)
+        self._stage: Stage | None = None                  # 最近一次认出来的东西
+        self._look_id = ""                                # 它是哪张照片
+        self._marks: dict[int, dict[str, Any]] = {}       # 从那以后，每个物体的状态变成了什么
+        self._picks: list[int] | None = None              # 还要抓哪几个，按顺序
+        self._goal = 0
+        self._run: dict[str, Any] = {"placed": 0, "seconds": 0.0}
         self._last_plan_summary: dict[str, Any] | None = None
-        self._last_scene_info: dict[str, Any] | None = None
         self._last_overview: Path | None = None
-        self._last_overview_ts: float = 0.0
         self._last_run_id: str = ""
         self._cycle_count: int = 0
+        self._history: tuple[float, list[dict[str, str]]] = (-1e9, [])
         self.pipe = PickPipeline(
             self.cfg,
-            capture=lambda: self.cameras.capture_views(num_depth_frames=7, timeout_s=6.0),
+            snap=self.cameras.snap,
+            mind=self.mind,
             read_pose=self._current_pose,
             open_arm=open_arm or self._open_arm,
             new_run_dir=self._new_run_dir,
@@ -76,7 +84,7 @@ class GraspController:
             publish=self._publish,
             stopped=self._stop_event.is_set,
         )
-        self._log("系统已就绪。建议先点「观测并规划（只读）」，看看找到的物体和选的抓法对不对。")
+        self._log("系统已就绪。先点「重新看一眼」，找出木板上的东西。")
 
     def close(self) -> None:
         self._stop_event.set()
@@ -84,6 +92,7 @@ class GraspController:
             self._worker.join(3.0)
         self.watcher.close()
         self.cameras.close()
+        self.mind.close()
 
     # ---- 抓取流程要用的东西 ----
     def _open_arm(self, speed_percent: int) -> SafeLeftArm:
@@ -97,30 +106,47 @@ class GraspController:
             return got
         if self._mode != "planning":
             raise RobotError("读不到左臂的关节角（CAN 没有反馈），不能动。请检查左臂电源和 CAN 连接")
-        self._log("警告：读不到左臂的关节角，按它停在停靠位来规划，结果只能看看，不能执行。")
+        self._log("警告：读不到左臂的关节角，按它停在原位来看，结果只能参考。")
         return self.cfg.left_arm.park.copy(), float(self.cfg.safety["gripper_open_m"])
 
     @staticmethod
     def _new_run_dir() -> Path:
-        while True:
-            d = RUNS_DIR / time.strftime("web_%Y%m%d_%H%M%S")
-            if not d.exists():
+        """用时间起名字；同一秒里有好几个，就在后面加 _2、_3。"""
+        name = time.strftime("web_%Y%m%d_%H%M%S")
+        for n in range(1, 1000):
+            d = RUNS_DIR / (name if n == 1 else f"{name}_{n}")
+            try:
                 d.mkdir(parents=True)
                 return d
-            time.sleep(0.2)
+            except FileExistsError:
+                continue
+        raise RuntimeError("runs 目录里同名的太多了")
 
     def _publish(self, **info: Any) -> None:
         with self._lock:
-            if "scene_info" in info:
-                self._last_scene_info, self._last_plan_summary = info["scene_info"], None
+            if "stage" in info:
+                self._stage, self._look_id, self._marks, self._last_plan_summary = info["stage"], info.get("run_id", ""), {}, None
             if "run_id" in info:
                 self._last_run_id = info["run_id"]
-            if "plan_summary" in info:
+            for number, text in (info.get("why") or {}).items():
+                self._marks[number] = {"state": "cant", "why": text}
+            if "now" in info:
+                self._marks[info["now"]] = {"state": "now"}
+            if info.get("done") is not None:
+                self._marks[info["done"]] = {"state": "done"}
+            if "picks" in info:
+                self._picks = list(info["picks"]) if info["picks"] is not None else None
+            if "goal" in info:
+                self._goal = info["goal"]
+            if "placed" in info:
+                self._cycle_count += info["placed"] - self._run["placed"]
+                self._run["placed"] = info["placed"]
+            if "seconds" in info:
+                self._run["seconds"] = round(info["seconds"], 2)
+            if info.get("plan_summary") is not None:
                 self._last_plan_summary = info["plan_summary"]
             if "overview" in info:
-                self._last_overview, self._last_overview_ts = info["overview"], time.time()
-            if "placed" in info:
-                self._cycle_count += 1
+                self._last_overview = info["overview"]
 
     def _log(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -134,16 +160,23 @@ class GraspController:
                 s["status"] = "idle"
 
     def _set_step(self, key: str, status: str) -> None:
-        if key == "capture" and status == "running":        # 每次重新拍照就是新的一轮
-            self._reset_steps()
         with self._lock:
+            order = [s["key"] for s in self._steps]
             for s in self._steps:
                 if s["key"] == key:
                     s["status"] = status
+                elif status == "running" and order.index(s["key"]) > order.index(key):       # 又从前面的步骤开始了：后面的都还没做
+                    s["status"] = "idle"
 
     # ---- 给网页看的状态 ----
     def state(self) -> dict[str, Any]:
+        history, shown = self._list_history(), self.overview_path()
         with self._lock:
+            stage = self._stage
+            objects = [{**o, **self._marks.get(o["id"], {})} for o in stage.objects] if stage is not None else []
+            for o in objects:                          # 不在抓的时候，没有"正在抓"的物体
+                if o["state"] == "now" and not self._busy:
+                    o["state"] = "free"
             return {
                 "busy": self._busy,
                 "mode": self._mode,
@@ -151,43 +184,51 @@ class GraspController:
                 "cameras": self.cameras.status(),
                 "arm": self.watcher.snapshot(),
                 "steps": [dict(s) for s in self._steps],
-                "has_ready_plan": self._ready is not None and time.monotonic() - self._ready[3] < PLAN_VALID_S,
+                "stage": {"look": self._look_id, "objects": objects} if stage is not None else {"look": "", "objects": None},
+                "picks": self._picks,
+                "goal": self._goal,
+                "run": dict(self._run),
+                "speeds": self.speeds,
                 "plan_summary": self._last_plan_summary,
-                "scene_info": self._last_scene_info,
-                "overview_url": f"/api/overview?t={int(self._last_overview_ts * 1000)}" if self._last_overview else None,
+                "scene_info": stage.info if stage is not None else None,
+                "overview_url": f"/api/overview?t={int(shown.stat().st_mtime * 1000)}" if shown is not None else None,
                 "run_id": self._last_run_id,
                 "cycle_count": self._cycle_count,
                 "error": self._last_error,
                 "logs": list(self._logs)[-120:],
-                "history": self._list_history(),
+                "history": history,
             }
 
     def _list_history(self) -> list[dict[str, str]]:
-        out: list[dict[str, str]] = []
-        if not RUNS_DIR.exists():
-            return out
-        for p in sorted(RUNS_DIR.glob("web_*/overview.png"), key=lambda x: -x.stat().st_mtime)[:20]:
-            rid = p.parent.name
-            out.append({"id": rid, "url": f"/api/runs/{rid}/overview.png"})
-        return out
+        """最近 20 次抓取的示意图。翻一遍目录不算快，最多两秒翻一次。"""
+        now = time.monotonic()
+        if now - self._history[0] > 2.0:
+            found = []
+            for p in RUNS_DIR.glob("web_*/overview.png") if RUNS_DIR.exists() else ():
+                try:
+                    found.append((p.stat().st_mtime, p.parent.name))
+                except OSError:
+                    continue
+            self._history = now, [{"id": rid, "url": f"/api/runs/{rid}/overview.png"} for _, rid in sorted(found, reverse=True)[:20]]
+        return self._history[1]
 
     def overview_path(self, run_id: str | None = None) -> Path | None:
         if run_id:
-            clean = Path(run_id).name
-            cand = RUNS_DIR / clean / "overview.png"
-            return cand if cand.exists() else None
-        with self._lock:
-            return self._last_overview if (self._last_overview and self._last_overview.exists()) else None
+            cand = RUNS_DIR / Path(run_id).name / "overview.png"
+        else:
+            with self._lock:
+                cand = self._last_overview
+        return cand if cand is not None and cand.exists() else None
 
     # ---- 任务 ----
     def stop(self) -> None:
         self._stop_event.set()
-        self._log("🛑 收到急停/停止指令！正在立即中断任务并锁定左臂当前位置...")
+        self._log("🛑 收到急停！左臂停在当前位置。")
 
     def _start_job(self, mode: str, target: Callable[[], None]) -> tuple[bool, str]:
         with self._lock:
             if self._busy:
-                return False, f"当前正在执行 [{self._mode}]，请先等待完成或点击急停。"
+                return False, "左臂正在忙，等它做完，或者先点急停。"
             self._busy = True
             self._mode = mode
             self._last_error = None
@@ -199,7 +240,7 @@ class GraspController:
                 target()
             except OperatorStopped as exc:
                 error = str(exc)
-                self._log(f"🛑 已安全停止：{exc}。要继续的话先点「回停靠位」。")
+                self._log(f"🛑 已安全停止：{exc}。要继续的话先点「左臂回原位」。")
             except SensingError as exc:
                 error = str(exc)
                 self._log(f"⚠️ 照片不可靠：{exc}")
@@ -215,58 +256,53 @@ class GraspController:
                     self._last_error = error
                     self._busy = False
                     self._mode = "idle"
+                    self._picks = None
 
         self._worker = threading.Thread(target=_runner, name=f"job-{mode}", daemon=True)
         self._worker.start()
         return True, "ok"
 
+    def _begin(self) -> None:
+        self._reset_steps()
+        with self._lock:
+            self._run = {"placed": 0, "seconds": 0.0}
+
     def start_plan(self, prompt: str, use_sam: bool) -> tuple[bool, str]:
         """只拍照、识别、规划，不动手臂。"""
         def job() -> None:
-            self._ready = None
-            look = self.pipe.look(prompt, use_sam)
-            plan, why = self.pipe.choose(look, prompt=prompt)
-            for w in why:
-                self._log(f"没选：{w}")
-            if plan is None:
-                self._log("木板上没有能抓的物体。" if not why else "这些物体都抓不了，原因见上。")
-            elif self.watcher.current_q_model() is not None:
-                self._ready = (look, plan, prompt, time.monotonic())
-                self._log("✅ 规划通过。看过右侧的图没问题，就可以点「执行」。")
+            self._begin()
+            stage, nxt = self.pipe.preview(prompt=prompt, use_sam=use_sam)
+            for text in nxt.why.values():
+                self._log(f"抓不了：{text}")
+            if nxt.plan is not None:
+                self._log(f"看好了，第一个会抓{nxt.text}。")
+            elif not stage.objects:
+                self._log("木板上没有能抓的物体。")
 
         return self._start_job("planning", job)
 
-    def start_execute(self, prompt: str, use_sam: bool, speed: int, replan: bool = False) -> tuple[bool, str]:
-        """抓走一个物体。规划好的计划还新鲜就直接用它，否则重新拍照。没抓到会换抓法再试，最多三次。"""
+    def start_run(self, picks: list[int] | None, look: str, speed: int, *, prompt: str = "", use_sam: bool = True, max_attempts: int = 60, only_one: bool = False) -> tuple[bool, str]:
+        """像流水线一样抓。picks: 按这个顺序只抓这几个，None 是全部抓走。look: 这些编号是哪张照片上的。"""
+        with self._lock:
+            known = self._stage if self._stage is not None and look == self._look_id and not prompt else None
+        if picks and known is None:
+            return False, "木板上的东西已经重新认过了，请再选一次。"
+
         def job() -> None:
-            ready, self._ready = self._ready, None
-            first = None
-            if ready is not None and not replan and ready[2] == prompt:
-                if time.monotonic() - ready[3] < PLAN_VALID_S:
-                    first = ready[:2]
-                else:
-                    self._log("上次的规划放太久了，重新拍照。")
-            self.pipe.run(prompt=prompt, use_sam=use_sam, speed_percent=speed, only_one=True, first=first)
+            self._begin()
+            self._log(f"🔁 开始抓{f'选中的 {len(picks)} 个' if picks else '，一直到木板清空'}（速度 {speed}%）。")
+            self.pipe.run(picks=picks or None, prompt=prompt, use_sam=use_sam, speed_percent=speed, max_attempts=max_attempts, only_one=only_one, known=known)
 
-        return self._start_job("executing", job)
-
-    def start_loop(self, prompt: str, use_sam: bool, speed: int, max_cycles: int = 30) -> tuple[bool, str]:
-        def job() -> None:
-            self._ready = None
-            self._log(f"🔁 开始清空木板（最多抓 {max_cycles} 次，速度 {speed}%）。")
-            self.pipe.run(prompt=prompt, use_sam=use_sam, speed_percent=speed, max_attempts=max_cycles)
-
-        return self._start_job("looping", job)
+        return self._start_job("executing" if only_one else "looping", job)
 
     def start_park(self, speed: int) -> tuple[bool, str]:
         def job() -> None:
-            self._ready = None
             self._reset_steps()
             self._set_step("park", "running")
-            self._log(f"左臂回停靠位（速度 {speed}%）...")
+            self._log("左臂回原位…")
             self.pipe.park(speed)
             self._set_step("park", "done")
-            self._log("✅ 左臂已回到停靠位。")
+            self._log("✅ 左臂已回到原位。")
 
         return self._start_job("parking", job)
 
@@ -354,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         prompt = str(body.get("prompt", "") or "").strip()
         use_sam = bool(body.get("use_sam", True))
-        speed = int(np.clip(int(body.get("speed", 25)), 15, 50))
+        speed = int(np.clip(int(body.get("speed", 25)), 15, self.ctrl.speeds[-1]))
 
         if path == "/api/stop":
             self.ctrl.stop()
@@ -362,13 +398,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/plan":
             ok, msg = self.ctrl.start_plan(prompt, use_sam)
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
-        elif path == "/api/execute":
-            replan = bool(body.get("replan", False))
-            ok, msg = self.ctrl.start_execute(prompt, use_sam, speed, replan=replan)
+        elif path == "/api/run":
+            picks = [int(v) for v in body.get("picks") or []]
+            ok, msg = self.ctrl.start_run(picks or None, str(body.get("look", "")), speed, prompt=prompt, use_sam=use_sam)
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
-        elif path == "/api/loop":
-            max_cycles = int(body.get("max_cycles", 30))
-            ok, msg = self.ctrl.start_loop(prompt, use_sam, speed, max_cycles=max_cycles)
+        elif path in ("/api/execute", "/api/loop"):          # 旧接口：抓走一个；清空木板
+            ok, msg = self.ctrl.start_run(None, "", speed, prompt=prompt, use_sam=use_sam, max_attempts=int(body.get("max_cycles", 30)), only_one=path == "/api/execute")
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/park":
             ok, msg = self.ctrl.start_park(speed)

@@ -1,0 +1,454 @@
+"""看和想：木板上有什么、谁是谁、下一个抓谁、怎么抓。不碰手臂，也不碰相机。
+
+手臂在动的时候，它在另一个进程里提前算好下一个（见 mind.py）。所以大块的数据都留在这里，来回只传小东西。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
+
+from .cameras import CameraView
+from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
+from .collision import CollisionChecker
+from .config import BenchConfig, apply
+from .grasp import Proposals, propose_grasps
+from .kinematics import PiperKinematics
+from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, without
+from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
+from .segment import polygon_mask, roi_polygon
+from .visualize import render_overview
+
+TRIES_PER_OBJECT = 3
+SURE = 0.90                # 预计成功率到这么高就不再比较别的物体，直接抓
+PLAN_S = 6.0               # 一个物体最多花这么久找路线
+STILL_LOOKS = 5             # 伸进来的东西连着这么多眼（每眼隔半秒）一动不动，就当它是放下的物体
+BARE_M = 0.005             # 比板面高不到这么多，就是空的
+HIDDEN = 0.25              # 松手时手臂会挡住物体的这么多，就没法当场确认它动没动
+NEARBY_M = 0.10            # 离下一个要抓的物体这么近的东西，也要确认没动过
+OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
+
+
+@dataclasses.dataclass(eq=False)
+class Thing:
+    """木板上的一个物体。换了照片也还是同一个编号。"""
+
+    id: int
+    obj: DetectedObject
+    color: np.ndarray                  # 主要颜色（BGR）
+    failed: list[FailedGrasp] = dataclasses.field(default_factory=list)
+    gone: bool = False
+    sure: bool = True                  # gone 是照片确认过的；False 是当时手臂挡着，只凭手指的读数
+    why: str = ""                      # 抓不了的原因；空的就是能抓
+    part_of: int | None = None         # 原来和这个编号看成一个，现在分开了
+    grasps: Proposals | None = None
+    target: ScenePerception | None = None
+
+    @property
+    def name(self) -> str:
+        x, y = (self.obj.high - self.obj.low)[:2] * 1000.0
+        return f"{color_name(self.color)}物体 {x:.0f}×{y:.0f}×{self.obj.height_m * 1000:.0f}mm"
+
+
+@dataclasses.dataclass
+class Stage:
+    """认完一张照片的结果：木板上有哪些物体。"""
+
+    number: int                        # 第几次认的
+    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、part_of
+    info: dict[str, Any]               # 给网页看的数
+    fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在
+    back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
+
+
+@dataclasses.dataclass
+class Next:
+    """下一个抓谁、怎么抓。plan 是 None 就是没有能抓的了。"""
+
+    id: int | None
+    name: str
+    plan: PlannedPickAndPlace | None
+    why: dict[int, str]                # 每个没选上的物体的原因
+    text: str
+    summary: dict[str, Any]
+
+
+@dataclasses.dataclass
+class Glance:
+    """松手时拍的一张，和认物体的那张比。ok 就可以接着抓下一个。"""
+
+    ok: bool
+    gone: bool                         # 刚抓的已经不在原处
+    why: str = ""
+    shift_m: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(3))      # 下一个物体挪了多少（left_base）
+    hand: bool = False                 # 有又高又大的东西伸进来了，多半是人手
+
+
+def color_name(bgr: np.ndarray) -> str:
+    h, s, v = (int(x) for x in cv2.cvtColor(np.uint8([[np.clip(bgr, 0, 255)]]), cv2.COLOR_BGR2HSV)[0, 0])
+    if v < 60:
+        return "黑色"
+    if s < 45:
+        return "白色" if v > 170 else "灰色"
+    if h < 22 and v < 150:
+        return "棕色"
+    for top, name in ((8, "红色"), (22, "橙色"), (34, "黄色"), (85, "绿色"), (130, "蓝色"), (160, "紫色")):
+        if h < top:
+            return name
+    return "红色"
+
+
+def _sizes(o: DetectedObject) -> np.ndarray:
+    return np.sort(o.high - np.array([o.low[0], o.low[1], 0.0]))
+
+
+def _same_size(a: DetectedObject, b: DetectedObject) -> bool:
+    """三个方向的尺寸从小到大对得上（倒下、转了方向也算同一个）。"""
+    x, y = _sizes(a), _sizes(b)
+    return bool(np.all(np.abs(x - y) <= 0.012 + 0.30 * np.maximum(x, y)))
+
+
+def _apart(a: DetectedObject, b: DetectedObject) -> float:
+    return float(np.linalg.norm(((a.low + a.high) / 2.0 - (b.low + b.high) / 2.0)[:2]))
+
+
+def _covers(a: DetectedObject, b: DetectedObject) -> float:
+    """b 原来占的地方，有多少现在被 a 占着。"""
+    return float((a.mask_high & b.mask_high).sum() / max(int(b.mask_high.sum()), 1))
+
+
+def _joined(things: list[Thing], gap_m: float = 0.015) -> list[list[Thing]]:
+    """挨得很近的物体分成堆：可能本来就是一个东西被看成了几块，也可能是靠得太紧、单独伸不进手指。"""
+    groups: list[list[Thing]] = []
+    for t in things:
+        tree = cKDTree(t.obj.points)
+        near = [g for g in groups if any(tree.query(p.obj.points, distance_upper_bound=gap_m)[0].min() < gap_m for p in g)]
+        groups = [g for g in groups if not any(g is n for n in near)] + [[t, *(p for g in near for p in g)]]
+    return [g for g in groups if len(g) > 1]
+
+
+def _as_one(group: list[Thing]) -> DetectedObject:
+    """把一堆并成一个整体来抓。"""
+    g = [t.obj for t in group]
+    hid = [p.hidden for p in g if p.hidden is not None]
+    x1, y1, x2, y2 = np.array([p.bbox_high for p in g]).T
+    return dataclasses.replace(
+        g[0], label="+".join(p.label for p in g), points=np.vstack([p.points for p in g]), surface=np.vstack([p.surface if p.surface is not None else p.points for p in g]),
+        hidden=np.vstack(hid) if hid else None, mask_high=np.logical_or.reduce([p.mask_high for p in g]), bbox_high=(int(x1.min()), int(y1.min()), int(x2.max()), int(y2.max())),
+    )
+
+
+def _outline(mask: np.ndarray) -> tuple[list[list[int]], list[int]]:
+    """(轮廓, 离边缘最远的一点)，网页上画圈、写编号用。"""
+    m = mask.astype(np.uint8)
+    c = max(cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=len, default=np.zeros((0, 1, 2), int))
+    if not len(c):
+        return [], [0, 0]
+    d = cv2.distanceTransform(np.pad(m, 1), cv2.DIST_L2, 5)
+    y, x = np.unravel_index(d.argmax(), d.shape)
+    return cv2.approxPolyDP(c, 1.2, True)[:, 0].tolist(), [int(x) - 1, int(y) - 1]
+
+
+class Brain:
+    def __init__(self, cfg: BenchConfig) -> None:
+        self.cfg = cfg
+        self.kin = PiperKinematics(cfg.left_arm)
+        self.checker = CollisionChecker(cfg, self.kin)
+        self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
+        self.number, self._ids = 0, 0
+        self.things: list[Thing] = []
+        self.scene: ScenePerception | None = None        # 拿走的物体已经去掉了
+        self.before: Before | None = None
+        self.views: dict[str, CameraView] = {}
+        self._ahead: tuple[int, ScenePerception] | None = None      # (正被拿走的物体, 假设它已经不在的场景)
+        self._taken = 0                                   # 上次认完以后拿走了几个
+        self._tall: np.ndarray | None = None              # 上一眼看到有东西伸进来时的高度，比一比就知道它动不动
+        self._still = 0                                   # 它连着几眼没动了
+
+    def warm_up(self) -> bool:
+        """把模型读进来，第一次认物体就不用等。"""
+        from .grasp_net import grasp_net
+        from .segment import warm_up_sam
+
+        net = grasp_net()
+        if net is not None:
+            net._torch                                    # noqa: B018 - 读进显存
+        return warm_up_sam()
+
+    # ---------------------------------------------------------------- 认物体
+    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None) -> Stage:
+        """认一遍木板上的全部物体，和原来的对上号。tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西)。画面不可靠时抛 SensingError。"""
+        t0 = time.monotonic()
+        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam)
+        self.number += 1
+        self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
+        self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
+        fate, back = self._who_is_who([*scene.objects, *scene.skipped], tried)
+        if prompt:
+            want = scene.selected if scene.prompt_found else None
+            for t in self.things:
+                if t.obj is not want and not t.why:
+                    t.why = f"不是「{prompt}」"
+        b = scene.basket
+        info = {
+            "num_objects": len(scene.objects),
+            "objects": [{"id": t.id, "label": t.name, "height_cm": round(t.obj.height_m * 100.0, 1), "centroid_m": [round(float(v), 3) for v in t.obj.centroid_left]} for t in self.things if t.obj.graspable],
+            "skipped": [{"label": t.name, "reason": t.obj.reason} for t in self.things if not t.obj.graspable],
+            "basket_rim_cm": round(b.rim_z_m * 100.0, 1), "basket_handle_cm": round(b.handle_max_z_m * 100.0, 1), "basket_found": b.found,
+            "basket_xy_m": [round(float(v), 3) for v in b.center_xy_m], "seconds": round(time.monotonic() - t0, 2),
+        }
+        return Stage(self.number, self.listed(), info, fate, back)
+
+    def listed(self) -> list[dict[str, Any]]:
+        out = []
+        for t in self.things:
+            outline, at = _outline(t.obj.mask_high)
+            out.append({
+                "id": t.id, "name": t.name, "outline": outline, "at": at, "mm": [round(float(v) * 1000) for v in [*(t.obj.high - t.obj.low)[:2], t.obj.height_m]],
+                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "part_of": t.part_of,
+            })
+        return out
+
+    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool] | None) -> tuple[str, list[int]]:
+        """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的)。"""
+        rgb = self.scene.views_board["cam_high"].rgb_bgr
+        color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
+        old = [t for t in self.things if not t.gone]
+        last = next((t for t in old if tried is not None and t.id == tried[0]), None)
+        rest, kept, back = [t for t in old if t is not last], [], []
+
+        def keep(t: Thing, o: DetectedObject) -> None:
+            found.remove(o)
+            back.extend([t.id] if t.gone else [])
+            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, grasps=None, target=None))
+
+        def pair(things: list[Thing], fits) -> None:
+            """一对一配起来，fits(物体, 新照片里的) 越小越像，None 是不可能。"""
+            if not things or not found:
+                return
+            cost = np.array([[1e6 if (c := fits(t, o)) is None else c for o in found] for t in things])
+            for t, o in [(things[i], found[j]) for i, j in zip(*linear_sum_assignment(cost)) if cost[i, j] < 1e6]:
+                keep(t, o)
+                if t in rest:
+                    rest.remove(t)
+
+        looks = lambda t, o: float(np.linalg.norm(t.color - color[id(o)]))        # noqa: E731
+        # 先认没动过的，再认被碰动了的
+        here = lambda t, o: _apart(t.obj, o) + looks(t, o) / 5000 if _apart(t.obj, o) < 0.025 and (_same_size(t.obj, o) or min(_covers(o, t.obj), _covers(t.obj, o)) > 0.6) else None        # noqa: E731
+        pair(list(rest), here)
+        pair([t for t in self.things if t.gone and not t.sure and t is not last], here)
+        pair(list(rest), lambda t, o: _apart(t.obj, o) + looks(t, o) / 500 if _apart(t.obj, o) < 0.15 and _same_size(t.obj, o) and looks(t, o) < 60 else None)
+
+        fate = "gone"
+        if last is not None:
+            reach = float(np.linalg.norm((last.obj.high - last.obj.low)[:2])) / 2.0 + 0.04
+            area = lambda o: float(np.prod((o.high - o.low)[:2]))        # noqa: E731
+            here = [o for o in found if _covers(o, last.obj) > 0.25]
+            if tried[1]:           # 手指说一直夹着：只看原来的地方空了没有
+                same = [o for o in here if _covers(o, last.obj) > 0.6 and _same_size(last.obj, o)]
+                fate = "left" if same else "part" if here else "gone"
+                again = max(same or here, key=lambda o: _covers(o, last.obj), default=None)
+            else:                  # 没夹住：可能倒了、滚开了，找大小一样的，或者原地附近多出来的
+                same = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60] or here or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)]
+                again = min(same, key=lambda o: _apart(last.obj, o), default=None)
+                fate = "left" if again is not None else "gone"
+            if again is not None:
+                if fate == "part":
+                    last.failed = []
+                keep(last, again)
+            else:
+                last.gone = True
+
+        for o in found:
+            whole = next((t for t in old if _covers(t.obj, o) > 0.6), None)        # 原来和别的看成了一个，现在分开了
+            self._ids += 1
+            kept.append(Thing(self._ids, o, color[id(o)], part_of=whole.id if whole is not None else None))
+        for t in kept:
+            if not t.obj.graspable:
+                t.why = t.obj.reason
+            elif len(t.failed) >= TRIES_PER_OBJECT:
+                t.why = f"换了 {len(t.failed)} 种抓法都没抓起来" + self._cut_hint(t)
+        self.things = sorted(kept, key=lambda t: t.id)
+        return fate if last is not None else "", back
+
+    @staticmethod
+    def _cut_hint(t: Thing) -> str:
+        return "。它有一部分在相机画面外，往木板中间挪一挪就好抓了" if t.obj.cut_off else ""
+
+    # ---------------------------------------------------------------- 选下一个
+    def next(self, start: list[np.ndarray], wanted: list[int] | None = None, leaving: int | None = None) -> Next:
+        """下一个抓谁、怎么抓。
+
+        start: 从哪出发（几个点依次经过）。wanted: 只抓这些，按这个顺序；None 是都要。leaving: 正被拿走的那个，按它已经不在了来算。
+        """
+        scene = self._after(leaving)
+        there = [t for t in self.things if not t.gone and t.id != leaving]
+        why = {t.id: t.why for t in there if t.why}
+        todo = [t for t in there if not t.why and (wanted is None or t.id in wanted)]
+        if leaving is None or self._taken < OFTEN:
+            for things in self._in_turn(scene, todo, wanted, start, why):
+                t1, t = time.monotonic(), things[0]
+                failed = [f for x in things for f in x.failed]
+                plan, stats = self.planner.plan(t.target, t.grasps, start, home=self.cfg.left_arm.look, avoid=failed, time_limit_s=PLAN_S)
+                if plan is None:
+                    if len(things) == 1:
+                        why[t.id] = explain_failure(stats) + self._cut_hint(t)
+                        if leaving is None:
+                            t.why = why[t.id]
+                    continue
+                c, name = plan.candidate, t.name if len(things) == 1 else f"挨在一起的 {len(things)} 个"
+                text = f"{name}：预计成功率 {c.score * 100:.0f}%，夹宽 {c.width_m * 1000:.0f}mm，规划 {time.monotonic() - t1:.1f}s"
+                summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
+                plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
+                return Next(t.id, name, plan, why, text, summary)
+        return Next(None, "", None, why, "", {"ok": False, "why": list(why.values())})
+
+    def _after(self, leaving: int | None) -> ScenePerception:
+        """leaving 拿走以后的场景。"""
+        if leaving is None:
+            return self.scene
+        if self._ahead is None or self._ahead[0] != leaving:
+            t = next(t for t in self.things if t.id == leaving)
+            self._ahead = (leaving, without(self.cfg, self.scene, t.obj))
+        return self._ahead[1]
+
+    def _in_turn(self, scene: ScenePerception, todo: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[list[Thing]]:
+        """按顺序给出要试的物体（算好了抓法）。没指定顺序时，有把握的先抓，其余按预计成功率从高到低。"""
+        def ready(t: Thing, obj: DetectedObject) -> bool:
+            t.target = retarget(self.cfg, scene, obj)
+            t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
+            if not t.grasps.candidates:
+                why[t.id] = t.grasps.reason + self._cut_hint(t)
+            return bool(t.grasps.candidates)
+
+        if wanted is not None:
+            for t in sorted(todo, key=lambda t: wanted.index(t.id)):
+                if ready(t, t.obj):
+                    yield [t]
+            groups = [g for g in _joined(todo)]
+        else:
+            hidden, unsure = self._hidden_from(start[0]) if len(start) > 1 else None, []
+            seen = lambda t: hidden is None or float(hidden[t.obj.mask_high].mean()) < HIDDEN        # noqa: E731
+            for t in sorted(todo, key=lambda t: (not seen(t), -len(t.obj.points))):
+                if not ready(t, t.obj):
+                    continue
+                if t.grasps.candidates[0].score >= SURE and not t.failed and seen(t):
+                    yield [t]
+                else:
+                    unsure.append(t)
+            for t in sorted(unsure, key=lambda t: -t.grasps.candidates[0].score * (0.5 if t.failed else 1.0) * (1.0 if seen(t) else 0.8)):
+                yield [t]
+            groups = _joined(todo)
+        # 都不行时，把挨在一起的当成一个整体来抓
+        for g in groups:
+            whole = _as_one(g)
+            if ready(g[0], whole):
+                yield g
+
+    def _hidden_from(self, q: np.ndarray, opening_m: float = 0.08) -> np.ndarray:
+        """手臂在 q 时挡住的像素。"""
+        view = self.scene.views_board["cam_high"]
+        H, W = view.depth_m.shape
+        uv = np.round(view.project(apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m)))).astype(np.int32)
+        uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
+        m = np.zeros((H, W), dtype=np.uint8)
+        m[uv[:, 1], uv[:, 0]] = 1
+        return cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8)), np.ones((9, 9), np.uint8)) > 0
+
+    # ---------------------------------------------------------------- 再看一眼
+    def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
+        """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming 和它旁边的东西动没动，有没有多出什么。"""
+        view = dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam)
+        now = self.before.after(view, self._hidden_from(q, opening_m))
+        there = [t for t in self.things if not t.gone]
+        gone_masks = [t.obj.mask_high for t in self.things if t.gone]
+        last, up = (next((t for t in there if t.id == i), None) for i in (taken, upcoming))
+        board = polygon_mask(view.depth_m.shape, roi_polygon(view, self.cfg, 0.0), roi_polygon(view, self.cfg, 0.10))
+        before, self._tall = self._tall, None
+        if now.new_things(board, BIG_M) > BIG_PX:
+            self._tall = np.nan_to_num(now.rise)
+            tall = (self._tall > BIG_M) & board & ~now.hidden
+            self._still = self._still + 1 if before is not None and float((np.abs(self._tall - before)[tall] > 0.02).mean()) < 0.05 else 0
+            hand = now.reached_into(board) and self._still < STILL_LOOKS
+            return Glance(False, False, "有东西伸到木板上方了" if hand else "有物体被碰动了", hand=hand)
+        self._still = 0
+        if last is not None:
+            m = last.obj.mask_high & ~now.hidden
+            last.sure = bool(m.sum() > 0.4 * last.obj.mask_high.sum())      # 手臂挡住了原来的地方：先信手指的读数，下次认的时候再核对
+            if last.sure:
+                h = now.height[m]
+                low = float(np.nanmean(np.abs(h) < max(BARE_M, 0.3 * last.obj.height_m))) if np.isfinite(h).any() else 0.0
+                others = np.logical_or.reduce([t.obj.mask_high for t in there if t is not last] or [np.zeros_like(m)])
+                if last.obj.height_m < 2 * BARE_M:           # 薄的看高度分不清，看图案
+                    look = now.look(last.obj.mask_high, others)
+                    low = 0.0 if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4 else 1.0
+                if low < 0.7:
+                    return Glance(False, False, "原来的地方还有东西")
+            last.gone = True
+            self.scene, self._ahead = self._after(last.id), None
+            self._taken += 1
+            gone_masks.append(last.obj.mask_high)
+            there.remove(last)
+        everything = np.logical_or.reduce([t.obj.mask_high for t in self.things] or [np.zeros(view.depth_m.shape, bool)])
+        extra = now.new_things(board & ~cv2.dilate(everything.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool))
+        if extra > NEW_PX:
+            return Glance(False, True, "木板上多出了东西")
+        shift = np.zeros(3)
+        near = [t for t in there if up is None or t is up or _gap(t.obj, up.obj) < NEARBY_M]
+        for t in sorted(near, key=lambda t: t is not up):
+            others = np.logical_or.reduce([x.obj.mask_high for x in there if x is not t] + gone_masks + [np.zeros(view.depth_m.shape, bool)])
+            look = now.look(t.obj.mask_high, others)
+            if look.seen <= 0.75:
+                if t is up:
+                    return Glance(False, True, "手臂挡住了下一个物体")
+                continue
+            px = float(np.hypot(*look.shift_px))
+            if not look.same or (px > SAME_PX * 2 and t is not up):
+                return Glance(False, True, "有物体被碰动了")
+            if t is up and px > SAME_PX:
+                shift = self._on_board(view, t, look.shift_px)
+                if float(np.linalg.norm(shift)) > MAX_MOVED_M / 2:
+                    return Glance(False, True, "下一个物体被碰动了")
+        return Glance(True, True, shift_m=shift)
+
+    def _on_board(self, view: CameraView, t: Thing, px: np.ndarray) -> np.ndarray:
+        """图上挪了 px 像素，在 left_base 里是水平方向的多少米（按物体顶面的高度算）。"""
+        def at(u: float, v: float) -> np.ndarray:
+            ray = view.T_left_cam[:3, :3] @ [(u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0]
+            o = view.T_left_cam[:3, 3]
+            return o + ray * (t.obj.height_m - o[2]) / ray[2]
+
+        ys, xs = np.nonzero(t.obj.mask_high)
+        c = np.array([xs.mean(), ys.mean()])
+        return self.cfg.T_left_board[:3, :3] @ (at(*(c + px)) - at(*c))
+
+    # ---------------------------------------------------------------- 记事
+    def missed(self, number: int, plan: PlannedPickAndPlace) -> int:
+        """编号 number 的物体这样抓没抓住，记下来，下次换一种。返回已经试过几次。"""
+        t = next((t for t in self.things if t.id == number), None)
+        if t is None:
+            return 0
+        t.failed.append(FailedGrasp.of(plan))
+        if len(t.failed) >= TRIES_PER_OBJECT:
+            t.why = f"换了 {len(t.failed)} 种抓法都没抓起来" + self._cut_hint(t)
+        return len(t.failed)
+
+    def draw(self, plan: PlannedPickAndPlace | None, out: Path, summary: dict[str, Any] | None = None) -> Path:
+        """画一张给人看的示意图，连同计划一起存下来。"""
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "plan_summary.json").write_text(json.dumps(summary or {"ok": plan is not None}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        scene = self.scene if plan is None else dataclasses.replace(self.scene, selected=plan.obj)
+        return render_overview(self.cfg, self.views, scene, plan, out / "overview.png")
+
+
+def _gap(a: DetectedObject, b: DetectedObject) -> float:
+    """两个物体的外框在水平方向上离多远。"""
+    return float(np.linalg.norm(np.maximum(0.0, np.maximum(a.low - b.high, b.low - a.high))[:2]))
