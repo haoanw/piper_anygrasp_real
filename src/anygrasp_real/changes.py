@@ -34,7 +34,8 @@ class Moved:
 
     @property
     def same(self) -> bool:
-        return self.seen > 0.75 and self.score > SAME_SCORE and abs(self.height_change_m) < 0.006 and self.odd < 0.25
+        """看得见的部分没动过。"""
+        return self.score > SAME_SCORE and abs(self.height_change_m) < 0.006 and self.odd < 0.25
 
 
 def _pattern(gray: np.ndarray) -> np.ndarray:

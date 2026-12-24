@@ -36,6 +36,7 @@ ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么�
 EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里就是空的（空手合到底读数是 1.5~4.5 mm）
 APPROACH_MPS = 0.16             # 速度 100% 时，伸下去的指尖最快这么快
 RELEASE_M, FREE_M = 0.024, 0.009       # 松手时比夹着张开这么多；张开到这么多，东西就算松开了
+STEADY_RAD = 0.01               # 离目标不到这么多（0.6°，手上约 5 mm），拍的照片就不糊，也对得上读到的关节角
 FULL_FRAMES, QUICK_FRAMES = 6, 2       # 认物体的照片用几帧深度取中值；只是看一眼用几帧
 
 
@@ -408,17 +409,21 @@ class PickPipeline:
             return Got(False, "抬起时滑掉了", touched)
         self.step("lift", "error" if lost else "done")
         self.step("drop", "running")
-        photo = self.snap(QUICK_FRAMES)
-        q, w = arm.read()
+        w = arm.read()[1]
         got = Got(not lost, "搬运途中掉了" if lost else "已在竹篮里松手", min(touched, w), at_basket=True)
-        open_all = float(self.cfg.safety["gripper_open_m"])
+        release = min(float(self.cfg.safety["gripper_open_m"]), w + RELEASE_M)
         if not lost:
-            arm.spread(min(open_all, w + RELEASE_M), enough_m=w + FREE_M)
+            arm.fingers(release)
+        arm.settle(STEADY_RAD, 0.4)              # 指令走完了，手臂还要一会儿才真正停下；手指正好趁这时候张开
+        photo = self.snap(QUICK_FRAMES)
+        q, opening = arm.read()
+        if not lost:
+            arm.spread(release, enough_m=w + FREE_M)
         if not lost:
             try:
                 views = self._wait(photo, arm)
                 self._save(save_snapshot, {"cam_high": views["cam_high"]}, run_dir / "drop", small=True)
-                look = self.mind.ask("glance", views["cam_high"], q, w, nxt.id)
+                look = self.mind.ask("glance", views["cam_high"], q, opening, nxt.id)
                 got.glance = self._wait(look, arm)
             except OperatorStopped:
                 raise

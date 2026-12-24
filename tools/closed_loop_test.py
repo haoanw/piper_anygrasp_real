@@ -2,6 +2,7 @@
 
 用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many|flow|crowded]
 single 是一个物体，many 是散开的 2~4 个，flow 是散开的 5~8 个，crowded 是紧挨着的 5~8 个。
+PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，不让程序自己挑先抓哪个。
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。SPEED 是速度百分比，默认 50。
 仿真里有自己的时钟：手臂走路、手指张合、拍照、后台计算都要花时间，所以"几秒一个"和真机差不多。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
@@ -222,7 +223,11 @@ class Bench:
         pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))
         t0, trouble = time.time(), ""
         try:
-            res = pipe.run(max_attempts=4 * len(items) + 2, speed_percent=int(os.environ.get("SPEED", "50")))
+            stage, picks = None, None
+            if os.environ.get("PICKS") == "1":            # 像人在网页上点选一样：先看一眼，再按随便的顺序全点上
+                stage = pipe.see(arm)
+                picks = [int(i) for i in rng.permutation([o["id"] for o in stage.objects if o["state"] == "free"])]
+            res = pipe.run(picks=picks, known=stage, max_attempts=4 * len(items) + 2, speed_percent=int(os.environ.get("SPEED", "50")))
         except (SensingError, RobotError) as exc:
             res, trouble = None, str(exc)
         arm.calm()

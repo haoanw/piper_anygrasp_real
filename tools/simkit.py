@@ -436,6 +436,23 @@ def _tint(parts: list[trimesh.Trimesh]) -> np.ndarray:
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0].astype(np.float32)
 
 
+_skins: dict[int, tuple] = {}
+
+
+def _skin(parts: list[trimesh.Trimesh], seed: int | None) -> tuple[np.ndarray, np.ndarray]:
+    """物体表面的采样点和法向。seed 是 None 时每次都用同一批点，算过一次就存着。"""
+    if seed is None and id(parts) in _skins:
+        return _skins[id(parts)][1:]
+    mesh = trimesh.util.concatenate(parts)
+    s, fi = trimesh.sample.sample_surface(mesh, 260000, seed=len(mesh.faces) if seed is None else seed)
+    got = (parts, np.asarray(s), np.asarray(mesh.face_normals[fi]))
+    if seed is None:
+        if len(_skins) > 30:
+            _skins.clear()
+        _skins[id(parts)] = got
+    return got[1:]
+
+
 def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.ndarray]], base_views: dict[str, CameraView], rng: np.random.Generator,
                  blur_px: float = 5.0, noise_m: float = 0.0011, xy_err_m: float = 0.0015, scene: int | None = None) -> tuple[dict[str, CameraView], list[np.ndarray]]:
     """返回带物体的两台相机画面，以及 cam_high 里每个物体的真实轮廓。
@@ -459,9 +476,8 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         shade = np.zeros((H, W), np.float32)
         owner = np.full((H, W), -1)
         for k, (parts, T) in enumerate(parts_T):
-            mesh = trimesh.util.concatenate(parts)
-            s, fi = trimesh.sample.sample_surface(mesh, 260000, seed=int(rng.integers(1 << 30)) if scene is None else len(mesh.faces))
-            nrm = mesh.face_normals[fi] @ T[:3, :3].T
+            s, nrm = _skin(parts, int(rng.integers(1 << 30)) if scene is None else None)
+            nrm = nrm @ T[:3, :3].T
             w = s @ T[:3, :3].T + T[:3, 3]
             w = w + off
             w[:, 2] += fit.a * w[:, 0] + fit.b * w[:, 1] + fit.c   # 放在这台相机"看到的"板面上
@@ -531,7 +547,7 @@ def paint_gripper(views: dict[str, CameraView], T_board_link6: np.ndarray, openi
             v.rgb_bgr[:] = np.clip(v.rgb_bgr * (1 - a) + rng.normal(tone, 6, v.rgb_bgr.shape[:2])[..., None] * a, 0, 255).astype(np.uint8)
 
 
-def paint_arm(views: dict[str, CameraView], arm: np.ndarray, rng: np.random.Generator, spread_m: float = 0.007) -> None:
+def paint_arm(views: dict[str, CameraView], arm: np.ndarray, rng: np.random.Generator, spread_m: float = 0.0025) -> None:
     """把整条手臂画进照片：颜色和深度都画，边缘往外胖几个像素，像真的深度相机那样。arm: 手臂表面的点（木板坐标系）。"""
     for v in views.values():
         c = (arm - v.T_left_cam[:3, 3]) @ v.T_left_cam[:3, :3]
@@ -542,7 +558,7 @@ def paint_arm(views: dict[str, CameraView], arm: np.ndarray, rng: np.random.Gene
         for (x, y), z in zip(uv, c[:, 2]):
             if -60 < x < W + 60 and -60 < y < H + 60:
                 cv2.circle(front, (int(round(x)), int(round(y))), int(np.ceil(v.fx * spread_m / z)), float(z), -1)
-        front = cv2.morphologyEx(front, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))          # 补上点和点之间的缝
+        front = cv2.morphologyEx(front, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))          # 补上点和点之间的缝，外轮廓不变胖
         scene = np.where(np.isfinite(v.depth_m), v.depth_m, 9.0)
         near = _nearer(front, int(rng.integers(1, 5)), int(rng.integers(1, 5)))
         hit, fat = front < scene - 0.004, near < scene - 0.004

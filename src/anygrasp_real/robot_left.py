@@ -35,6 +35,7 @@ QUIET_RAD, QUIET_S = 0.0005, 0.10            # 或者这么久几乎不动了
 APPROACH_TOL_RAD = 0.15     # 伸下去的途中落后指令这么多，说明手指撞到了东西
 PRESSED_RAD = 0.008         # 到了终点还差这么多，说明手指顶在了东西上
 BRAKE_S = 0.30              # 中途叫停时，沿着路线用这么久刹住
+COAST = 0.6                 # 急停时手臂还落后指令一截，停在这一截的这么多处，不往回弹
 GRIP_LAG_M = 0.0015         # 合爪时读数比目标大这么多，说明手指碰到了东西（咖啡程序在这只夹爪上验证过）
 SQUEEZE_M, SQUEEZE_S = 0.005, 0.15           # 碰到以后再收这么多，把东西夹紧，等这么久
 QUICK_M = 0.006             # 合爪的第一下收到比预计宽度窄这么多
@@ -382,19 +383,22 @@ class SafeLeftArm(Moves):
         self._arm.command(limited, self._grip_target_m, self._safety)
         self._last_cmd = limited.copy()
 
-    def hold_here(self) -> None:
-        """停在现在的位置。"""
+    def hold_here(self, coasting: bool = False) -> None:
+        """停在现在的位置。coasting: 手臂正走着、没被挡住，它收到指令前还会往前滑一点，就停在滑到的地方，免得冲过头再弹回来。"""
         if not self.moves or self._arm is None:
             return
         try:
-            self._last_cmd = None
-            self._send_joints(self.read()[0])
+            q = self.read()[0]
+            if coasting and self._last_cmd is not None:
+                q = q + COAST * (self._last_cmd - q)
+            self._arm.command(q, self._grip_target_m, self._safety)
+            self._last_cmd = q
         except Exception:
             pass
 
     def _check_stop(self) -> None:
         if self._is_stopped():
-            self.hold_here()
+            self.hold_here(coasting=True)
             raise OperatorStopped("收到停止指令，左臂已立即保持在当前位置")
 
     def close(self) -> None:
@@ -407,7 +411,7 @@ class SafeLeftArm(Moves):
         if self._arm is not None:
             try:
                 if self.moves:
-                    self.hold_here()
+                    self.hold_here(coasting=True)
                 disconnect = getattr(self._arm._robot, "disconnect", None)
                 if disconnect is not None:
                     disconnect()

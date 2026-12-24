@@ -29,11 +29,15 @@ from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
 SURE = 0.90                # 预计成功率到这么高就不再比较别的物体，直接抓
+WORTH = 0.80               # 指定了顺序时，把握低于这个的先放一放：仿真里低于 80% 的，实际只有一两成能抓起来，等旁边空出来把握就高了
 PLAN_S = 6.0               # 一个物体最多花这么久找路线
 STILL_LOOKS = 5             # 伸进来的东西连着这么多眼（每眼隔半秒）一动不动，就当它是放下的物体
 BARE_M = 0.005             # 比板面高不到这么多，就是空的
 HIDDEN = 0.25              # 松手时手臂会挡住物体的这么多，就没法当场确认它动没动
 NEARBY_M = 0.10            # 离下一个要抓的物体这么近的东西，也要确认没动过
+CLOSE_M = 0.03             # 离刚抓走的物体这么近，就可能被带着动了，得看见了才算没动
+ARM_DOTS_M = 0.014         # 手臂表面的点大约隔这么远
+SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
 
 
@@ -307,6 +311,9 @@ class Brain:
                     continue
                 c, name = plan.candidate, t.name if len(things) == 1 else f"挨在一起的 {len(things)} 个"
                 text = f"{name}：预计成功率 {c.score * 100:.0f}%，夹宽 {c.width_m * 1000:.0f}mm，规划 {time.monotonic() - t1:.1f}s"
+                before = [x for x in todo if wanted is not None and wanted.index(x.id) < wanted.index(t.id)]
+                if before:
+                    text += f"（排在它前面的 {len(before)} 个现在被旁边的挤着，不好抓，放到后面）"
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
                 self._coming = t.id if leaving is not None else None
@@ -323,7 +330,7 @@ class Brain:
         return self._ahead[1]
 
     def _in_turn(self, scene: ScenePerception, todo: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[list[Thing]]:
-        """按顺序给出要试的物体（算好了抓法）。没指定顺序时，有把握的先抓，其余按预计成功率从高到低。"""
+        """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，按预计成功率从高到低。"""
         def ready(t: Thing, obj: DetectedObject) -> bool:
             t.target = retarget(self.cfg, scene, obj)
             t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
@@ -332,9 +339,15 @@ class Brain:
             return bool(t.grasps.candidates)
 
         if wanted is not None:
+            later = []
             for t in sorted(todo, key=lambda t: wanted.index(t.id)):
                 if ready(t, t.obj):
-                    yield [t]
+                    if t.grasps.candidates[0].score >= WORTH:
+                        yield [t]
+                    else:
+                        later.append(t)
+            for t in sorted(later, key=lambda t: -t.grasps.candidates[0].score):
+                yield [t]
             groups = [g for g in _joined(todo)]
         else:
             hidden, unsure = self._hidden_from(start[0]) if len(start) > 1 else None, []
@@ -358,12 +371,19 @@ class Brain:
     def _hidden_from(self, q: np.ndarray, opening_m: float = 0.08) -> np.ndarray:
         """手臂在 q 时挡住的像素。"""
         view = self.scene.views_board["cam_high"]
-        H, W = view.depth_m.shape
-        uv = np.round(view.project(apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m)))).astype(np.int32)
-        uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
-        m = np.zeros((H, W), dtype=np.uint8)
-        m[uv[:, 1], uv[:, 0]] = 1
-        return cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8)), np.ones((9, 9), np.uint8)) > 0
+        (H, W), pad = view.depth_m.shape, 40
+        p = apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m))
+        z = (p - view.T_left_cam[:3, 3]) @ view.T_left_cam[:3, 2]
+        p, z = p[z > 0.05], z[z > 0.05]
+        uv = np.round(view.project(p)).astype(np.int32) + pad
+        inside = (uv[:, 0] >= 0) & (uv[:, 0] < W + 2 * pad) & (uv[:, 1] >= 0) & (uv[:, 1] < H + 2 * pad)
+        m = np.zeros((H + 2 * pad, W + 2 * pad), np.uint8)
+        for near, far in ((0.05, 0.22), (0.22, 0.32), (0.32, 0.50), (0.50, 9.0)):       # 离相机越近，点和点之间在画面上隔得越开
+            at, one = uv[inside & (z >= near) & (z < far)], np.zeros_like(m)
+            one[at[:, 1], at[:, 0]] = 1
+            gap = max(13, int(view.fx * ARM_DOTS_M / max(near, 0.15))) | 1
+            m |= cv2.morphologyEx(one, cv2.MORPH_CLOSE, np.ones((gap, gap), np.uint8))
+        return cv2.dilate(m[pad:-pad, pad:-pad], np.ones((9, 9), np.uint8)) > 0
 
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
@@ -409,10 +429,10 @@ class Brain:
         for t in sorted(near, key=lambda t: t is not up):
             others = np.logical_or.reduce([x.obj.mask_high for x in there if x is not t] + gone_masks + [np.zeros(view.depth_m.shape, bool)])
             look = now.look(t.obj.mask_high, others)
-            if look.seen <= 0.75:
-                if t is up:
+            if look.seen <= SOME:
+                if t is up and last is not None and _gap(t.obj, last.obj) < CLOSE_M:
                     return Glance(False, True, "手臂挡住了下一个物体")
-                continue
+                continue                             # 看不见，但离刚抓的那个远，不会被碰到
             px = float(np.hypot(*look.shift_px))
             if not look.same or (px > SAME_PX * 2 and t is not up):
                 return Glance(False, True, "有物体被碰动了")
