@@ -100,7 +100,7 @@ def _finger_pts(opening_mm: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 class DistanceField:
-    """一块空间里到障碍点云的距离，做成格子：查表很快，一次能查几百万个点。只用来粗筛，最后都要用 check_state 细查。"""
+    """一块空间里到障碍点云的距离，做成格子：查表很快，一次能查几百万个点。只用来粗筛，最后都要用 check_states 细查。"""
 
     def __init__(self, points: np.ndarray, low: np.ndarray, high: np.ndarray, cell: float = 0.006) -> None:
         self.low, self.cell = np.asarray(low, dtype=np.float64), cell
@@ -110,12 +110,60 @@ class DistanceField:
         free = np.ones(self.shape, dtype=bool)
         free[tuple(ij.T)] = False
         self.dist = (distance_transform_edt(free) * cell).astype(np.float32) if len(ij) else np.full(self.shape, FAR_M, dtype=np.float32)
+        self._flat, self._step = self.dist.ravel(), np.array([self.shape[1] * self.shape[2], self.shape[2], 1])
 
     def __call__(self, p: np.ndarray) -> np.ndarray:
-        ij = np.round((p - self.low) / self.cell).astype(np.int32)
+        ij = np.round((p - self.low) / self.cell).astype(np.int64)
         ok = np.all((ij >= 0) & (ij < self.shape), axis=-1)
-        ij = np.where(ok[..., None], ij, 0)
-        return np.where(ok, self.dist[ij[..., 0], ij[..., 1], ij[..., 2]], FAR_M)
+        return np.where(ok, self._flat[np.where(ok, ij @ self._step, 0)], FAR_M).astype(np.float32)
+
+
+def close_to(points: np.ndarray, p: np.ndarray, reach_m: float) -> np.ndarray:
+    """p (N, 3) 里哪些点离 points 不到 reach_m。先查格子，拿不准的才精确算。"""
+    out = np.zeros(len(p), dtype=bool)
+    if not len(points) or not len(p):
+        return out
+    lo, hi = points.min(0) - reach_m, points.max(0) + reach_m
+    idx = np.flatnonzero(np.all((p > lo) & (p < hi), axis=1))
+    field = DistanceField(points, lo - 0.01, hi + 0.01, 0.008)
+    rough, miss = field(p[idx]), 1.75 * field.cell
+    out[idx[rough < reach_m - miss]] = True
+    ask = idx[np.abs(rough - reach_m) <= miss]
+    out[ask] = cKDTree(points).query(p[ask], distance_upper_bound=reach_m)[0] < reach_m
+    return out
+
+
+def one_per_cell(p: np.ndarray, cell: float) -> np.ndarray:
+    """每个小格子里只留第一个点，返回留下的点的序号。"""
+    k = np.floor(p / cell).astype(np.int64)
+    k -= k.min(0) if len(k) else 0
+    size = k.max(0) + 1 if len(k) else np.ones(3, dtype=np.int64)
+    return np.unique((k[:, 0] * size[1] + k[:, 1]) * size[2] + k[:, 2], return_index=True)[1]
+
+
+class Cloud:
+    """障碍点云。先查格子，再只对有可能最近的那些点精确求距离：结果和逐点查一样，快十几倍。"""
+
+    def __init__(self, points: np.ndarray) -> None:
+        self.points = np.asarray(points, dtype=np.float64)
+        self.tree = cKDTree(self.points) if len(self.points) >= 10 else None
+        if self.tree is not None:
+            edge = FAR_M + 0.012            # 离这块范围比这还远的点，到点云的距离一定超过 FAR_M
+            self.field = DistanceField(self.points, self.points.min(0) - edge, self.points.max(0) + edge)
+            self.miss = 1.75 * self.field.cell      # 格子里的距离最多差这么多（查的点和障碍点各取整一次）
+
+    def gap(self, p: np.ndarray) -> np.ndarray:
+        """p (N, M, 3)：每组 M 个点到点云的最小距离 (N,)，最多算到 FAR_M。"""
+        out = np.full(len(p), FAR_M)
+        if self.tree is None or not p.shape[1]:
+            return out
+        rough = self.field(p)
+        near = rough.min(1)
+        pick = (rough <= near[:, None] + 2.0 * self.miss) & (rough < FAR_M + self.miss)
+        i, j = np.nonzero(pick)
+        if len(i):
+            np.minimum.at(out, i, np.minimum(self.tree.query(p[i, j], distance_upper_bound=FAR_M)[0], FAR_M))
+        return out
 
 
 class CollisionChecker:
@@ -150,6 +198,7 @@ class CollisionChecker:
             self.fixed_boxes.append((name, c - TOP_CAMERA_LO_M, c + TOP_CAMERA_HI_M))
             lo, hi = np.array([post_lo[0], post_lo[1], c[2] - 0.03]), np.array([c[0], c[1] + 0.02, c[2] + 0.03])
             self.fixed_boxes.append((f"{name}_mount", lo, hi))
+        self.base_trees = {name: cKDTree(self.links[name]) for name in ("link1", "link2", "link3", "link4")}
         self.other_arm_y = float(cfg.safety.get("other_arm_y_limit_m", cfg.bench["other_arm_y_left"]))
         self.table_below_board = float(cfg.safety["table_below_board_m"])
 
@@ -199,120 +248,105 @@ class CollisionChecker:
         pts = self.arm_points(q, opening_m)
         return np.concatenate([pts[k] for k in ("link1", "link2", "link3", "link4", "link5", "link6", "gripper", "finger_l", "finger_r", "camera")], axis=0)
 
-    def check_state(
-        self,
-        q: np.ndarray,
-        opening_m: float,
-        *,
-        obs_tree: cKDTree | None = None,
-        min_obs_gap: float | None = None,
-        min_fixture_gap: float | None = None,
-        min_table_gap: float | None = None,
-        carried: np.ndarray | None = None,
-    ) -> tuple[bool, dict[str, float], str]:
-        """检查单个关节构型的全套安全间隙。carried: 夹着的物体在 link6 坐标系里的点 (M, 3)。"""
-        fw_lo, fw_hi = self.kin.rig.joint_limits[:, 0], self.kin.rig.joint_limits[:, 1]
-        fw_margin = float(np.min(np.minimum(q - fw_lo, fw_hi - q)))
-        if not np.all(np.isfinite(q)) or fw_margin < 0.012:
-            return False, {"joint_margin": fw_margin}, f"joint_limit({fw_margin*1000:.1f}mrad)"
+    def _base_gap(self, poses: dict[str, np.ndarray], p: np.ndarray) -> np.ndarray:
+        """p (N, M, 3) 离左臂自己的底座、大臂、小臂多远 (N,)，最多算到 FAR_M。"""
+        out = np.full(len(p), FAR_M)
+        for name, tree in self.base_trees.items():
+            T = poses[name]
+            local = np.matmul(p - T[:, None, :3, 3], T[:, :3, :3])
+            out = np.minimum(out, tree.query(local, distance_upper_bound=FAR_M)[0].min(1))
+        return out
 
-        min_obs = float(self.cfg.safety["min_obstacle_clearance_m"] if min_obs_gap is None else min_obs_gap)
-        min_fix = float(self.cfg.safety["min_fixture_clearance_m"] if min_fixture_gap is None else min_fixture_gap)
-        min_tbl = float(self.cfg.safety["min_table_clearance_m"] if min_table_gap is None else min_table_gap)
-
-        p = self.arm_points(q, opening_m)
-        moving = np.concatenate([p[k] for k in ("link3", "link4", "link5", "link6", "gripper", "finger_l", "finger_r", "camera")], axis=0)
-        whole = np.concatenate([moving, p["link2"]], axis=0)
-        base_links = np.concatenate([p[k] for k in ("link1", "link2", "link3", "link4")], axis=0)
-        above = self.cfg.height_above_board(moving)
-        n_fin = len(p["finger_l"]) + len(p["finger_r"])
-        is_fin = np.zeros(len(moving), dtype=bool)
-        is_fin[len(moving) - len(p["camera"]) - n_fin : len(moving) - len(p["camera"])] = True
-        (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
-        over = (
-            (moving[:, 0] > x0 - BOARD_EDGE_M) & (moving[:, 0] < x1 + BOARD_EDGE_M)
-            & (moving[:, 1] > y0 - BOARD_EDGE_M) & (moving[:, 1] < y1 + BOARD_EDGE_M)
-        )
-
-        gaps: dict[str, float] = {
-            "joint_margin": self.kin.clearance(q),
-            "table_gap": float(above.min() + self.table_below_board),
-            "finger_board_gap": float(above[over & is_fin].min()) if (over & is_fin).any() else 1.0,
-            "body_board_gap": float(above[over & ~is_fin].min()) if (over & ~is_fin).any() else 1.0,
-            "other_arm_gap": float(whole[:, 1].min() - self.other_arm_y),
-        }
-        base_tree = cKDTree(base_links)
-        gaps["cam_self_gap"] = _tree_gap(base_tree, p["camera_body"])
+    def _boxes_gap(self, p: np.ndarray, need: float) -> dict[str, np.ndarray]:
+        """p (N, M, 3) 离每个固定障碍盒多远。先按整组点的外包盒算，够远的就不再逐点算。"""
+        lo_p, hi_p, out = p.min(1), p.max(1), {}
         for name, lo, hi in self.fixed_boxes:
-            gaps[f"{name}_gap"] = _box_gap(whole, lo, hi)
+            gap = np.linalg.norm(np.maximum(np.maximum(lo - hi_p, lo_p - hi), 0.0), axis=1)
+            for i in np.flatnonzero(gap < need):
+                gap[i] = _box_gap(p[i], lo, hi)
+            out[name] = gap
+        return out
 
-        if gaps["table_gap"] < min_tbl:
-            return False, gaps, f"table_collision({gaps['table_gap']*1000:.1f}mm)"
-        if gaps["finger_board_gap"] < FINGER_BOARD_GAP_M:
-            return False, gaps, f"finger_board({gaps['finger_board_gap']*1000:.1f}mm)"
-        if gaps["body_board_gap"] < BODY_BOARD_GAP_M:
-            return False, gaps, f"body_board({gaps['body_board_gap']*1000:.1f}mm)"
-        if gaps["other_arm_gap"] < 0.0:
-            return False, gaps, f"other_arm_boundary({gaps['other_arm_gap']*1000:.1f}mm)"
-        if gaps["cam_self_gap"] < 0.012:
-            return False, gaps, f"wrist_cam_self({gaps['cam_self_gap']*1000:.1f}mm)"
-        for name, _, _ in self.fixed_boxes:
-            if gaps[f"{name}_gap"] < min_fix:
-                return False, gaps, f"{name}_collision({gaps[f'{name}_gap']*1000:.1f}mm)"
+    def gaps(self, q: np.ndarray, opening_m: float, *, cloud: Cloud | None = None, carried: np.ndarray | None = None) -> dict[str, np.ndarray]:
+        """一次算很多个关节构型 (N, 6) 的各种间隙，每项 (N,)。carried: 夹着的物体在 link6 坐标系里的点 (M, 3)。"""
+        poses = self.kin.fk_batch(q)
+        fl, fr = _finger_pts(int(round(np.clip(opening_m, 0.0, 0.10) * 1000)))
+        at = lambda name, local: np.matmul(local, poses[name][:, :3, :3].transpose(0, 2, 1)) + poses[name][:, None, :3, 3]       # noqa: E731
+        body = np.concatenate([*(at(n, self.links[n]) for n in ("link3", "link4", "link5", "link6")), at("link6", _gripper_pts()), at("link6", self.camera_all)], axis=1)
+        fingers, upper = at("link6", np.vstack([fl, fr])), at("link2", self.links["link2"])
+        (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
 
-        if obs_tree is not None:
-            body_pts = np.concatenate([p[k] for k in ("link3", "link4", "link5", "link6", "gripper", "camera")], axis=0)
-            d_body = _tree_gap(obs_tree, body_pts)
-            finger_pts = np.concatenate([p["finger_l"], p["finger_r"]], axis=0)
-            d_fin = _tree_gap(obs_tree, finger_pts)
-            gaps["finger_obs_gap"] = d_fin
-            gaps["obs_gap"] = min(d_body, d_fin)
-            if d_fin < min(min_obs, FINGER_OBSTACLE_GAP_M):
-                return False, gaps, f"finger_obs_collision({d_fin*1000:.1f}mm)"
-            if d_body < min_obs:
-                return False, gaps, f"obs_collision({d_body*1000:.1f}mm)"
+        def over(p: np.ndarray) -> np.ndarray:
+            return (p[..., 0] > x0 - BOARD_EDGE_M) & (p[..., 0] < x1 + BOARD_EDGE_M) & (p[..., 1] > y0 - BOARD_EDGE_M) & (p[..., 1] < y1 + BOARD_EDGE_M)
 
+        high_b, high_f = self.cfg.height_above_board(body), self.cfg.height_above_board(fingers)
+        limits = self.kin.rig.joint_limits
+        out = {
+            "hard_margin": np.minimum(q - limits[:, 0], limits[:, 1] - q).min(1),
+            "joint_margin": np.minimum(q - self.kin.lower, self.kin.upper - q).min(1),
+            "table_gap": np.minimum(high_b.min(1), high_f.min(1)) + self.table_below_board,
+            "finger_board_gap": np.minimum(np.where(over(fingers), high_f, 1.0).min(1), 1.0),
+            "body_board_gap": np.minimum(np.where(over(body), high_b, 1.0).min(1), 1.0),
+            "other_arm_gap": np.minimum(np.minimum(body[..., 1].min(1), fingers[..., 1].min(1)), upper[..., 1].min(1)) - self.other_arm_y,
+            "cam_self_gap": self._base_gap(poses, at("link6", self.camera_body)),
+        }
+        for name, gap in self._boxes_gap(np.concatenate([body, fingers, upper], axis=1), FAR_M).items():
+            out[f"{name}_gap"] = gap
+        if cloud is not None:
+            out["finger_obs_gap"], out["body_obs_gap"] = cloud.gap(fingers), cloud.gap(body)
+            out["obs_gap"] = np.minimum(out["finger_obs_gap"], out["body_obs_gap"])
         if carried is not None:
-            T6 = self.kin.fk_link6(q)
-            c = carried @ T6[:3, :3].T + T6[:3, 3]
+            c = at("link6", carried)
             low = self.cfg.height_above_board(c)
-            on = (c[:, 0] > x0 - BOARD_EDGE_M) & (c[:, 0] < x1 + BOARD_EDGE_M) & (c[:, 1] > y0 - BOARD_EDGE_M) & (c[:, 1] < y1 + BOARD_EDGE_M)
-            gaps["carry_floor_gap"] = float(np.where(on, low, low + self.table_below_board).min())
-            gaps["carry_box_gap"] = min(_box_gap(c, lo, hi) for _, lo, hi in self.fixed_boxes)
-            gaps["carry_self_gap"] = _tree_gap(base_tree, c)
-            gaps["carry_obs_gap"] = _tree_gap(obs_tree, c) if obs_tree is not None else FAR_M
-            for key, need in (("carry_floor_gap", 0.004), ("carry_box_gap", 0.012), ("carry_self_gap", 0.015), ("carry_obs_gap", CARRIED_GAP_M)):
-                if gaps[key] < need:
-                    return False, gaps, f"{key}({gaps[key]*1000:.1f}mm)"
+            out["carry_floor_gap"] = np.where(over(c), low, low + self.table_below_board).min(1)
+            out["carry_box_gap"] = np.min(list(self._boxes_gap(c, FAR_M).values()), axis=0)
+            out["carry_self_gap"] = self._base_gap(poses, c)
+            out["carry_obs_gap"] = cloud.gap(c) if cloud is not None else np.full(len(q), FAR_M)
+        return out
 
-        return True, gaps, "ok"
+    def check_states(self, q: np.ndarray, opening_m: float, *, cloud: Cloud | None = None, min_obs_gap: float | None = None,
+                     carried: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """一次检查很多个关节构型 (N, 6)，返回 (行不行 (N,), 离点云最近多少 (N,), 不行的原因)。"""
+        q = np.atleast_2d(np.asarray(q, dtype=np.float64))
+        g = self.gaps(q, opening_m, cloud=cloud, carried=carried)
+        min_obs = float(self.cfg.safety["min_obstacle_clearance_m"] if min_obs_gap is None else min_obs_gap)
+        min_fix, min_tbl = float(self.cfg.safety["min_fixture_clearance_m"]), float(self.cfg.safety["min_table_clearance_m"])
+        rules = [("hard_margin", 0.012, "joint_limit"), ("table_gap", min_tbl, "table_collision"), ("finger_board_gap", FINGER_BOARD_GAP_M, "finger_board"),
+                 ("body_board_gap", BODY_BOARD_GAP_M, "body_board"), ("other_arm_gap", 0.0, "other_arm_boundary"), ("cam_self_gap", 0.012, "wrist_cam_self")]
+        rules += [(f"{name}_gap", min_fix, f"{name}_collision") for name, _, _ in self.fixed_boxes]
+        if cloud is not None:
+            rules += [("finger_obs_gap", min(min_obs, FINGER_OBSTACLE_GAP_M), "finger_obs_collision"), ("body_obs_gap", min_obs, "obs_collision")]
+        if carried is not None:
+            rules += [("carry_floor_gap", 0.004, "carry_floor_gap"), ("carry_box_gap", 0.012, "carry_box_gap"), ("carry_self_gap", 0.015, "carry_self_gap"), ("carry_obs_gap", CARRIED_GAP_M, "carry_obs_gap")]
+        ok, why = np.isfinite(q).all(1), [""] * len(q)
+        for key, need, text in rules:
+            for i in np.flatnonzero(ok & ~(g[key] >= need)):
+                ok[i], why[i] = False, f"{text}({g[key][i] * 1000:.1f}mm)"
+        return ok, g.get("obs_gap", np.full(len(q), 999.0)), why
 
-    def check_segment(
-        self,
-        q_start: np.ndarray,
-        q_end: np.ndarray,
-        opening_m: float,
-        *,
-        step_rad: float = 0.035,
-        obs_tree: cKDTree | None = None,
-        min_obs_gap: float | None = None,
-        carried: np.ndarray | None = None,
-    ) -> tuple[bool, str, float]:
-        """稠密插值检查一段关节轨迹的避障安全性，返回 (ok, reason, min_obs_gap)。"""
-        dq = float(np.max(np.abs(q_end - q_start)))
-        n = max(2, int(np.ceil(dq / step_rad)) + 1)
-        worst_obs = 999.0
-        for alpha in np.linspace(0.0, 1.0, n):
-            q = (1.0 - alpha) * q_start + alpha * q_end
-            ok, gaps, reason = self.check_state(
-                q,
-                opening_m,
-                obs_tree=obs_tree,
-                min_obs_gap=min_obs_gap,
-                carried=carried,
-            )
-            if "obs_gap" in gaps:
-                worst_obs = min(worst_obs, gaps["obs_gap"])
-            if not ok:
-                return False, f"alpha={alpha:.2f}:{reason}", worst_obs
-        return True, "ok", worst_obs
+    def check_state(self, q: np.ndarray, opening_m: float, *, cloud: Cloud | None = None, min_obs_gap: float | None = None,
+                    carried: np.ndarray | None = None) -> tuple[bool, float, str]:
+        """检查一个关节构型，返回 (行不行, 离点云最近多少, 不行的原因)。"""
+        ok, gap, why = self.check_states(q, opening_m, cloud=cloud, min_obs_gap=min_obs_gap, carried=carried)
+        return bool(ok[0]), float(gap[0]), why[0] or "ok"
+
+    def check_path(self, path: np.ndarray, opening_m: float, *, cloud: Cloud | None = None, min_obs_gap: float | None = None,
+                   carried: np.ndarray | None = None) -> tuple[int, float, str]:
+        """沿路径逐点检查，返回 (能走到第几个点, 走过的点离点云最近多少, 停下的原因；全程能走时为空)。"""
+        worst = 999.0
+        for i in range(0, len(path), 24):
+            ok, gap, why = self.check_states(path[i : i + 24], opening_m, cloud=cloud, min_obs_gap=min_obs_gap, carried=carried)
+            bad = np.flatnonzero(~ok)
+            n = int(bad[0]) if len(bad) else len(ok)
+            worst = min(worst, float(gap[:n].min())) if n else worst
+            if len(bad):
+                return i + n, worst, why[n]
+        return len(path), worst, ""
+
+    def check_segment(self, q_start: np.ndarray, q_end: np.ndarray, opening_m: float, *, step_rad: float = 0.035, cloud: Cloud | None = None,
+                      min_obs_gap: float | None = None, carried: np.ndarray | None = None) -> tuple[bool, str, float]:
+        """稠密插值检查一段关节轨迹，返回 (行不行, 原因, 离点云最近多少)。"""
+        n = max(2, int(np.ceil(float(np.max(np.abs(q_end - q_start))) / step_rad)) + 1)
+        a = np.linspace(0.0, 1.0, n)[:, None]
+        k, gap, why = self.check_path((1.0 - a) * q_start + a * q_end, opening_m, cloud=cloud, min_obs_gap=min_obs_gap, carried=carried)
+        return k == n, why and f"alpha={a[k, 0]:.2f}:{why}" or "ok", gap

@@ -19,7 +19,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from .cameras import CameraView
-from .collision import CollisionChecker
+from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .segment import (
     BoardFit,
@@ -444,19 +444,18 @@ def _obstacle_points(cfg: BenchConfig, views: dict[str, CameraView], scene_pts_l
         keep &= ~target
     obs = scene_pts_left[keep]
     if len(obs):
-        _, first = np.unique(np.floor(obs / 0.006).astype(np.int32), axis=0, return_index=True)
-        obs = _drop_isolated(obs[first], 0.015, 4)
+        obs = _drop_isolated(obs[one_per_cell(obs, 0.006)], 0.015, 4)
     return obs
 
 
 def surroundings(cfg: BenchConfig, checker: CollisionChecker, views: dict[str, CameraView], q: np.ndarray, opening_m: float) -> np.ndarray:
     """手臂周围的障碍点云（left_base）：去掉手臂本身和它边缘的拖影、桌面、板面。手臂停在半路要找路回去时用。"""
     arm = checker.all_arm_cloud(q, opening_m)
-    tree, out = cKDTree(arm), []
+    out = []
     for v in views.values():
         pts, _ = v.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
         pts = pts[np.all((pts > [-0.15, -0.60, -0.06]) & (pts < [0.75, 0.40, 0.50]), axis=1)]
-        pts = pts[tree.query(pts, distance_upper_bound=0.045)[0] > 0.045]
+        pts = pts[~close_to(arm, pts, 0.045)]
         out.append(pts[~_beside_outline(v, arm, pts)])
     return _obstacle_points(cfg, views, np.vstack(out), [], None)
 
@@ -489,9 +488,9 @@ def perceive_scene(
 
     # 1. 剔除机械臂自身点云
     arm_cloud = apply(cfg.T_board_left, checker.all_arm_cloud(q_cur, opening_m))
-    arm_tree, arm_margin = cKDTree(arm_cloud), 0.040
+    arm_margin = 0.040
     pts_h, uv_h = v_high.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
-    keep_h = arm_tree.query(pts_h, distance_upper_bound=arm_margin)[0] > arm_margin if len(pts_h) else np.zeros((0,), dtype=bool)
+    keep_h = ~close_to(arm_cloud, pts_h, arm_margin)
     blocked = _robot_mask(v_high, arm_cloud, uv_h[~keep_h])
 
     # 2. 画面是否可信
@@ -513,7 +512,7 @@ def perceive_scene(
     if v_low is not None:
         raw_l, _ = v_low.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
         if len(raw_l):
-            raw_l = raw_l[arm_tree.query(raw_l, distance_upper_bound=arm_margin)[0] > arm_margin]
+            raw_l = raw_l[~close_to(arm_cloud, raw_l, arm_margin)]
             fit_l = fit_board_plane(raw_l, cfg)
             if fit_l is not None:
                 fits["cam_low"] = fit_l
