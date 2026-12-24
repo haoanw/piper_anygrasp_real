@@ -5,6 +5,7 @@
 搬运途中急停，再回原位（手里有东西时不松手，第二次才张开）；全部抓走；示教、断线时不动手臂。
 """
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -24,6 +25,7 @@ import closed_loop_test as C  # noqa: E402
 
 from anygrasp_real.empty_board import EmptyBoard  # noqa: E402
 from anygrasp_real.mind import Ready, SameProcess  # noqa: E402
+from anygrasp_real.segment import SensingError  # noqa: E402
 from anygrasp_real.web.arm_watcher import FRAMES, LeftArmWatcher  # noqa: E402
 from anygrasp_real.web.server import GraspController, Handler  # noqa: E402
 
@@ -32,10 +34,14 @@ ASLEEP = np.radians([-0.03, -1.83, 1.79, -3.84, 22.02, 22.09])      # 真机断�
 
 class FakeCameras:
     def __init__(self, bench: C.Bench, photographer: C.Photographer) -> None:
-        self.bench, self.photographer = bench, photographer
+        self.bench, self.photographer, self.light = bench, photographer, 1.0
 
     def snap(self, frames: int) -> Ready:
-        return Ready.of(self.photographer)
+        return Ready.of(self._shoot)
+
+    def _shoot(self) -> dict:
+        views = self.photographer()
+        return views if self.light == 1.0 else {n: dataclasses.replace(v, rgb_bgr=(v.rgb_bgr * self.light).astype(np.uint8)) for n, v in views.items()}
 
     def status(self):
         return {c: {"open": True, "serial": "fake", "error": ""} for c in ("cam_high", "cam_low")}
@@ -142,6 +148,19 @@ def main() -> None:
     for _ in range(4):
         ctrl._peek()
     check("没变化就不重新认", call("/api/state")[1]["stage"]["look"] == first["look"])
+
+    ctrl.cameras.light = 0.08                               # 关灯
+    try:
+        ctrl._peek()
+    except SensingError as exc:
+        ctrl._board = f"blind {exc}"
+    s = call("/api/state")[1]
+    call("/api/run", {"speed": 25, "look": s["stage"]["look"]})
+    check("关了灯：说太暗，不动手臂", "太暗" in s["board"] and "太暗" in (wait()["error"] or "") and np.allclose(arm.q, q0))
+    ctrl.cameras.light = 1.0
+    ctrl._peek()
+    s = call("/api/state")[1]
+    check("开了灯，自己恢复", s["board"] == "" and s["error"] is None and s["stage"]["look"] == first["look"])
 
     call("/api/plan", {"prompt": "", "use_sam": True})
     s = wait()

@@ -105,6 +105,15 @@ def polygon_mask(shape: tuple[int, int], *polys: np.ndarray) -> np.ndarray:
     return m > 0
 
 
+DARK = 45                      # 画面里最亮的那些地方也不到这么亮，就是没开灯。真机照片：开着灯 166 以上，关了灯 16；调暗到 30 开始漏认
+
+
+def check_light(view: CameraView) -> None:
+    """深度相机黑着灯也量得到，但轮廓认不出来，空的和有东西的分不清：不如直说。"""
+    if float(np.percentile(cv2.cvtColor(view.rgb_bgr[::3, ::3], cv2.COLOR_BGR2GRAY), 95)) < DARK:
+        raise SensingError("太暗了，看不清木板。先把灯打开")
+
+
 def board_visibility(view: CameraView, cfg: BenchConfig, blocked: np.ndarray) -> tuple[float, float]:
     """返回 (画面内没被手臂挡住的板面比例, 这部分里有深度的比例)。"""
     roi = polygon_mask(view.depth_m.shape, roi_polygon(view, cfg, 0.0))

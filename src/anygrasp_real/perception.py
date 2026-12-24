@@ -28,6 +28,7 @@ from .segment import (
     SensingError,
     background_height,
     board_visibility,
+    check_light,
     clean_height,
     contrast,
     distance_to_outline,
@@ -581,6 +582,7 @@ def perceive_scene(
     views = {n: dataclasses.replace(v, T_left_cam=cfg.T_board_left @ v.T_left_cam) for n, v in views.items()}
     v_high = views["cam_high"]
     v_low = views.get("cam_low")
+    check_light(v_high)
 
     # 1. 剔除机械臂自身点云
     arm_cloud = apply(cfg.T_board_left, checker.all_arm_cloud(q_cur, opening_m))

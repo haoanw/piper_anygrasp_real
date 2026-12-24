@@ -26,7 +26,7 @@ from .grasp import Proposals, propose_grasps
 from .kinematics import PiperKinematics
 from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, without
 from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
-from .segment import polygon_mask, roi_polygon
+from .segment import check_light, polygon_mask, roi_polygon
 from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
@@ -433,6 +433,7 @@ class Brain:
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
         """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。"""
+        check_light(view)
         upcoming = self._coming if upcoming is None and taken is not None else upcoming
         view = dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam)
         now = self.before.after(view, self._hidden_from(q, opening_m))

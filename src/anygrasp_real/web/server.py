@@ -64,6 +64,7 @@ class GraspController:
         self._steps: list[dict[str, str]] = [{"key": k, "name": n, "status": "idle"} for k, n in STEPS_TEMPLATE]
         self._logs: collections.deque[str] = collections.deque(maxlen=240)
         self._last_error: str | None = None
+        self._unclear = False                             # 上面那个错是因为画面看不清：看清了就自己消掉
         self._errors = 0                                  # 出过几次错：网页据此知道是不是新的
         self._ending = threading.Event()                  # 抓完手上这个就停
         self._held = False                                # 回了原位，但手里可能还夹着东西
@@ -298,15 +299,23 @@ class GraspController:
                 self._board, self._changed = "hand", 0
                 return
             if look.ok:
-                self._board, self._changed, self._calm = "", 0, 0.0
+                self._calm = 0.0
+                self._clear_sight()
                 return
             self._changed += 1
             if self._changed < 2 + self._calm / PEEK_S:           # 连着两眼都说变了，才重新认；刚认过又说变了，就再等等
                 return
             self._calm = min(CALM_S, 2.0 * self._calm + 0.8)
         stage = self.mind.ask("see", self.cameras.snap(FULL_FRAMES).result(), *now, idle=True).result()
-        self._changed = 0
         self._publish(stage=stage)
+        self._clear_sight()
+
+    def _clear_sight(self) -> None:
+        """又看得清了：之前因为看不清报的错，不用再挂着。"""
+        self._board, self._changed = "", 0
+        with self._lock:
+            if self._unclear:
+                self._last_error, self._unclear = None, False
 
     def _start_job(self, mode: str, target: Callable[[], None]) -> tuple[bool, str]:
         with self._lock:
@@ -314,13 +323,13 @@ class GraspController:
                 return False, "左臂正在忙，等它做完，或者先点急停。"
             self._busy = True
             self._mode = mode
-            self._last_error = None
+            self._last_error, self._unclear = None, False
             self._held = False
             self._stop_event.clear()
             self._ending.clear()
 
         def _runner() -> None:
-            error = None
+            error, unclear = None, False
             try:
                 with self._eye:                           # 自动看的那一遍没看完，就等它看完（不到两秒）
                     target()
@@ -328,7 +337,7 @@ class GraspController:
                 error = str(exc)
                 self._log(f"🛑 {exc}。")
             except SensingError as exc:
-                error = str(exc)
+                error, unclear = str(exc), True
                 self._log(f"⚠️ {exc}。")
             except RobotError as exc:
                 error = str(exc)
@@ -339,7 +348,7 @@ class GraspController:
                 traceback.print_exc()
             finally:
                 with self._lock:
-                    self._last_error = error
+                    self._last_error, self._unclear = error, unclear
                     self._errors += error is not None
                     self._busy = False
                     self._mode = "idle"

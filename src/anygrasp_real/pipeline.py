@@ -27,7 +27,7 @@ from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
 from .robot_left import STOPPED, OperatorStopped, RobotError, pace
-from .segment import SensingError
+from .segment import SensingError, check_light
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
 FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
@@ -540,6 +540,7 @@ class PickPipeline:
         self.speed, self.accel = pace(speed_percent)
         self.share = speed_percent / 100.0
         q, _ = self.read_pose()              # 读不到关节角就别往下走了
+        check_light(self._wait(self.snap(QUICK_FRAMES))["cam_high"])          # 黑着灯什么都认不出来，手臂先别动
         rig, out = self.cfg.left_arm, None
         if not self._near(q, rig.look) and not self._near(q, rig.park):          # 断电趴着，或者上次停在了半路
             self.step("park", "running")
