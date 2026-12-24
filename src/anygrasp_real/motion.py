@@ -18,6 +18,16 @@ def _far(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.abs(np.asarray(b) - np.asarray(a)).max())
 
 
+def corner(a: np.ndarray, b: np.ndarray, c: np.ndarray, size: float) -> np.ndarray:
+    """折线 a → b → c 在 b 处的圆弧（密集的点，含两端）。最多用掉两边各一半；太小时返回空。"""
+    r = min(size, 0.5 * _far(a, b), 0.5 * _far(b, c))
+    if r < 1e-3:
+        return np.zeros((0, len(b)))
+    enter, leave = b + (a - b) * (r / _far(a, b)), b + (c - b) * (r / _far(b, c))
+    u = np.linspace(0.0, 1.0, max(4, int(np.ceil(2.0 * r / STEP_RAD))) + 1)[:, None]
+    return (1 - u) ** 2 * enter + 2 * u * (1 - u) * b + u**2 * leave
+
+
 def rounded(points: list[np.ndarray], corner_rad: float | list[float] = CORNER_RAD) -> np.ndarray:
     """把折线的拐角换成圆滑的弧，返回密集的路径点 (N, 6)。corner_rad 可以给每个中间点单独指定。"""
     P = [np.asarray(p, dtype=np.float64) for p in points]
@@ -32,19 +42,12 @@ def rounded(points: list[np.ndarray], corner_rad: float | list[float] = CORNER_R
         out.append(at + (to - at) * (np.arange(1, n + 1)[:, None] / n))
 
     for i in range(1, len(P) - 1):
-        a, b, c = P[i - 1], P[i], P[i + 1]
-        r = min(sizes[i], 0.5 * _far(a, b), 0.5 * _far(b, c))
-        if r < 1e-3:
-            line(b)
-            at = b
-            continue
-        enter, leave = b + (a - b) * (r / _far(a, b)), b + (c - b) * (r / _far(b, c))
-        if _far(at, enter) > 1e-6:
-            line(enter)
-        n = max(4, int(np.ceil(2.0 * r / STEP_RAD)))
-        u = np.arange(1, n + 1)[:, None] / n
-        out.append((1 - u) ** 2 * enter + 2 * u * (1 - u) * b + u**2 * leave)
-        at = leave
+        arc = corner(P[i - 1], P[i], P[i + 1], sizes[i])
+        to = arc[0] if len(arc) else P[i]
+        if _far(at, to) > 1e-6:
+            line(to)
+        out.append(arc[1:])
+        at = arc[-1] if len(arc) else to
     if len(P) > 1 and _far(at, P[-1]) > 1e-9:
         line(P[-1])
     return np.concatenate(out)

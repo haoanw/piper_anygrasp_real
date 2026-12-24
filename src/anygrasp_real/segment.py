@@ -227,12 +227,39 @@ def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_p
 
 
 CLUSTER = 0.4              # 整体轮廓的 whole 不到零件的这么多倍，就是几个东西挨在一起，不是一个物体
+BLOCK_PX = 30              # 比这窄的多半是把手、杆子，是物体的一部分（1 像素约 1 毫米）
+
+
+def solidity(mask: np.ndarray) -> float:
+    """轮廓占它凸包的比例：盒子、罐子这样规整的接近 1。"""
+    v, u = np.nonzero(mask)
+    hull = np.zeros(mask.shape, dtype=np.uint8)
+    cv2.fillConvexPoly(hull, cv2.convexHull(np.column_stack([u, v]).astype(np.int32)), 1)
+    return float(mask.sum() / max(1, hull.sum()))
+
+
+def two_things(a: np.ndarray, b: np.ndarray) -> bool:
+    """挨着的两块是不是两样东西：各自都规整、都不窄，合起来却明显凹进去一块（比如两个错开的盒子）。
+
+    SAM 会把挨着的、颜色一样的东西当成一个整体，光看它的答案分不开。真实照片上，两样东西合起来是 0.82~0.89，
+    而且比各自都低 0.05 以上；一样东西的两部分不会这样。
+    """
+    each = []
+    for m in (a, b):
+        v, u = np.nonzero(m)
+        if len(v) < 300 or min(cv2.minAreaRect(np.column_stack([u, v]).astype(np.float32))[1]) < BLOCK_PX:
+            return False
+        each.append(solidity(m))
+    if min(each) < 0.88:
+        return False
+    both = solidity(cv2.morphologyEx((a | b).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0)
+    return both < min(0.90, min(each) - 0.05)
 
 
 def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
     """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。
 
-    零件并进它所在的物体；几个东西挨在一起、SAM 也给了一整片轮廓时，按 whole 判断拆不拆。木纹、边框、手臂不要。
+    零件并进它所在的物体；几个东西挨在一起、SAM 也给了一整片轮廓时，按 whole 和形状判断拆不拆。木纹、边框、手臂不要。
     height: (H, W) 高出板面的高度（米），没有深度处为 NaN。
     """
     H, W = height.shape
@@ -279,41 +306,50 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
         for c in parts:
             if c.area < 0.95 * o.area and inside(c, o) and not any((c.mask & k.mask).sum() > 0.2 * c.area for k in kids):
                 kids.append(c)
-        if len(kids) > 1 and sum(k.area for k in kids[:2]) > 0.6 * o.area and o.whole < CLUSTER * max(k.whole for k in kids):
-            parts = [p for p in parts if p is not o]
+        if len(kids) > 1:
+            cover = sum(k.area for k in kids[:2]) / o.area
+            if (cover > 0.6 and o.whole < CLUSTER * max(k.whole for k in kids)) or (cover > 0.85 and two_things(kids[0].mask, kids[1].mask)):
+                parts = [p for p in parts if p is not o]
 
-    parent = list(range(len(parts)))
+    # 零件并进它所在的物体
+    groups: list[tuple[np.ndarray, int]] = []
+    for o in parts:
+        mine = [g for g in groups if (g[0] & o.mask).sum() >= 0.6 * min(o.area, int(g[0].sum()))]
+        groups = [g for g in groups if not any(g is x for x in mine)]
+        groups.append((np.logical_or.reduce([o.mask, *(g[0] for g in mine)]), max([o.whole, *(g[1] for g in mine)])))
 
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
+    def said_one(a: np.ndarray, b: np.ndarray, need: float) -> bool:
+        """有没有哪个轮廓说这两块是一个物体。"""
+        rest = ~(a | b | blocked)
+        return any(
+            (o.good or need == 0) and o.whole >= need and (o.mask & a).sum() > 0.8 * a.sum() and (o.mask & b).sum() > 0.8 * b.sum()
+            and (o.mask & rest).sum() < 0.35 * (o.mask & ~blocked).sum() for o in outlines
+        )
 
-    ring = [grow(o.mask, 5) for o in parts]
-    for i, a in enumerate(parts):
-        for j, b in enumerate(parts[:i]):
-            if find(i) == find(j):
-                continue
-            if (a.mask & b.mask).sum() >= 0.6 * min(a.area, b.area):
-                parent[find(i)] = find(j)
-            elif (ring[i] & b.mask).sum() >= 8:            # 挨着的两块：有没有哪个轮廓说它们是一个物体
-                rest = ~(a.mask | b.mask | blocked)
-                need = CLUSTER * max(a.whole, b.whole, 1)
-                if any(o.whole >= need and inside(a, o) and inside(b, o) and (o.mask & rest).sum() < 0.35 * (o.mask & ~blocked).sum() for o in outlines):
-                    parent[find(i)] = find(j)
-    groups: dict[int, tuple[np.ndarray, int]] = {}
-    for i, o in enumerate(parts):
-        m, whole = groups.get(find(i), (np.zeros((H, W), dtype=bool), 0))
-        groups[find(i)] = (m | o.mask, max(whole, o.whole))
+    # 挨着的两块：SAM 说是一个物体、形状上也说得通，就并起来
+    again = True
+    while again:
+        again = False
+        for i, j in ((i, j) for i in range(len(groups)) for j in range(i)):
+            (a, wa), (b, wb) = groups[i], groups[j]
+            if (grow(a, 5) & b).sum() >= 8 and said_one(a, b, CLUSTER * max(wa, wb, 1)) and not two_things(a, b):
+                groups = [g for k, g in enumerate(groups) if k not in (i, j)] + [(a | b, max(wa, wb))]
+                again = True
+                break
+
     objects: list[np.ndarray] = []
-    for m, whole in sorted(groups.values(), key=lambda g: (g[1] == 0, -int(g[0].sum()))):
+    tone = lambda m: np.median(lab[m], axis=0)               # noqa: E731
+    for m, whole in sorted(groups, key=lambda g: (g[1] == 0, -int(g[0].sum()))):
         touch = [int((grow(m, 7) & g).sum()) for g in objects]
         k = int(np.argmax(touch)) if touch else -1
-        # 零碎（插头的脚），还有 SAM 从没当成一个完整物体的面，归到挨着的物体
-        if k >= 0 and touch[k] >= 8 and (whole == 0 or m.sum() < min(300, 0.12 * objects[k].sum())):
-            objects[k] |= m
-        elif m.sum() >= 50:
+        if k >= 0 and touch[k] >= 8:
+            # 零碎（插头的脚），还有 SAM 从没当成一个完整物体的面，归到挨着的物体
+            near = objects[k]
+            face = whole == 0 and not two_things(m, near) and (np.linalg.norm(tone(m) - tone(near)) < 15.0 or said_one(m, near, 0.0))
+            if face or m.sum() < min(300, 0.12 * near.sum()):
+                objects[k] = near | m
+                continue
+        if m.sum() >= 50:
             objects.append(m)
     return sorted(objects, key=lambda m: -int(m.sum()))
 

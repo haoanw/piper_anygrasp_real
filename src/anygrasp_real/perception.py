@@ -34,7 +34,9 @@ from .segment import (
     grow_to_full_height,
     hidden_continuation,
     in_board,
+    polygon_mask,
     register_to_board,
+    roi_polygon,
     sam_outlines,
     split_objects,
     surface_points,
@@ -251,6 +253,32 @@ def _robot_mask(view: CameraView, arm_cloud: np.ndarray, near_arm_uv: np.ndarray
     if len(near_arm_uv):
         m[near_arm_uv[:, 1], near_arm_uv[:, 0]] = 1
     return cv2.dilate(m, np.ones((7, 7), np.uint8)) > 0
+
+
+class BoardSight:
+    """手臂在某个姿态时，会挡住 cam_high 看木板的多大一部分。按画面的四分之一大小粗算，一次能算很多个姿态。"""
+
+    SHRINK = 4
+
+    def __init__(self, cfg: BenchConfig, checker: CollisionChecker, view: CameraView) -> None:
+        """view 的相机位姿要在木板坐标系里。"""
+        k = self.SHRINK
+        self.cfg, self.checker = cfg, checker
+        self.view = dataclasses.replace(view, fx=view.fx / k, fy=view.fy / k, cx=view.cx / k, cy=view.cy / k)
+        self.size = (view.depth_m.shape[0] // k, view.depth_m.shape[1] // k)
+        self.board = polygon_mask(self.size, roi_polygon(self.view, cfg, 0.0), roi_polygon(self.view, cfg, 0.06))
+
+    def hidden(self, q: np.ndarray, opening_m: float, carried: np.ndarray | None = None) -> np.ndarray:
+        """关节构型 (N, 6) → 被挡住的木板比例 (N,)。carried: 夹着的物体在 link6 坐标系里的点。"""
+        H, W = self.size
+        pts = apply(self.cfg.T_board_left, self.checker.arm_batch(q, opening_m, carried))
+        uv = np.round(self.view.project(pts.reshape(-1, 3))).astype(np.int64).reshape(*pts.shape[:2], 2)
+        ok = (uv[..., 0] >= 0) & (uv[..., 0] < W) & (uv[..., 1] >= 0) & (uv[..., 1] < H)
+        m = np.zeros((len(q), H, W), dtype=np.uint8)
+        n, i = np.nonzero(ok)
+        m[n, uv[n, i, 1], uv[n, i, 0]] = 1
+        wide = np.ones((5, 5), np.uint8)
+        return np.array([(cv2.dilate(a, wide) > 0)[self.board].mean() for a in m])
 
 
 def _height_map(view: CameraView, fit: BoardFit) -> np.ndarray:
