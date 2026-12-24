@@ -21,7 +21,6 @@ from scipy.spatial import cKDTree
 from .cameras import CameraView
 from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
-from .empty_board import FLAT_M, EmptyBoard
 from .segment import (
     BoardFit,
     SeenSpace,
@@ -33,12 +32,9 @@ from .segment import (
     contrast,
     distance_to_outline,
     fit_board_plane,
-    flat_marks,
     grow_to_full_height,
     hidden_continuation,
     in_board,
-    just_board,
-    LOW_M,
     polygon_mask,
     register_to_board,
     roi_polygon,
@@ -356,22 +352,15 @@ def _find_objects(
     fit_h: BoardFit,
     v_low: CameraView | None = None,
     fit_l: BoardFit | None = None,
-    empty: EmptyBoard | None = None,
-) -> tuple[list[DetectedObject], np.ndarray]:
-    """SAM 轮廓 + 校准后的高度，找出木板上的全部物体。点云都已校准到标定板面。
-
-    返回 (物体, 看着高一点、其实是木板自己的像素)。empty: 空木板的样子。
-    """
+) -> list[DetectedObject]:
+    """SAM 轮廓 + 校准后的高度，找出木板上的全部物体。点云都已校准到标定板面。"""
     H, W = height.shape
-    flat = np.zeros((H, W), dtype=bool)
     z_max = float(cfg.board["z_max_m"])
     groups: list[np.ndarray] = []
-    marks: np.ndarray | None = None
     if use_sam:
         try:
             outlines = sam_outlines(v_high, cfg, blocked)
             groups = grow_to_full_height(split_objects(v_high, cfg, outlines, height, blocked), height, blocked)
-            marks = flat_marks(outlines, groups, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 
@@ -473,20 +462,12 @@ def _find_objects(
         m &= ~blocked
         if (m & ~near_arm).sum() < 40:
             continue
-        if marks is not None and hi < LOW_M and just_board(v_high, m, marks, blocked | silhouettes):
-            flat |= m
-            continue
         objects.append(_make_object(cfg, p, m))
-
-    if empty is not None:                 # 矮的和空木板比一比：图案一样就是凹槽、花纹
-        for o in [o for o in objects if o.height_m < FLAT_M and empty.is_board(v_high.rgb_bgr, o.mask_high)]:
-            objects.remove(o)
-            flat |= o.mask_high
 
     objects.sort(key=lambda o: (not o.graspable, -len(o.points)))
     for i, o in enumerate(objects, start=1):
         o.object_id, o.label = i, f"board_object_{i}"
-    return objects, flat
+    return objects
 
 
 def _beside_outline(view: CameraView, target: np.ndarray, pts: np.ndarray, reach_px: int = 14) -> np.ndarray:
@@ -572,10 +553,9 @@ def perceive_scene(
     *,
     prompt: str = "",
     use_sam: bool = True,
-    empty: EmptyBoard | None = None,
     dark: bool = False,
 ) -> ScenePerception:
-    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。empty: 空木板的样子，记过才有。dark: 黑着灯也不管，只看点云。
+    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。dark: 黑着灯也不管，只看点云。
 
     画面不可靠时抛 SensingError（手臂挡住木板、深度缺失、篮子上方有人手），由调用方重拍或提示。
     """
@@ -632,16 +612,7 @@ def perceive_scene(
         )
 
     # 5. 木板上的全部物体
-    found, flat = _find_objects(cfg, v_high, height, pts_h, uv_h, pts_l, blocked, use_sam, fit_h, v_low, fits.get("cam_low"), empty)
-    if flat.any():                    # 那里其实是平的，不是障碍
-        flat = cv2.dilate(flat.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
-        flat &= ~np.logical_or.reduce([o.mask_high for o in found] + [np.zeros_like(flat)])
-        height = np.where(flat & (height < FLAT_M), 0.0, height)
-        at = apply(cfg.T_board_left, scene_pts)
-        uv = np.round(v_high.project(at)).astype(np.int32)
-        low = (at[:, 2] < FLAT_M) & (uv[:, 0] >= 0) & (uv[:, 0] < flat.shape[1]) & (uv[:, 1] >= 0) & (uv[:, 1] < flat.shape[0])
-        low[low] = flat[uv[low, 1], uv[low, 0]]
-        scene_pts = scene_pts[~low]
+    found = _find_objects(cfg, v_high, height, pts_h, uv_h, pts_l, blocked, use_sam, fit_h, v_low, fits.get("cam_low"))
     objects = [o for o in found if o.graspable]
     skipped = [o for o in found if not o.graspable]
     space = SeenSpace()

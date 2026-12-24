@@ -434,11 +434,10 @@ function situation() {
   if (s.scene_info?.basket_found === false && s.arm.pose !== "away" && all.length) return { title: "没看到竹篮", hint: "把竹篮放回木板右边，再重新看一遍。", bad: true, act: "look" };
   const up = s.arm.pose === "folded" ? "左臂现在趴着，开始后会先慢慢起来。" : "";
   if (n) return { title: `抓这 ${n} 个`, hint: `${n > 1 ? "按编号的顺序抓，" : ""}别的不碰。${up}`, act: go, link: "clear" };
-  const flat = all.length && all.every(o => o.mm[2] < 20) ? "empty" : "";           // 只圈出了很矮的：可能是木板上的凹槽、花纹
   const tried = free.filter(o => o.note).length;
   if (tried && tried === free.length) return { title: `还剩 ${tried} 个没抓起来`, hint: `${tried > 1 ? "都" : ""}${free[0].note}。${up}`, act: go, word: "再试一次" };
-  if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : ""}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go, link: flat };
-  if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}`, link: flat };
+  if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : ""}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go };
+  if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}` };
   return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}` };
 }
 
@@ -451,7 +450,6 @@ const ACTS = {
 };
 const LINKS = {
   clear: ["改成全部抓", () => { picks = []; sureUntil = 0; draw(); }],
-  empty: ["木板其实是空的？", () => send("/api/empty")],            // 记住空木板的样子，像电子秤去皮
 };
 
 $("go").onclick = () => {

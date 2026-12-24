@@ -16,12 +16,10 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
-from . import RUNS_DIR
 from .cameras import CameraView
 from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
 from .collision import CollisionChecker
 from .config import BenchConfig, apply
-from .empty_board import EmptyBoard
 from .grasp import Proposals, propose_grasps
 from .kinematics import PiperKinematics
 from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, without
@@ -195,7 +193,6 @@ class Brain:
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
-        self.empty = EmptyBoard(RUNS_DIR / "empty_board.npz")
         self.number, self._ids = 0, 0
         self.things: list[Thing] = []
         self.unseen: list[Thing] = []                # 没抓走，却不见了的
@@ -226,7 +223,7 @@ class Brain:
         tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
         t0, self.pretend = time.monotonic(), False
-        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, empty=self.empty)
+        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
@@ -275,13 +272,6 @@ class Brain:
         uv = view.project(apply(self.cfg.T_board_left, np.vstack([rim, b.handle_points_left[::5]])))
         h, w = view.depth_m.shape
         return cv2.convexHull(np.round(np.clip(uv, 0, [w, h])).astype(np.int32))[:, 0].tolist()
-
-    def remember_empty(self) -> bool:
-        """木板现在是空的：记住它的样子，以后凹槽、花纹就不会当成东西。"""
-        if self.scene is None:
-            return False
-        self.empty.remember(self.scene.views_board["cam_high"].rgb_bgr, self.scene.robot_mask_high)
-        return True
 
     def listed(self) -> list[dict[str, Any]]:
         out = []

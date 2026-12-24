@@ -8,7 +8,6 @@
 import dataclasses
 import json
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -23,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import closed_loop_test as C  # noqa: E402
 
-from anygrasp_real.empty_board import EmptyBoard  # noqa: E402
 from anygrasp_real.mind import Ready, SameProcess  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 from anygrasp_real.web.arm_watcher import FRAMES, LeftArmWatcher  # noqa: E402
@@ -87,7 +85,6 @@ def main() -> None:
     bench = C.Bench()
     items, world, arm, rng, _ = bench.scene(k, "flow")
     mind = SameProcess(bench.cfg)
-    mind.brain.empty = EmptyBoard(Path(tempfile.mkdtemp(prefix="pag_web_")) / "empty.npz")
     photographer = C.Photographer(bench, world, arm, rng, mind.brain.checker)
     watcher = FakeWatcher(arm, bench.cfg.left_arm)
     ctrl = GraspController(cameras=FakeCameras(bench, photographer), watcher=watcher, open_arm=lambda speed: arm, mind=mind, watch=False)
@@ -243,11 +240,6 @@ def main() -> None:
     check("上一轮没抓起来的，再点一次会重新试", not left or any("次，抓" in line for line in logs))
     check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个，没抓的 {len(there)} 个都说了原因",
           s["error"] is None and s["arm"]["pose"] == "look" and all(o["note"] or o["why"] for o in there) and len(world.on_board()) <= max(len(there), left - 1))
-
-    left = call("/api/state")[1]["stage"]["objects"]
-    call("/api/empty", {})
-    s = wait()
-    check("记住空木板的样子，再认一遍", s["error"] is None and mind.brain.empty.bgr is not None and len([o for o in s["stage"]["objects"] if o["mm"][2] >= 20]) == len([o for o in left if o["mm"][2] >= 20 and o["state"] != "done"]))
 
     watcher.online = False
     code, m = call("/api/run", {"speed": 25})

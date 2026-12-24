@@ -277,6 +277,9 @@ def two_things(a: np.ndarray, b: np.ndarray) -> bool:
     return both < min(0.90, min(each) - 0.05)
 
 
+SHADOW_PX = 61              # 高的东西的影子，离它不会超过这么宽的一圈（30 像素，约 3 厘米）
+
+
 def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
     """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。
 
@@ -298,20 +301,24 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
 
     outlines = [o for o in outlines if one_piece(o)]
     own = [o for o in outlines if (o.mask & blocked).sum() <= 0.25 * o.area and (o.mask & inner).sum() >= 0.3 * o.area]
-    tall = np.logical_or.reduce([o.mask for o in own if np.median(h[o.mask]) > 0.008] or [np.zeros((H, W), dtype=bool)]) & ~blocked
+    tall, high = (np.logical_or.reduce([o.mask for o in own if np.median(h[o.mask]) > m] or [np.zeros((H, W), dtype=bool)]) & ~blocked for m in (0.008, 0.02))
     bare = board & ~blocked & seen & (np.abs(h) < 0.004) & ~grow(tall, 9)
     wood = np.median(lab[bare if bare.sum() > 200 else board & ~blocked], axis=0)
 
     def is_board(o: Outline) -> bool:
-        """平的，颜色又和木板一样：木纹、边框，还有被旁边的东西罩在阴影里的木板。"""
+        """平的，颜色又和木板一样：木纹、边框，还有被旁边高的东西罩在阴影里的木板。旁边没有高的东西，灰的就不是影子，是薄钢片之类。"""
         m = o.mask & ~blocked
         # 旁边高的东西会把这里的深度带高（D435 的模糊），先扣掉
         real = (h - _blur(np.where(tall & ~o.mask, h, 0.0))) / np.maximum(_blur(o.mask | ~tall), 0.2)
-        if np.median(np.where(seen, real, 0.0)[m]) >= 0.005:
+        up = np.where(seen, real, 0.0)[m]
+        if np.median(up) >= 0.005:
             return False
         c = np.median(lab[m], axis=0)
         darker, tint = wood[0] - c[0], np.linalg.norm(c[1:] - wood[1:] * np.clip(c[0] / max(wood[0], 1.0), 0.0, 1.2))
-        return bool(np.linalg.norm(c - wood) < 7.0 or (0.0 < darker < 30.0 and tint < 8.0) or (o.mask & inner).sum() < 0.55 * o.area)
+        # 紧贴着高东西的都当影子：深度会被它带高，不可信。高的拿走以后会重新认，真有薄东西也漏不掉
+        near = lambda k, what: bool((grow(o.mask, k) & what & ~o.mask).any())        # noqa: E731
+        shaded = 0.0 < darker < 30.0 and tint < 8.0 and (near(9, high) or (np.percentile(up, 90) < 0.0075 and near(SHADOW_PX, tall | blocked)))
+        return bool(np.linalg.norm(c - wood) < 7.0 or shaded or (o.mask & inner).sum() < 0.55 * o.area)
 
     parts = [o for o in own if o.good and not is_board(o)]
     have = np.logical_or.reduce([o.mask for o in parts] or [np.zeros((H, W), dtype=bool)])
@@ -383,23 +390,6 @@ def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
         return 0.0
     lab = cv2.cvtColor(view.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
     return float(np.linalg.norm(np.median(lab[mask], axis=0) - np.median(lab[ring], axis=0)))
-
-
-LOW_M = 0.018              # 双目相机在凹槽、花纹旁边会测高，真机上量到过 13 毫米
-
-
-def flat_marks(outlines: list[Outline], groups: list[np.ndarray], blocked: np.ndarray) -> np.ndarray:
-    """木板上的凹槽、花纹、污渍：SAM 圈了出来，但没有算成物体的小块。"""
-    H, W = blocked.shape
-    taken = np.logical_or.reduce([blocked, *groups])
-    return np.logical_or.reduce([np.zeros((H, W), dtype=bool), *(o.mask for o in outlines if o.good and o.area < 6000 and (o.mask & taken).sum() < 0.3 * o.area)])
-
-
-def just_board(view: CameraView, m: np.ndarray, marks: np.ndarray, exclude: np.ndarray) -> bool:
-    """深度说 m 这里高一点，可是照片上除了花纹就是木板的颜色：没有东西，是深度测错了。"""
-    wide = cv2.dilate(marks.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    rest = m & ~wide
-    return bool(rest.sum() < 0.25 * m.sum() or contrast(view, rest, exclude | wide) < 7.0)
 
 
 def grow_to_full_height(groups: list[np.ndarray], height: np.ndarray, blocked: np.ndarray, reach_px: int = 60) -> list[np.ndarray]:
