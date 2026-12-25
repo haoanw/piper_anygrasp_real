@@ -399,7 +399,7 @@ def _find_objects(
         seen = int((m & ~blocked).sum())
         if seen < 50:
             continue
-        inside = in_board(p, cfg, 0.015) & (p[:, 2] < z_max)
+        inside = in_board(p, cfg, 0.05) & (p[:, 2] < z_max)          # 伸出木板边的那一截也是它的
         p = p[inside]
         claimed_h |= mine
         ratio = len(p) / seen

@@ -575,7 +575,7 @@ class PickToBasketPlanner:
 
         def order(i: int) -> float:
             c = candidates[i]
-            return c.score * (0.35 if any(f.like(c, obj) for f in avoid or ()) else 1.0)
+            return max(c.worth, 0.02) * (0.35 if any(f.like(c, obj) for f in avoid or ()) else 1.0)
 
         ranked = sorted(range(len(candidates)), key=order, reverse=True)
         for i, flip, T, q_grasp, pe, re, opening in self._reachable(candidates, ranked, [start[-1], *vias[:1]], cloud, stats):

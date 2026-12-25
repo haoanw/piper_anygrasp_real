@@ -18,13 +18,14 @@ import trimesh
 from scipy.spatial import cKDTree
 
 from anygrasp_real import MODELS_DIR
+from anygrasp_real import perception as P
 from anygrasp_real.cameras import CameraView, load_snapshot
 from anygrasp_real.collision import FINGER_ORIGIN_Z, CollisionChecker
 from anygrasp_real.config import BenchConfig, apply
 from anygrasp_real.kinematics import TIP_Z_M, PiperKinematics
 from anygrasp_real.perception import BasketAnalysis, analyze_basket
 from anygrasp_real.robot_left import HZ, STOPPED, Moves, OperatorStopped
-from anygrasp_real.segment import Outline, fit_board_plane, in_board
+from anygrasp_real.segment import Outline, candidates, fit_board_plane, in_board
 
 LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
 BASE_PHOTO = "web_20261223_025257/snapshot"
@@ -42,6 +43,7 @@ GRIP_N = 6.0
 # 接触硬度：每 10 N 约陷进去 0.3 mm，像指尖的橡胶垫。MuJoCo 默认的软得多（陷进 2.5 mm），薄片会被挤飞，轻的东西也夹不牢
 STIFF = '<default><geom solref="0.005 1"/></default>'
 MU_FINGER, MU_BOARD = 0.5, 0.4
+RIM_M, TABLE_M = 0.017, 0.042       # 真的木板每边比抓取范围多出这么多；桌面比板面低这么多，出了木板的东西会掉下去
 
 
 # ---------------------------------------------------------------- 背景
@@ -155,7 +157,7 @@ def _block(size, at=(0.0, 0.0, 0.0)) -> trimesh.Trimesh:
     return m
 
 
-MADE_UP = ("box", "cylinder", "prism", "ellipsoid", "frustum", "bottle", "tool", "spoon", "angle", "stone", "cup", "mug", "flat", "flat", "flat", "rod", "rod")
+MADE_UP = ("box", "cylinder", "prism", "ellipsoid", "frustum", "bottle", "tool", "spoon", "angle", "stone", "cup", "mug", "flat", "flat", "flat", "rod", "rod", "strip", "strip", "strip")
 
 
 def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -> tuple[str, list[trimesh.Trimesh]]:
@@ -165,6 +167,12 @@ def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -
     if kind == "flat":          # 卡片、硬币、尺子、垫片
         r, t = u(0.010, 0.042), u(0.003, 0.010)
         parts = [_block([u(0.012, 0.085), u(0.03, 0.16), t])] if rng.random() < 0.6 else [_tube(r, r, t, 0.0)]
+    elif kind == "strip":       # 垫圈、半个圆环、弯的薄钢片
+        r, t = u(0.012, 0.050), u(0.0015, 0.006)
+        w, span = min(u(0.004, 0.018), 0.8 * r), 2 * np.pi if rng.random() < 0.3 else rng.uniform(0.8, 5.5)
+        a = np.linspace(0.0, span, max(5, int(np.ceil(span / 0.4))) + 1)
+        ends = [np.array([[q * np.cos(b), q * np.sin(b), z] for q in (r - w, r) for z in (0.0, t)]) for b in a]
+        parts = [trimesh.convex.convex_hull(np.vstack([x, y])) for x, y in zip(ends, ends[1:])]
     elif kind == "rod":         # 笔、筷子、螺丝刀，平躺着
         r = u(0.003, 0.009)
         parts = [_tube(r, r, u(0.06, 0.17), 0.0, int(rng.choice([6, 16])))]
@@ -267,9 +275,10 @@ def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.n
     return out
 
 
-def outlines(masks: list[np.ndarray]) -> list[Outline]:
-    """不跑 SAM 时，用渲染时的真实轮廓代替它的输出。"""
-    return [Outline(m, 1.0, True, 1) for m in masks if m.sum() >= 50]
+def use_outlines(masks: list[np.ndarray]) -> None:
+    """不跑 SAM，也不用挑：认物体时直接用这些轮廓。被手臂挡住的、不在木板上的照样会去掉。"""
+    P.sam_outlines = lambda *_, **__: [Outline(m, 1.0, 1.0, (0, 1, 0)) for m in masks if m.sum() >= 50]
+    P.split_objects = lambda view, cfg, found, height, blocked: sorted((o.mask for o in candidates(view, cfg, found, height, blocked).outlines), key=lambda m: -m.sum())
 
 
 def _stl(m: trimesh.Trimesh) -> bytes:
@@ -340,6 +349,19 @@ def _model(parts: list[trimesh.Trimesh], mass: float, with_gripper: bool) -> muj
     return mujoco.MjModel.from_xml_string(xml, assets)
 
 
+def _board_geoms(cfg: BenchConfig) -> str:
+    """真实大小的木板，和它下面的桌面。"""
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    rough = f'friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"'
+    return (f'<geom name="board" type="box" size="{(x1 - x0) / 2 + RIM_M:.4f} {(y1 - y0) / 2 + RIM_M:.4f} {TABLE_M / 2}" pos="{(x0 + x1) / 2:.4f} {(y0 + y1) / 2:.4f} {-TABLE_M / 2}" {rough}/>'
+            f'<geom name="table" type="box" size="12 12 0.05" pos="0 0 {-TABLE_M - 0.05}" {rough}/>')
+
+
+def on_board(cfg: BenchConfig, xy: np.ndarray) -> bool:
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    return bool(x0 - RIM_M < xy[0] < x1 + RIM_M and y0 - RIM_M < xy[1] < y1 + RIM_M)
+
+
 def _quat(R: np.ndarray) -> np.ndarray:
     q = np.zeros(4)
     mujoco.mju_mat2Quat(q, np.asarray(R, dtype=np.float64).ravel())
@@ -374,6 +396,44 @@ def settle(parts: list[trimesh.Trimesh], rng: np.random.Generator, xy: np.ndarra
     c = (w.min(0) + w.max(0)) / 2.0
     T[:2, 3] = xy - c[:2]
     return T
+
+
+def heap(cfg: BenchConfig, things: list[list[trimesh.Trimesh]], rng: np.random.Generator, xy: np.ndarray, radius: float) -> list[np.ndarray] | None:
+    """把几个物体一个接一个倒进一个圆筒里，再把圆筒拿掉，让它们自己塌成一堆。返回每个物体放稳后的位姿；有掉下木板的就返回 None。"""
+    assets, meshes, bodies, n = {}, "", "", len(things)
+    for j, parts in enumerate(things):
+        assets.update({f"o{j}_{i}.stl": _stl(p) for i, p in enumerate(parts)})
+        meshes += "".join(f'<mesh name="o{j}_{i}" file="o{j}_{i}.stl"/>' for i in range(len(parts)))
+        bodies += f'<body name="obj{j}" pos="{j} 9 1"><freejoint name="oj{j}"/>{_object_geoms(f"o{j}_", parts, object_mass(parts), 0.45)}</body>'
+    wall = "".join(f'<geom name="w{k}" type="box" size="0.01 {np.pi * radius / 16 * 1.15:.4f} 1.0" pos="{xy[0] + (radius + 0.01) * np.cos(a):.4f} {xy[1] + (radius + 0.01) * np.sin(a):.4f} 1.0" euler="0 0 {a:.4f}" contype="1" conaffinity="3"/>'
+                   for k, a in enumerate(np.arange(16) * np.pi / 8))
+    m = mujoco.MjModel.from_xml_string(f'''<mujoco>{OPTIONS}<asset>{meshes}</asset><worldbody>
+        {_board_geoms(cfg)}{wall}{bodies}</worldbody><size memory="160M"/></mujoco>''', assets)
+    d, dt = mujoco.MjData(m), m.opt.timestep
+    adr, dof = ([int(getattr(m.joint(f"oj{j}"), k)[0]) for j in range(n)] for k in ("qposadr", "dofadr"))
+    for j, parts in enumerate(things):
+        R = trimesh.transformations.random_rotation_matrix(rng.random(3))[:3, :3]
+        v = np.concatenate([p.vertices for p in parts]) @ R.T
+        c = (v.min(0) + v.max(0)) / 2.0
+        d.qpos[adr[j] : adr[j] + 3] = [*(xy + rng.normal(0, 0.012, 2) - c[:2]), 0.03 + 0.17 * j - v[:, 2].min()]
+        d.qpos[adr[j] + 3 : adr[j] + 7] = _quat(R)
+    for _ in range(int(2.2 / dt)):
+        mujoco.mj_step(m, d)
+    for g in range(m.ngeom):
+        if (m.geom(g).name or "").startswith("w"):
+            m.geom_contype[g] = m.geom_conaffinity[g] = 0
+    for k in range(int(3.0 / dt)):
+        mujoco.mj_step(m, d)
+        if k * dt > 0.6 and float(np.abs(d.qvel).max()) < 0.03:
+            break
+    out = []
+    for j, parts in enumerate(things):
+        T, b = np.eye(4), m.body(f"obj{j}").id
+        T[:3, :3], T[:3, 3] = d.xmat[b].reshape(3, 3), d.xpos[b]
+        if not np.isfinite(T).all() or T[2, 3] < 0.0 or not on_board(cfg, T[:2, 3]):
+            return None
+        out.append(T)
+    return out
 
 
 # ---------------------------------------------------------------- 渲染
@@ -429,28 +489,81 @@ def _steep_edges(depth: np.ndarray, obj: np.ndarray, down: float, rng: np.random
     return fat, cv2.GaussianBlur(near, (0, 0), 1.5)
 
 
-def _tint(parts: list[trimesh.Trimesh]) -> np.ndarray:
-    """物体的颜色（BGR）。同一个物体每张照片都一样。"""
-    r = np.random.default_rng([sum(len(p.faces) for p in parts), int(1e6 * np.abs(parts[0].bounds).sum())])
-    hsv = np.uint8([[[r.integers(0, 180), r.integers(20, 230), r.integers(50, 230)]]])
-    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0, 0].astype(np.float32)
+def _paint(parts: list[trimesh.Trimesh], s: np.ndarray, look: int) -> np.ndarray:
+    """表面每个点的颜色 (N, 3)（BGR）。同一个物体每张照片都一样；look 换一个，花色就换一种。
+
+    三分之一是纯色，其余带色带、色块、标签或者印的字：真的东西大多是花的，认轮廓时不能一见颜色变了就当成两样东西。
+    """
+    r = np.random.default_rng([look, sum(len(p.faces) for p in parts), int(1e6 * np.abs(parts[0].bounds).sum())])
+    # 有的场景里大多是同一类颜色：纸箱和木头、金属和白色、黑色
+    mood = {1: ((8, 25), (30, 150), (80, 215)), 2: ((0, 180), (0, 30), (70, 245)), 3: ((0, 180), (0, 120), (12, 65))}.get(look % 6)
+
+    def tone() -> np.ndarray:
+        h, s, v = mood if mood is not None and r.random() < 0.75 else ((0, 180), (0, 230), (45, 250))
+        return cv2.cvtColor(np.uint8([[[r.integers(*h), r.integers(*s), r.integers(*v)]]]), cv2.COLOR_HSV2BGR)[0, 0].astype(np.float32)
+
+    lo, size = s.min(0), np.maximum(np.ptp(s, axis=0), 1e-4)
+    t, base = (s - lo) / size, tone()
+    out = np.tile(base, (len(s), 1))
+    kind = r.random()
+    if kind < 0.35:
+        pass
+    elif kind < 0.55:                                   # 沿一个方向一截一截的颜色
+        k = np.searchsorted(np.sort(r.uniform(0.08, 0.92, int(r.integers(1, 5)))), t[:, int(r.integers(3))])
+        out = np.stack([base if i % 2 == 0 else tone() for i in range(6)])[k]
+    elif kind < 0.70:                                   # 一块一块的颜色
+        n = int(r.integers(3, 9))
+        k = np.argmin(((t[:, None] - r.uniform(0, 1, (n, 3))) ** 2).sum(-1), axis=1)
+        out = np.stack([tone() for _ in range(3)])[k % 3]
+    else:                                               # 一两张标签，多半印着几行字
+        for _ in range(int(r.integers(1, 3))):
+            at, half = t[int(r.integers(len(t)))], r.uniform(0.12, 0.45, 3)
+            on = np.all(np.abs(t - at) < half, axis=1)
+            out[on] = tone() if r.random() < 0.5 else np.float32([235, 235, 235]) * r.uniform(0.75, 1.0)
+            if r.random() < 0.7:
+                a, b = r.permutation(3)[:2]
+                rows, words = r.integers(3, 9), r.integers(5, 14)
+                ink = on & (np.sin(t[:, a] * rows * 2 * np.pi) > 0.1) & (np.sin(t[:, b] * words * 2 * np.pi + 3 * np.sin(t[:, a] * 17)) > -0.3)
+                out[ink] = tone() * 0.6
+    return out.astype(np.float32)
 
 
 _skins: dict[int, tuple] = {}
 
 
-def _skin(parts: list[trimesh.Trimesh], seed: int | None) -> tuple[np.ndarray, np.ndarray]:
-    """物体表面的采样点和法向。seed 是 None 时每次都用同一批点，算过一次就存着。"""
-    if seed is None and id(parts) in _skins:
-        return _skins[id(parts)][1:]
+def _skin(parts: list[trimesh.Trimesh], seed: int | None, look: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """物体表面的采样点、法向、颜色。seed 是 None 时每次都用同一批点，算过一次就存着。"""
+    if seed is None and id(parts) in _skins and _skins[id(parts)][1] == look:
+        return _skins[id(parts)][2:]
     mesh = trimesh.util.concatenate(parts)
-    s, fi = trimesh.sample.sample_surface(mesh, 260000, seed=len(mesh.faces) if seed is None else seed)
-    got = (parts, np.asarray(s), np.asarray(mesh.face_normals[fi]))
+    s, fi = trimesh.sample.sample_surface(mesh, 200000, seed=len(mesh.faces) if seed is None else seed)
+    s = np.asarray(s)
+    got = (parts, look, s, np.asarray(mesh.face_normals[fi]), _paint(parts, s, look))
     if seed is None:
         if len(_skins) > 30:
             _skins.clear()
         _skins[id(parts)] = got
-    return got[1:]
+    return got[2:]
+
+
+def _shadow(pts: np.ndarray, tops: np.ndarray, sun: np.ndarray, spread: float, rng: np.random.Generator, cell: float = 0.004) -> np.ndarray:
+    """这些点有多暗 (N,) 0~1：旁边高的东西挡住了多少光。tops: 所有物体表面的点；sun: 光从哪边来（单位向量）。"""
+    lo = np.minimum(pts[:, :2].min(0), tops[:, :2].min(0)) - 0.01
+    shape = np.ceil((np.maximum(pts[:, :2].max(0), tops[:, :2].max(0)) + 0.01 - lo) / cell).astype(int) + 1
+    H = np.zeros(shape, np.float32)
+    np.maximum.at(H, tuple(((tops[:, :2] - lo) / cell).astype(int).T), tops[:, 2].astype(np.float32))
+    H, dark, n = cv2.morphologyEx(H, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), np.zeros(len(pts), np.float32), 6
+    for _ in range(n):                                  # 灯有大小，影子的边是虚的
+        d = sun + rng.normal(0, spread, 3)
+        d /= max(1e-6, float(np.linalg.norm(d[:2])))
+        hit = np.zeros(len(pts), bool)
+        for k in np.geomspace(0.006, 0.15, 12):
+            q = pts + k * d
+            ij = ((q[:, :2] - lo) / cell).astype(int)
+            on = np.all((ij >= 0) & (ij < shape), axis=1)
+            hit[on] |= H[tuple(ij[on].T)] > q[on, 2] + 0.003
+        dark += hit / n
+    return dark
 
 
 def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.ndarray]], base_views: dict[str, CameraView], rng: np.random.Generator,
@@ -462,6 +575,11 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
     if not parts_T:
         return {n: dataclasses.replace(v, depth_m=bg[f"{n}_depth"].copy(), rgb_bgr=bg[f"{n}_bgr"].copy()) for n, v in base_views.items()}, []
     out, masks = {}, []
+    lamp = np.random.default_rng(int(rng.integers(1 << 30)) if scene is None else [scene, 9])       # 灯光、花色在同一个场景里也不变
+    look, sun = int(lamp.integers(1 << 30)), np.array([0.25, -0.35, 0.9]) + lamp.normal(0, 0.2, 3)
+    sun[2] = max(sun[2], 0.5)
+    sun, ambient, depth_of_shade, spread = sun / np.linalg.norm(sun), lamp.uniform(0.35, 0.60), lamp.uniform(0.10, 0.50), lamp.uniform(0.05, 0.30)
+    tops = np.vstack([_skin(p, None, look)[0][::60] @ T[:3, :3].T + T[:3, 3] for p, T in parts_T])
     for cam, (n, v) in enumerate(base_views.items()):
         same = rng if scene is None else np.random.default_rng([scene, cam])
         depth, bgr = bg[f"{n}_depth"].copy(), bg[f"{n}_bgr"].copy()
@@ -473,26 +591,36 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         off = np.append(same.normal(0, xy_err_m, 2), 0.0)
         H, W = depth.shape
         front = np.full((H, W), np.inf)
-        shade = np.zeros((H, W), np.float32)
+        shade, colour = np.zeros((H, W), np.float32), np.zeros((H, W, 3), np.float32)
         owner = np.full((H, W), -1)
         for k, (parts, T) in enumerate(parts_T):
-            s, nrm = _skin(parts, int(rng.integers(1 << 30)) if scene is None else None)
+            s, nrm, paint = _skin(parts, None, look)
             nrm = nrm @ T[:3, :3].T
             w = s @ T[:3, :3].T + T[:3, 3]
             w = w + off
             w[:, 2] += fit.a * w[:, 0] + fit.b * w[:, 1] + fit.c   # 放在这台相机"看到的"板面上
             c = (w - v.T_left_cam[:3, 3]) @ v.T_left_cam[:3, :3]
             keep = c[:, 2] > 0.1
-            c, nrm = c[keep], nrm[keep]
+            c, nrm, paint = c[keep], nrm[keep], paint[keep]
             u, vv = np.round(c[:, 0] / c[:, 2] * v.fx + v.cx).astype(int), np.round(c[:, 1] / c[:, 2] * v.fy + v.cy).astype(int)
             ok = (u >= 0) & (u < W) & (vv >= 0) & (vv < H)
-            u, vv, z, nrm = u[ok], vv[ok], c[ok, 2], nrm[ok]
+            u, vv, z, nrm, paint = u[ok], vv[ok], c[ok, 2], nrm[ok], paint[ok]
             order = np.argsort(-z)
             closer = z[order] < front[vv[order], u[order]]
             o = order[closer]
             front[vv[o], u[o]] = z[o]
-            shade[vv[o], u[o]] = 0.45 + 0.55 * np.clip(nrm[o] @ np.array([0.25, -0.35, 0.9]), 0, 1)
+            shade[vv[o], u[o]] = ambient + (1.0 - ambient) * np.clip(nrm[o] @ sun, 0, 1)
+            colour[vv[o], u[o]] = paint[o]
             owner[vv[o], u[o]] = k
+        # 采样点有疏有密：个别像素没落到点，露出了后面的东西，拿旁边的补上
+        around = cv2.medianBlur(np.where(np.isfinite(front), front, 9.0).astype(np.float32), 3)
+        leak = (around < 8.0) & (front > around + 0.006)
+        if leak.any():
+            _, lab = cv2.distanceTransformWithLabels(leak.astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+            at = np.zeros(int(lab.max()) + 1, np.int64)
+            at[lab[~leak]] = np.flatnonzero(~leak)
+            for a in (front, shade, owner, colour):
+                a.reshape(H * W, -1)[leak.ravel()] = a.reshape(H * W, -1)[at[lab[leak]]]
         vis = front < np.where(np.isfinite(depth), depth, np.inf) + 0.004
         obj = cv2.morphologyEx((vis & (owner >= 0)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
         fr = np.where(np.isfinite(front) & vis, front, np.nan)
@@ -520,9 +648,19 @@ def render_views(cfg, bg: dict, parts_T: list[tuple[list[trimesh.Trimesh], np.nd
         comp = np.where(zone & good, soft, comp) + np.where((obj | zone) & ~arm, noise, 0)
         if n == "cam_high":
             masks = [cv2.morphologyEx(((owner == k) & obj).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0 for k in range(len(parts_T))]
-        for k, (parts, _) in enumerate(parts_T):
-            m = (owner == k) & obj
-            bgr[m] = np.clip(_tint(parts) * cv2.blur(shade, (3, 3))[m][:, None], 0, 255).astype(np.uint8)
+        mine = obj & (owner >= 0)
+        n_near = np.maximum(cv2.blur(mine.astype(np.float32), (3, 3)), 1e-3)
+        bgr[mine] = np.clip((cv2.blur(colour * mine[..., None], (3, 3)) / n_near[..., None] * (cv2.blur(shade * mine, (3, 3)) / n_near)[..., None])[mine], 0, 255).astype(np.uint8)
+        # 影子：落在木板上，也落在旁边矮的东西上
+        half = CameraView(n, v.serial, bgr[::2, ::2], np.where(obj, fr, depth)[::2, ::2].astype(np.float32), v.fx / 2, v.fy / 2, v.cx / 2, v.cy / 2, v.T_left_cam)
+        q, uv = half.unproject(z_min=0.14, z_max=1.5)
+        q = q - off
+        q[:, 2] -= fit.a * q[:, 0] + fit.b * q[:, 1] + fit.c
+        near = np.all((q > tops.min(0) - 0.15) & (q < tops.max(0) + [0.15, 0.15, 0.01]), axis=1) & ~arm[uv[:, 1] * 2, uv[:, 0] * 2]
+        dark = np.zeros((half.depth_m.shape), np.float32)
+        dark[uv[near, 1], uv[near, 0]] = _shadow(q[near], tops, sun, spread, np.random.default_rng(look + cam))
+        dark = cv2.GaussianBlur(cv2.resize(dark, (W, H), interpolation=cv2.INTER_LINEAR), (0, 0), 1.2)
+        bgr = np.clip(bgr * (1.0 - depth_of_shade * dark)[..., None], 0, 255).astype(np.uint8)
         out[n] = CameraView(n, v.serial, bgr, comp.astype(np.float32), v.fx, v.fy, v.cx, v.cy, v.T_left_cam)
     return out, masks
 
@@ -670,12 +808,12 @@ def measure_basket(cfg: BenchConfig, base_views: dict[str, CameraView]) -> Baske
 
 
 def _basket_geoms(cfg: BenchConfig, b: BasketAnalysis, n: int = 28) -> str:
-    """竹篮的碰撞形状：一圈直壁加拱形提手（木板坐标系）。篮底就是木板所在的平面，比真的浅几厘米。"""
+    """竹篮的碰撞形状：一圈直壁加拱形提手（木板坐标系）。篮底就是桌面。"""
     hit, out = 'contype="1" conaffinity="3"', ""
     at = lambda xy, z: apply(cfg.T_board_left, np.array([[*xy, z]]))[0]        # noqa: E731
     for a in np.arange(n) * 2.0 * np.pi / n:
         x, y, h = at(b.center_xy_m + (b.radius_m + 0.005) * np.array([np.cos(a), np.sin(a)]), b.rim_z_m)
-        out += f'<geom type="box" size="0.004 {np.pi * b.radius_m / n * 1.1:.4f} {h / 2:.4f}" pos="{x:.4f} {y:.4f} {h / 2:.4f}" euler="0 0 {a:.4f}" {hit}/>'
+        out += f'<geom type="box" size="0.004 {np.pi * b.radius_m / n * 1.1:.4f} {(h + TABLE_M) / 2:.4f}" pos="{x:.4f} {y:.4f} {(h - TABLE_M) / 2:.4f}" euler="0 0 {a:.4f}" {hit}/>'
     if len(b.handle_points_left) >= 20:
         top = b.handle_points_left[b.handle_points_left[:, 2] > b.handle_max_z_m - 0.06, :2]
         along = np.linalg.svd(top - top.mean(0), full_matrices=False)[2][0]
@@ -700,7 +838,7 @@ class World:
             meshes += "".join(f'<mesh name="o{j}_{i}" file="o{j}_{i}.stl"/>' for i in range(len(parts)))
             bodies += f'<body name="obj{j}" pos="{j} 3 1"><freejoint name="oj{j}"/>{_object_geoms(f"o{j}_", parts, object_mass(parts) * density, mu)}</body>'
         self.m = m = mujoco.MjModel.from_xml_string(f'''<mujoco>{OPTIONS}<asset>{meshes}</asset><worldbody>
-        <geom name="board" type="box" size="4 4 0.05" pos="0 0 -0.05" friction="{MU_BOARD} 0.01 0.0005" contype="1" conaffinity="3"/>{bodies}{_basket_geoms(cfg, basket) if basket is not None else ""}
+        {_board_geoms(cfg)}{bodies}{_basket_geoms(cfg, basket) if basket is not None else ""}
         <body name="hand" pos="0 0 1" gravcomp="1"><freejoint name="hj"/>{hand}</body></worldbody>{drive}
         <size memory="120M"/></mujoco>''', assets)
         self.d = d = mujoco.MjData(m)
@@ -718,6 +856,13 @@ class World:
             d.qpos[self.adr[j] : self.adr[j] + 3], d.qpos[self.adr[j] + 3 : self.adr[j] + 7] = T[:3, 3], _quat(T[:3, :3])
         d.qpos[self.f : self.f + 2] = d.ctrl[0] = 0.0475
         mujoco.mj_forward(m, d)
+
+    def lie_down(self, seconds: float = 1.0) -> None:
+        """手离得远远的，让堆着的东西按这里的摩擦力自己放稳。"""
+        for _ in range(int(seconds / self.m.opt.timestep)):
+            mujoco.mj_step(self.m, self.d)
+        self.d.qvel[:] = 0.0
+        mujoco.mj_forward(self.m, self.d)
 
     def pose(self, j: int) -> np.ndarray:
         T, b = np.eye(4), self.m.body(f"obj{j}").id
@@ -761,12 +906,102 @@ class World:
             centre = np.concatenate([p.vertices for p in self.parts[j]]).mean(0)
             xy = (self.pose(j) @ np.append(centre, 1.0))[:3]
             left = apply(self.cfg.T_left_board, xy[None])[0]
-            (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
-            if x0 < xy[0] < x1 and y0 < xy[1] < y1:
+            if on_board(self.cfg, xy) and xy[2] > 0.0:
                 continue
             self.where[j] = "basket" if self.basket is not None and np.linalg.norm(left[:2] - self.basket.center_xy_m) < self.basket.radius_m else "lost"
             self.d.qpos[self.adr[j] : self.adr[j] + 3] = [2.0 + j * 0.5, 3.0, 0.3]
             self.d.qvel[self.dof[j] : self.dof[j] + 6] = 0.0
+
+
+class Trial:
+    """在木板上的一堆东西里真抓一次，每次都从同一个场面开始：直线伸下去 → 合爪 → 抬起 → 像搬去竹篮那样绕着底座甩过去，快慢和真机 100% 时差不多。"""
+
+    DOWN_S, WAIT_S, SHUT_MPS, GRIP_S, LIFT_S, SWING_S, TICK_S = 0.60, 0.06, 0.14, 0.25, 0.75, 1.10, 0.02
+
+    def __init__(self, cfg: BenchConfig, items: list[tuple[list[trimesh.Trimesh], np.ndarray]]) -> None:
+        self.w = w = World(cfg, items)
+        self.cfg, m, d = cfg, w.m, w.d
+        w.lie_down()
+        self.start = d.qpos.copy()
+        self.bodies = [m.body(f"obj{j}").id for j in range(len(items))]
+        self._mass, self._inertia = m.body_mass.copy(), m.body_inertia.copy()
+        self.rough = np.flatnonzero(w.finger_geom | (w.owner >= 0))
+        self.high = [float((np.concatenate([p.vertices for p in w.parts[j]]) @ T[:3, :3].T + T[:3, 3])[:, 2].max()) for j, T in enumerate(self.poses())]
+
+    def poses(self) -> list[np.ndarray]:
+        return [self.w.pose(j) for j in range(len(self.bodies))]
+
+    def reset(self, rng: np.random.Generator) -> None:
+        """回到开始的场面；摩擦、重量、夹持力重新随机：真机上这些都不确定。"""
+        m, d = self.w.m, self.w.d
+        mujoco.mj_resetData(m, d)
+        d.qpos[:] = self.start
+        m.geom_friction[self.rough, 0] = rng.uniform(0.35, 0.65)
+        k = rng.uniform(0.6, 1.8, len(self.bodies))
+        m.body_mass[self.bodies], m.body_inertia[self.bodies] = self._mass[self.bodies] * k, self._inertia[self.bodies] * k[:, None]
+        f = rng.uniform(4.0, 9.0)
+        m.actuator_forcerange[0] = [-2 * f, 2 * f]
+
+    def run(self, T6: np.ndarray, opening: float, rng: np.random.Generator, err: np.ndarray, aim: int) -> dict:
+        """T6: 抓取时 link6 的位姿（木板坐标系）。err: 见 random_error。aim: 本来想抓第几个物体。"""
+        self.reset(rng)
+        w, d, n = self.w, self.w.d, len(self.bodies)
+        turn = lambda a: np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])          # noqa: E731
+        T6, tip = T6.copy(), T6[:3, 3] + TIP_Z_M * T6[:3, 2] + err[:3]
+        T6[:3, :3] = turn(err[3]) @ T6[:3, :3]
+        T6[:3, 3] = tip - TIP_Z_M * T6[:3, 2]
+        base = self.cfg.T_board_left[:3, 3]
+        smooth = lambda t: float(np.clip(t, 0.0, 1.0)) ** 2 * (3.0 - 2.0 * float(np.clip(t, 0.0, 1.0)))         # noqa: E731
+        others = max([self.high[j] for j in range(n) if j != aim], default=0.0)
+        rise = float(np.clip(others - tip[2] + 0.09, 0.12, 0.24))               # 旁边有更高的东西就抬得更高再转，和真的规划一样
+        lift_s = self.LIFT_S * (rise / 0.12) ** 0.7
+        swing, lean = rng.uniform(np.radians(-80), np.radians(-40)), rng.uniform(0.0, np.radians(25)) * rng.choice([-1, 1])
+        axis = turn(rng.uniform(0, np.pi)) @ np.array([1.0, 0.0, 0.0])
+        end = lift_s - 0.30 + self.SWING_S
+
+        def away(t: float) -> np.ndarray:
+            """合爪以后 t 秒，手该在哪。"""
+            s = smooth((t - lift_s + 0.30) / self.SWING_S)
+            R = turn(swing * s) @ trimesh.transformations.rotation_matrix(lean * s, axis)[:3, :3]
+            at = turn(swing * s) @ (tip + [0.0, 0.0, rise * smooth(t / lift_s)] - base) + base
+            T = np.eye(4)
+            T[:3, :3] = R @ T6[:3, :3]
+            T[:3, 3] = at - TIP_Z_M * T[:3, 2]
+            return T
+
+        def back(m: float) -> np.ndarray:
+            T = T6.copy()
+            T[:3, 3] -= m * T6[:3, 2]
+            return T
+
+        d.qpos[w.f : w.f + 2] = d.ctrl[0] = opening / 2.0
+        w.place_hand(back(0.08))
+        first = d.xpos[self.bodies].copy()
+        steps = round(self.DOWN_S / self.TICK_S)
+        for i in range(steps):
+            w.advance(back(0.08 * (1.0 - smooth(i / steps))), back(0.08 * (1.0 - smooth((i + 1) / steps))), self.TICK_S)
+        w.advance(T6, T6, self.WAIT_S)
+        down = d.xpos[self.bodies].copy()
+        shut = opening
+        while shut > -0.008:
+            shut = max(-0.008, shut - self.SHUT_MPS * self.TICK_S)
+            d.ctrl[0] = shut / 2.0
+            w.advance(T6, T6, self.TICK_S)
+        w.advance(T6, T6, self.GRIP_S)
+        held, closed = float(d.qpos[w.f] + d.qpos[w.f + 1]), d.xpos[self.bodies].copy()
+        got, up, t = w.touching(), None, 0.0
+        while t < (end if got else 0.30) - 1e-6:               # 没夹到东西：只再等一会儿，看有没有东西滚下去
+            w.advance(away(t) if got else T6, away(t + self.TICK_S) if got else T6, self.TICK_S)
+            t += self.TICK_S
+            if up is None and got and t >= lift_s - 0.30:
+                up = w.touching()
+        w.advance(away(end) if got else T6, away(end) if got else T6, 0.20)
+        last, now = d.xpos[self.bodies].copy(), w.touching() if got else set()
+        inhand = np.array([j in now and last[j, 2] > first[j, 2] + 0.05 for j in range(n)])
+        far = np.where(inhand, 0.0, np.linalg.norm(last - first, axis=1))
+        off = np.array([not inhand[j] and not (on_board(self.cfg, last[j]) and last[j, 2] > 0.0) for j in range(n)])
+        return {"held_mm": held * 1000, "inhand": inhand, "moved": far, "off": off, "gripped": np.array([j in got for j in range(n)]), "lifted": np.array([up is not None and j in up for j in range(n)]),
+                "pushed": np.linalg.norm(down - first, axis=1), "shut": np.linalg.norm(closed - down, axis=1)}
 
 
 class SimArm(Moves):

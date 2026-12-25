@@ -14,6 +14,7 @@ import numpy as np
 
 from .cameras import CameraView
 from .config import BenchConfig
+from .outline_net import apart, choose, describe, outline_net
 
 
 class SensingError(RuntimeError):
@@ -127,13 +128,22 @@ class Outline:
     """SAM 给出的一个轮廓。
 
     每个提示点 SAM 都给三个答案。整个物体大多出自中间那个，零件出自第三个，挨在一起的一堆出自第一个；
-    whole 是有多少个点的中间答案就是这个轮廓，用来判断它是一个物体，还是一堆东西或者一个零件。
+    votes 是有多少个点的第一、二、三个答案就是这个轮廓，用来判断它是一个物体，还是一堆东西或者一个零件。
     """
 
     mask: np.ndarray           # (H, W)
-    score: float
-    good: bool                 # 边界又准又稳；不好的只当线索用
-    whole: int
+    score: float               # SAM 自己预测的准确度
+    stable: float              # 稳定度：阈值上下浮动时轮廓基本不变，才是真正的边界
+    votes: tuple[int, int, int]
+
+    @property
+    def good(self) -> bool:
+        """边界又准又稳；不好的只当线索用。"""
+        return self.score > GOOD[0] and self.stable > GOOD[1]
+
+    @property
+    def whole(self) -> int:
+        return self.votes[1]
 
     @functools.cached_property
     def area(self) -> int:
@@ -141,7 +151,7 @@ class Outline:
 
 
 SAM_NAME = "facebook/sam-vit-base"
-GOOD = (0.86, 0.88)            # 预测的准确度、稳定度（阈值上下浮动时轮廓基本不变，才是真正的边界）
+GOOD = (0.86, 0.88)            # 预测的准确度、稳定度
 DOUBTFUL = (0.70, 0.80)
 SAME = 0.88                    # 重合到这么多就是同一个轮廓
 _sam_loaded: dict[str, tuple] = {}
@@ -171,8 +181,8 @@ def warm_up_sam() -> bool:
     return device == "cuda"
 
 
-def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[np.ndarray, float, bool, int]]:
-    """在裁剪图 (h, w, 3) 的每个提示点 (N, 2) 上问 SAM，合并重复的答案，返回 [(轮廓, 分数, 好不好, whole)]。"""
+def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tuple[np.ndarray, float, float, tuple[int, int, int]]]:
+    """在裁剪图 (h, w, 3) 的每个提示点 (N, 2) 上问 SAM，合并重复的答案，返回 [(轮廓, 分数, 稳定度, votes)]。"""
     import torch
     from PIL import Image
 
@@ -200,7 +210,7 @@ def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tup
             return []
         good = (iou > GOOD[0]) & (stable > GOOD[1])
         order = torch.argsort(good.float() * 2.0 + iou, descending=True)
-        low, iou, good, which = low[order], iou[order].cpu().numpy(), good[order].cpu().numpy(), which[order].cpu().numpy()
+        low, iou, stable, which = low[order], iou[order].cpu().numpy(), stable[order].cpu().numpy(), which[order].cpu().numpy()
         flat = (low > 0).flatten(1).float()
         inter, size = (flat @ flat.T).cpu().numpy(), flat.sum(1).cpu().numpy()
         same = inter > SAME * (size[:, None] + size[None] - inter)
@@ -210,9 +220,12 @@ def _sam_outlines(crop: np.ndarray, points: np.ndarray, device: str) -> list[tup
                 mine = left & same[i]
                 left &= ~mine
                 first.append(i)
-                votes.append(int((which[mine] == 1).sum()))
+                votes.append(tuple(int(v) for v in np.bincount(which[mine], minlength=3)))
         up = torch.nn.functional.interpolate(low[first][None], (ch, cw), mode="bilinear", align_corners=False)[0] > 0
-        return [(m, float(iou[i]), bool(good[i]), v) for i, m, v in zip(first, up.cpu().numpy(), votes)]
+        return [(m, float(iou[i]), float(stable[i]), v) for i, m, v in zip(first, up.cpu().numpy(), votes)]
+
+
+OVER_PX = 60                # 认物体时，木板外面多看这么宽（约 7 厘米）
 
 
 def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_px: int = 11) -> list[Outline]:
@@ -223,7 +236,8 @@ def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_p
     base, raised = roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12)
     hull = polygon_mask((H, W), base, raised)   # 高物体的顶部会伸出板面轮廓
     vs, us = np.nonzero(hull)
-    y0, y1, x0, x1 = max(0, vs.min() - 12), min(H, vs.max() + 13), max(0, us.min() - 12), min(W, us.max() + 13)
+    # 东西可以伸出木板的边，轮廓不能在那里被切断。长边决定缩放，左右放宽不影响清晰度
+    y0, y1, x0, x1 = max(0, vs.min() - 12), min(H, vs.max() + OVER_PX), max(0, us.min() - OVER_PX), min(W, us.max() + OVER_PX)
     grid = [(x - x0, y - y0) for y in range(y0 + step_px // 2, y1, step_px) for x in range(x0 + step_px // 2, x1, step_px)
             if hull[y, x] and not blocked[y, x]]
     if not grid:
@@ -238,54 +252,30 @@ def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_p
         torch.cuda.empty_cache()
         found = _sam_outlines(crop, points, "cpu")
     out, most = [], 0.6 * polygon_mask((H, W), base).sum()
-    for m, score, good, whole in found:
+    for m, *rest in found:
         full = np.zeros((H, W), dtype=bool)
         full[y0:y1, x0:x1] = m
-        o = Outline(full, score, good, whole)
-        if 50 <= o.area <= most and (full & hull).sum() >= 0.7 * o.area:
+        o = Outline(full, *rest)
+        if 50 <= o.area <= most and (full & hull).sum() >= 0.5 * o.area:
             out.append(o)
     return out
-
-
-CLUSTER = 0.4              # 整体轮廓的 whole 不到零件的这么多倍，就是几个东西挨在一起，不是一个物体
-BLOCK_PX = 30              # 比这窄的多半是把手、杆子，是物体的一部分（1 像素约 1 毫米）
-
-
-def solidity(mask: np.ndarray) -> float:
-    """轮廓占它凸包的比例：盒子、罐子这样规整的接近 1。"""
-    v, u = np.nonzero(mask)
-    hull = np.zeros(mask.shape, dtype=np.uint8)
-    cv2.fillConvexPoly(hull, cv2.convexHull(np.column_stack([u, v]).astype(np.int32)), 1)
-    return float(mask.sum() / max(1, hull.sum()))
-
-
-def two_things(a: np.ndarray, b: np.ndarray) -> bool:
-    """挨着的两块是不是两样东西：各自都规整、都不窄，合起来却明显凹进去一块（比如两个错开的盒子）。
-
-    SAM 会把挨着的、颜色一样的东西当成一个整体，光看它的答案分不开。真实照片上，两样东西合起来是 0.82~0.89，
-    而且比各自都低 0.05 以上；一样东西的两部分不会这样。
-    """
-    each = []
-    for m in (a, b):
-        v, u = np.nonzero(m)
-        if len(v) < 300 or min(cv2.minAreaRect(np.column_stack([u, v]).astype(np.float32))[1]) < BLOCK_PX:
-            return False
-        each.append(solidity(m))
-    if min(each) < 0.88:
-        return False
-    both = solidity(cv2.morphologyEx((a | b).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0)
-    return both < min(0.90, min(each) - 0.05)
 
 
 SHADOW_PX = 61              # 高的东西的影子，离它不会超过这么宽的一圈（30 像素，约 3 厘米）
 
 
-def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
-    """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。
+@dataclasses.dataclass
+class Candidates:
+    """可能是物体的轮廓，连同挑选时要看的东西。"""
 
-    零件并进它所在的物体；几个东西挨在一起、SAM 也给了一整片轮廓时，按 whole 和形状判断拆不拆。木纹、边框、手臂不要。
-    height: (H, W) 高出板面的高度（米），没有深度处为 NaN。
-    """
+    outlines: list[Outline]
+    lab: np.ndarray            # (H, W, 3) 颜色
+    board: np.ndarray          # (H, W) 木板的范围
+    wood: np.ndarray           # 木板的颜色
+
+
+def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> Candidates:
+    """去掉木纹、边框、影子、手臂，剩下的可能是物体、物体的零件，也可能是挨在一起的一堆。"""
     H, W = height.shape
     grow = lambda m, k: cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0      # noqa: E731
     board = polygon_mask((H, W), roi_polygon(view, cfg, 0.0))
@@ -293,14 +283,14 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
     seen, h = np.isfinite(height), np.nan_to_num(height)
     lab = cv2.cvtColor(view.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
 
-    def one_piece(o: Outline) -> bool:
-        """连成一片的才可能是一个物体；中间隔着手臂的也算连着。"""
-        _, lab = cv2.connectedComponents(grow(o.mask | blocked, 5).astype(np.uint8))
-        size = np.sort(np.bincount(lab[o.mask]))
-        return len(size) < 2 or size[-2] < 0.1 * o.area
+    def in_reach(o: Outline) -> bool:
+        """不是手臂，也确实在木板上。散成几片、中间隔着的又不是更高的东西，也不会是一个物体。"""
+        if (o.mask & blocked).sum() > 0.25 * o.area or (o.mask & inner).sum() < 0.3 * o.area:
+            return False
+        over = seen & (h > np.median(h[o.mask]) + 0.004)
+        return apart(o.mask, blocked | over) < 0.1
 
-    outlines = [o for o in outlines if one_piece(o)]
-    own = [o for o in outlines if (o.mask & blocked).sum() <= 0.25 * o.area and (o.mask & inner).sum() >= 0.3 * o.area]
+    own = [o for o in outlines if in_reach(o)]
     tall, high = (np.logical_or.reduce([o.mask for o in own if np.median(h[o.mask]) > m] or [np.zeros((H, W), dtype=bool)]) & ~blocked for m in (0.008, 0.02))
     bare = board & ~blocked & seen & (np.abs(h) < 0.004) & ~grow(tall, 9)
     wood = np.median(lab[bare if bare.sum() > 200 else board & ~blocked], axis=0)
@@ -320,66 +310,18 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
         shaded = 0.0 < darker < 30.0 and tint < 8.0 and (near(9, high) or (np.percentile(up, 90) < 0.0075 and near(SHADOW_PX, tall | blocked)))
         return bool(np.linalg.norm(c - wood) < 7.0 or shaded or (o.mask & inner).sum() < 0.55 * o.area)
 
-    parts = [o for o in own if o.good and not is_board(o)]
-    have = np.logical_or.reduce([o.mask for o in parts] or [np.zeros((H, W), dtype=bool)])
-    for o in sorted((o for o in own if not o.good), key=lambda o: -o.score):       # 深度说那里有东西，却没有好轮廓：用差一点的
-        m = o.mask & ~blocked
-        if (o.whole or o.area > 800) and np.median(h[m]) > 0.007 and (h[m] > 0.004).mean() > 0.6 and (m & have).sum() < 0.3 * m.sum() and not is_board(o):
-            parts.append(o)
-            have |= m
-    parts.sort(key=lambda o: -o.area)
-    inside = lambda a, b: (a.mask & b.mask).sum() > 0.8 * a.area                # noqa: E731  a 在 b 里面
-    for o in list(parts):
-        kids: list[Outline] = []
-        for c in parts:
-            if c.area < 0.95 * o.area and inside(c, o) and not any((c.mask & k.mask).sum() > 0.2 * c.area for k in kids):
-                kids.append(c)
-        if len(kids) > 1:
-            cover = sum(k.area for k in kids[:2]) / o.area
-            if (cover > 0.6 and o.whole < CLUSTER * max(k.whole for k in kids)) or (cover > 0.85 and two_things(kids[0].mask, kids[1].mask)):
-                parts = [p for p in parts if p is not o]
+    return Candidates([o for o in own if not is_board(o)], lab, board, wood)
 
-    # 零件并进它所在的物体
-    groups: list[tuple[np.ndarray, int]] = []
-    for o in parts:
-        mine = [g for g in groups if (g[0] & o.mask).sum() >= 0.6 * min(o.area, int(g[0].sum()))]
-        groups = [g for g in groups if not any(g is x for x in mine)]
-        groups.append((np.logical_or.reduce([o.mask, *(g[0] for g in mine)]), max([o.whole, *(g[1] for g in mine)])))
 
-    def said_one(a: np.ndarray, b: np.ndarray, need: float) -> bool:
-        """有没有哪个轮廓说这两块是一个物体。"""
-        rest = ~(a | b | blocked)
-        return any(
-            (o.good or need == 0) and o.whole >= need and (o.mask & a).sum() > 0.8 * a.sum() and (o.mask & b).sum() > 0.8 * b.sum()
-            and (o.mask & rest).sum() < 0.35 * (o.mask & ~blocked).sum() for o in outlines
-        )
-
-    # 挨着的两块：SAM 说是一个物体、形状上也说得通，就并起来
-    again = True
-    while again:
-        again = False
-        for i, j in ((i, j) for i in range(len(groups)) for j in range(i)):
-            (a, wa), (b, wb) = groups[i], groups[j]
-            if (grow(a, 5) & b).sum() >= 8 and said_one(a, b, CLUSTER * max(wa, wb, 1)) and not two_things(a, b):
-                groups = [g for k, g in enumerate(groups) if k not in (i, j)] + [(a | b, max(wa, wb))]
-                again = True
-                break
-
-    objects: list[np.ndarray] = []
-    tone = lambda m: np.median(lab[m], axis=0)               # noqa: E731
-    for m, whole in sorted(groups, key=lambda g: (g[1] == 0, -int(g[0].sum()))):
-        touch = [int((grow(m, 7) & g).sum()) for g in objects]
-        k = int(np.argmax(touch)) if touch else -1
-        if k >= 0 and touch[k] >= 8:
-            # 零碎（插头的脚），还有 SAM 从没当成一个完整物体的面，归到挨着的物体
-            near = objects[k]
-            face = whole == 0 and not two_things(m, near) and (np.linalg.norm(tone(m) - tone(near)) < 15.0 or said_one(m, near, 0.0))
-            if face or m.sum() < min(300, 0.12 * near.sum()):
-                objects[k] = near | m
-                continue
-        if m.sum() >= 50:
-            objects.append(m)
-    return sorted(objects, key=lambda m: -int(m.sum()))
+def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
+    """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。height: (H, W) 高出板面的高度（米），没有深度处为 NaN。"""
+    c = candidates(view, cfg, outlines, height, blocked)
+    if not c.outlines:
+        return []
+    masks = np.stack([o.mask for o in c.outlines])
+    p = outline_net()(describe(masks, *(np.array([getattr(o, f) for o in c.outlines], dtype=np.float32) for f in ("score", "stable", "votes")), height, c.lab, blocked, c.board, c.wood))
+    flat = masks[:, ::2, ::2].reshape(len(masks), -1).astype(np.float32)
+    return [masks[i] for i in choose(p, np.maximum(flat.sum(1), 1.0), flat @ flat.T)]
 
 
 def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:

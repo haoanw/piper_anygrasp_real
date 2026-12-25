@@ -11,11 +11,11 @@ import numpy as np
 
 from . import THIRD_PARTY_DIR
 from .cameras import CameraView
-from .collision import Cloud
+from .collision import Cloud, one_per_cell
 from .config import BenchConfig, apply
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
 from .perception import DetectedObject, ScenePerception
-from .sampler import MAX_WIDTH_M, GraspSampler, ObjectSolid
+from .sampler import MAX_WIDTH_M, Around, GraspSampler, ObjectSolid, worth
 
 
 @dataclasses.dataclass
@@ -35,8 +35,15 @@ class GraspCandidate:
     width_m: float
     score: float                       # sampler 给出的是预计成功率 0~1
     source: str
+    stir: float = 0.0                  # 会碰动别的物体的概率
+    fall: float = 0.0                  # 会有东西掉下木板的概率
     open_width_m: float | None = None  # 伸下去之前该张多大；None 时由规划器定
     flips: tuple[int, ...] = (1, -1)   # 腕部相机在哪一侧时不会碰到物体
+
+    @property
+    def worth(self) -> float:
+        """这一抓划不划算：抓不起来只是白跑一趟，把东西弄下木板就捡不回来了。"""
+        return worth(self.score, self.stir, self.fall)
 
     @property
     def closing(self) -> np.ndarray:
@@ -70,7 +77,21 @@ def _narrowest_m(solid: ObjectSolid) -> float:
     return float((proj.max(0) - proj.min(0)).min() + solid.cell)
 
 
-def _neighbours(cfg: BenchConfig, scene: ScenePerception, body_left: np.ndarray, reach_m: float = 0.16) -> Cloud | None:
+RIM_M = 0.017           # 木板每边比抓取范围多出这么多，再往外就掉下去了（真实照片上量的）
+
+
+def solid_of(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ObjectSolid:
+    """物体填实以后的外形，连同它周围的情况。"""
+    pts = lambda o: o.surface if o.surface is not None and len(o.surface) >= 30 else o.points        # noqa: E731
+    others = [pts(o) for o in (*scene.objects, *scene.skipped) if o is not obj and not (o.mask_high & obj.mask_high).sum() > 0.8 * o.mask_high.sum()]
+    near = np.vstack(others) if others else np.zeros((0, 3))
+    near = near[np.all(np.abs(near[:, :2] - np.clip(near[:, :2], obj.low[:2], obj.high[:2])) < 0.16, axis=1)]
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    around = Around(near[one_per_cell(near, 0.003)] if len(near) else near, (x0 - RIM_M, x1 + RIM_M, y0 - RIM_M, y1 + RIM_M), cfg.T_board_left[:2, 3])
+    return ObjectSolid(pts(obj), hidden=obj.hidden, space=scene.space, around=around)
+
+
+def neighbours(cfg: BenchConfig, scene: ScenePerception, body_left: np.ndarray, reach_m: float = 0.16) -> Cloud | None:
     """物体周围的其他东西（木板坐标系）。"""
     p = scene.obstacle_points_left
     if not len(p) or not len(body_left):
@@ -93,8 +114,7 @@ def propose_grasps(
     *, keep: int = 60, extra: list[GraspCandidate] | None = None,
 ) -> Proposals:
     """为一个物体生成并排好序的抓取候选。extra: 其他模型给的候选，用同一套标准打分。"""
-    pts = obj.surface if obj.surface is not None and len(obj.surface) >= 30 else obj.points
-    solid = ObjectSolid(pts, hidden=obj.hidden, space=scene.space)
+    solid = solid_of(cfg, scene, obj)
     sampler = GraspSampler(cfg, kin)
     R, tip = sampler.sample(solid)
     if extra:
@@ -104,7 +124,7 @@ def propose_grasps(
     T = cfg.T_left_board
     body = apply(T, solid.V)
     if len(R):
-        Rk, ev, score = sampler.rank(solid, R, tip, keep, _neighbours(cfg, scene, body))
+        Rk, ev, odds = sampler.rank(solid, R, tip, keep, neighbours(cfg, scene, body))
     if not len(R) or not len(Rk):
         narrow = _narrowest_m(solid)
         if narrow > MAX_WIDTH_M:
@@ -118,7 +138,7 @@ def propose_grasps(
         centre = apply(T, ev.tip[i]) - (TIP_Z_M - TCP_Z_M) * r[:, 2]
         G[:3, 3] = centre - ContactGraspNetEstimator.PANDA_TCP_OFFSET_M * r[:, 2]
         flips = tuple(f for f, ok in zip((1, -1), ev.camera_ok[i]) if ok)
-        out.append(GraspCandidate(G, centre, float(ev.width[i]), float(score[i]), "sampler", float(ev.opening[i]), flips))
+        out.append(GraspCandidate(G, centre, float(ev.width[i]), float(odds[i, 0]), "sampler", float(odds[i, 1]), float(odds[i, 2]), float(ev.opening[i]), flips))
     return Proposals(out, body)
 
 

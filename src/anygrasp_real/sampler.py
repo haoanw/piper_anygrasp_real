@@ -43,6 +43,7 @@ FEATURES = ("slope_x", "slope_d", "skew_x", "skew_d", "area", "lever", "width", 
 PATCH_X = np.linspace(-0.015, 0.015, 7)                 # 打分网络看的局部范围（夹爪坐标系）：手指宽度方向
 PATCH_Y = np.arange(-16, 17) * 0.004                    # 开合方向，两侧各 64 mm
 PATCH_D = np.arange(-3, 17) * 0.004                     # 从指尖以下 12 mm 到掌面
+VIEW = (np.arange(28) - 13.5) * 0.008                   # 打分网络看的俯视范围：以指尖为中心、顺着开合方向，22 cm 见方
 
 
 def _finger_unseen(space: SeenSpace, top_z: float, R: np.ndarray, tip: np.ndarray, opening: np.ndarray) -> np.ndarray:
@@ -68,6 +69,20 @@ def finger_lowest_z(R: np.ndarray, tip: np.ndarray, opening_m: np.ndarray | floa
     return low
 
 
+def worth(score, stir, fall):
+    """一种抓法划不划算：抓不起来只是白跑一趟，把东西弄下木板就捡不回来了，碰动别的要重新认一遍。"""
+    return score - 2.0 * fall - 0.1 * stir
+
+
+@dataclasses.dataclass
+class Around:
+    """物体周围的情况（木板坐标系），打分时用：挨着什么、上面压着什么、离木板边多远。"""
+
+    points: np.ndarray                                  # 别的物体的表面 (N, 3)
+    board: tuple[float, float, float, float]            # 木板的边 x0、x1、y0、y1，出了这里就掉下去了
+    base_xy: np.ndarray                                 # 手臂底座在哪：搬走时是绕着它转的
+
+
 @dataclasses.dataclass
 class Evaluated:
     """一批抓取的评估结果（数组长度都等于抓取数）。"""
@@ -85,9 +100,9 @@ class Evaluated:
 class ObjectSolid:
     """由可见表面填实得到的物体体素边界。"""
 
-    def __init__(self, pts: np.ndarray, board_z: float = 0.0, hidden: np.ndarray | None = None, space: SeenSpace | None = None) -> None:
+    def __init__(self, pts: np.ndarray, board_z: float = 0.0, hidden: np.ndarray | None = None, space: SeenSpace | None = None, around: Around | None = None) -> None:
         self.board_z = float(board_z)
-        self.space = space
+        self.space, self.around = space, around
         n_seen = len(pts)
         if hidden is not None and len(hidden):
             pts = np.vstack([pts, hidden])
@@ -155,28 +170,63 @@ class ObjectSolid:
             out[ok] = _finger_unseen(self.space, self.board_z + self.top, R[ok], tip[ok], opening[ok])
         return out
 
+    @functools.cached_property
+    def _others(self) -> tuple[np.ndarray, np.ndarray, float]:
+        """(别的物体多高（俯视的格子，没有的地方是 0）, 格子的左下角, 格子多大)。"""
+        cell, lo = 0.004, self.origin - 0.20
+        H = np.zeros(tuple(np.ceil((np.array(self.height_map.shape) * self.cell + 0.40) / cell).astype(int)), dtype=np.float32)
+        p = self.around.points if self.around is not None else np.zeros((0, 3))
+        ij = np.floor((p[:, :2] - lo) / cell).astype(int)
+        on = np.all((ij >= 0) & (ij < H.shape), axis=1)
+        np.maximum.at(H, tuple(ij[on].T), (p[on, 2] - self.board_z).astype(np.float32))
+        return cv2.morphologyEx(H, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) if on.any() else H, lo, cell
+
+    @staticmethod
+    def _look_up(grid: np.ndarray, origin: np.ndarray, cell: float, xy: np.ndarray) -> np.ndarray:
+        ij = np.floor((xy - origin.astype(np.float32)) / cell).astype(np.int32)
+        on = np.all((ij >= 0) & (ij < np.array(grid.shape)), axis=-1)
+        ij = np.where(on[..., None], ij, 0)
+        return np.where(on, grid[ij[..., 0], ij[..., 1]], 0.0)
+
     def patch(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
-        """两指之间和周围的局部外形，给打分网络看：(N, 14, 33, 20) = 沿手指宽度 7 层 ×（物体表面以下多深、离板面多高），开合方向 33 格，深度 20 格。"""
+        """两指之间和周围的局部外形，给打分网络看：(N, 21, 33, 20) = 沿手指宽度 7 层 ×（在物体里面多深、离板面多高、在别的物体里面多深），开合方向 33 格，深度 20 格。"""
         x, y, d = np.meshgrid(PATCH_X, PATCH_Y, PATCH_D, indexing="ij")
         local = np.column_stack([x.ravel(), y.ravel(), -d.ravel()]).astype(np.float32)
-        out = np.empty((len(R), 2 * len(PATCH_X), len(PATCH_Y), len(PATCH_D)), dtype=np.float32)
-        top, shape = self.height_map, np.array(self.height_map.shape)
+        out = np.empty((len(R), 3 * len(PATCH_X), len(PATCH_Y), len(PATCH_D)), dtype=np.float32)
+        inside = lambda h, z: np.where(h > 0.0, np.clip((h - z) / 0.008, -1.0, 1.0), -1.0)          # noqa: E731
         for i in range(0, len(R), 256):
             p = local @ R[i : i + 256].astype(np.float32).transpose(0, 2, 1) + tip[i : i + 256, None].astype(np.float32)
-            ij = np.floor((p[..., :2] - self.origin.astype(np.float32)) / self.cell).astype(np.int32)
-            on = np.all((ij >= 0) & (ij < shape), axis=-1)
-            ij = np.where(on[..., None], ij, 0)
-            h = np.where(on, top[ij[..., 0], ij[..., 1]], 0.0)
             z = p[..., 2] - self.board_z
-            solid = np.where(h > 0.0, np.clip((h - z) / 0.008, -1.0, 1.0), -1.0)
-            out[i : i + 256] = np.stack([solid, np.clip(z / 0.020, -1.0, 1.0)], axis=1).reshape(len(p), -1, len(PATCH_Y), len(PATCH_D))
+            own, other = self._look_up(self.height_map, self.origin, self.cell, p[..., :2]), self._look_up(*self._others, p[..., :2])
+            out[i : i + 256] = np.stack([inside(own, z), np.clip(z / 0.020, -1.0, 1.0), inside(other, z)], axis=1).reshape(len(p), -1, len(PATCH_Y), len(PATCH_D))
         return out
 
+    def overview(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
+        """从上往下看周围一大块，给打分网络看：(N, 4, 28, 28) = （自己多高、别的物体多高、比指尖高多少、是不是木板），第一维垂直于开合方向，第二维顺着开合方向。"""
+        y = R[:, :2, 1] / np.maximum(np.linalg.norm(R[:, :2, 1], axis=1, keepdims=True), 1e-6)
+        x = np.column_stack([-y[:, 1], y[:, 0]])
+        xy = tip[:, None, None, :2] + VIEW[None, :, None, None] * x[:, None, None] + VIEW[None, None, :, None] * y[:, None, None]
+        xy = xy.astype(np.float32)
+        own, other = self._look_up(self.height_map, self.origin, self.cell, xy), self._look_up(*self._others, xy)
+        x0, x1, y0, y1 = self.around.board if self.around is not None else (-9.0, 9.0, -9.0, 9.0)
+        on = (xy[..., 0] > x0) & (xy[..., 0] < x1) & (xy[..., 1] > y0) & (xy[..., 1] < y1)
+        above = (np.maximum(own, other) - (tip[:, None, None, 2] - self.board_z)) / 0.03
+        return np.clip(np.stack([own / 0.15, other / 0.15, above, np.where(on, 1.0, -1.0)], axis=1), -1.0, 1.0).astype(np.float32)
+
     def context(self, R: np.ndarray, tip: np.ndarray, opening: np.ndarray) -> np.ndarray:
-        """局部外形看不到的整体信息 (N, 7)：张开多宽、重心在夹爪里的位置、物体多高多大、手指离板面多高。"""
+        """局部外形看不到的整体信息 (N, 11)：张开多宽、重心在夹爪里的位置、物体多高多大、手指离板面多高、手往哪边斜、搬走时往手的哪个方向走，
+        最后一项训练时用来区分两批数据（只是慢慢提起来的是 1），平时都是 0。"""
         com = np.einsum("nij,ni->nj", R, self.com[None] - tip)
         size = float(np.cbrt(max(1e-9, float(self.height_map.sum()) * self.cell**2)))
-        return np.column_stack([opening / 0.09, com / 0.04, np.full(len(R), self.top / 0.10), np.full(len(R), size / 0.05), (tip[:, 2] - self.board_z) / 0.05]).astype(np.float32)
+        x = np.column_stack([-R[:, 1, 1], R[:, 0, 1]])
+        lean = (R[:, :2, 2] * x).sum(1)
+        away = np.zeros((len(R), 2))
+        if self.around is not None:            # 竹篮在右边：绕着底座顺时针转过去
+            out = tip[:, :2] - self.around.base_xy
+            away = np.column_stack([out[:, 1], -out[:, 0]]) / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-6)
+        return np.column_stack([
+            opening / 0.09, com / 0.04, np.full(len(R), self.top / 0.10), np.full(len(R), size / 0.05), (tip[:, 2] - self.board_z) / 0.05, lean, (away * x).sum(1), (away * R[:, :2, 1]).sum(1), np.zeros(len(R)),
+        ]).astype(np.float32)
 
     # ------------------------------------------------------------------
     def evaluate(self, R: np.ndarray, tip: np.ndarray, *, opening: np.ndarray | None = None, recentre: bool = True) -> Evaluated:
@@ -478,31 +528,40 @@ class GraspSampler:
             ev.ok[moved] &= again.ok
         return ev, room
 
-    def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int, others: Cloud | None = None) -> tuple[np.ndarray, Evaluated, np.ndarray]:
-        """评估 → 去掉会碰到旁边东西的 → 粗选 → 网络打分 → 去重。返回 (R, 评估结果, 预计成功率)，从好到坏。others: 旁边的东西（木板坐标系）。"""
+    def feasible(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, others: Cloud | None = None) -> tuple[Evaluated, np.ndarray]:
+        """评估，够不着的、会碰到旁边东西的都标成不行。返回 (评估结果, 手指离旁边的东西多远)。others: 旁边的东西（木板坐标系）。"""
         ev = solid.evaluate(R, tip)
         ev.camera_ok &= self.reach(R, ev.tip)
-        room = np.full(len(R), FINGER_OBSTACLE_GAP_M)
-        if others is not None:
-            ev, room = self.fit_between(solid, R, ev, others)
-        # 离旁边的东西很近时，偏一点就会碰到：打折
+        return self.fit_between(solid, R, ev, others) if others is not None else (ev, np.full(len(R), FINGER_OBSTACLE_GAP_M))
+
+    def rank(self, solid: ObjectSolid, R: np.ndarray, tip: np.ndarray, keep: int, others: Cloud | None = None) -> tuple[np.ndarray, Evaluated, np.ndarray]:
+        """评估 → 去掉会碰到旁边东西的 → 粗选 → 网络打分 → 去重。others: 旁边的东西（木板坐标系）。
+
+        返回 (R, 评估结果, (N, 3) 夹住搬走、碰动别的、有东西掉下木板的概率)，从好到坏。
+        """
+        return self.best(solid, R, *self.feasible(solid, R, tip, others), keep)
+
+    def best(self, solid: ObjectSolid, R: np.ndarray, ev: Evaluated, room: np.ndarray, keep: int) -> tuple[np.ndarray, Evaluated, np.ndarray]:
+        """从 feasible 的结果里挑出最好的，见 rank。"""
+        # 粗选：离旁边的东西很近时，偏一点就会碰到，打折
         crowd = np.interp(room, [TIGHT_FINGER_M, FINGER_OBSTACLE_GAP_M], [0.8, 1.0])
         pick = np.flatnonzero(ev.ok & ev.camera_ok.any(1))
         pick = pick[np.argsort(-ev.score[pick] * crowd[pick])][:500]
         sub = Evaluated(*(getattr(ev, f.name)[pick] for f in dataclasses.fields(Evaluated)))
         Rk = R[pick]
         if not len(pick):
-            return Rk, sub, np.zeros(0)
+            return Rk, sub, np.zeros((0, 3))
         net = grasp_net()
         if net is None:         # 没有训练好的网络时用公式
-            score = self.robust_score(solid, Rk, sub)
+            odds = np.column_stack([self.robust_score(solid, Rk, sub) * crowd[pick], np.zeros(len(pick)), np.zeros(len(pick))])
         else:
-            score = net(solid.patch(Rk, sub.tip), solid.context(Rk, sub.tip, sub.opening), sub.feat)
-        score = score * crowd[pick]
+            odds = net(solid.patch(Rk, sub.tip), solid.overview(Rk, sub.tip), solid.context(Rk, sub.tip, sub.opening), sub.feat)
         chosen: list[int] = []
-        for i in np.argsort(-score):
-            if score[i] <= 0.05 or len(chosen) >= keep:
+        for i in np.argsort(-worth(*odds.T)):
+            if len(chosen) >= keep:
                 break
+            if odds[i, 0] <= 0.05:
+                continue
             if chosen:
                 j = np.asarray(chosen)
                 close = (
@@ -514,7 +573,7 @@ class GraspSampler:
                     continue
             chosen.append(int(i))
         k = np.asarray(chosen, dtype=int)
-        return Rk[k], Evaluated(*(getattr(sub, f.name)[k] for f in dataclasses.fields(Evaluated))), score[k]
+        return Rk[k], Evaluated(*(getattr(sub, f.name)[k] for f in dataclasses.fields(Evaluated))), odds[k]
 
 
 __all__ = ["Evaluated", "GraspSampler", "MAX_OPEN_M", "ObjectSolid", "PALM_D", "TCP_Z_M", "finger_lowest_z"]

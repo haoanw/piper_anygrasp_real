@@ -1,7 +1,8 @@
 """整套流程的离线测试：渲染照片 → 识别、选抓法、规划 → 物理仿真里抓、搬、放 → 接着抓下一个，直到木板清空。
 
-用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many|flow|crowded]
-single 是一个物体，many 是散开的 2~4 个，flow 是散开的 5~8 个，crowded 是紧挨着的 5~8 个。
+用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many|flow|crowded|heap|edge]
+single 是一个物体，many 是散开的 2~4 个，flow 是散开的 5~8 个，crowded 是紧挨着的 5~8 个，heap 是倒成一堆、互相压着的 5~8 个（整堆都拍得到），
+edge 也是一堆，但随便倒在哪，可能有一部分在画面外。
 PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，不让程序自己挑先抓哪个。
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。SPEED 是速度百分比，默认 50。
 仿真里有自己的时钟：手臂走路、手指张合、拍照、后台计算都要花时间，所以"几秒一个"和真机差不多。
@@ -27,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import simkit as K  # noqa: E402
 
-from anygrasp_real import perception as P  # noqa: E402
 from anygrasp_real.brain import Brain  # noqa: E402
 from anygrasp_real.config import apply, load_bench_config  # noqa: E402
 from anygrasp_real.mind import Ready  # noqa: E402
@@ -73,7 +73,7 @@ def scatter(cfg, rng: np.random.Generator, count: int) -> list[tuple[str, list, 
     return out
 
 
-def crowd(cfg, rng: np.random.Generator, count: int, cell: float = 0.002) -> list[tuple[str, list, np.ndarray]]:
+def crowd(cfg, rng: np.random.Generator, count: int, cell: float = 0.002, pick=pick_object) -> list[tuple[str, list, np.ndarray]]:
     """随机挑物体，紧挨着摆在一起：相邻两个之间只留 1~8 mm。"""
     (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
     shape = (int((x1 - x0) / cell), int((y1 - y0) / cell))
@@ -81,7 +81,7 @@ def crowd(cfg, rng: np.random.Generator, count: int, cell: float = 0.002) -> lis
     for _ in range(12 * count):
         if len(out) >= count:
             break
-        name, parts = pick_object(rng)
+        name, parts = pick(rng)
         T = K.settle(parts, rng, np.zeros(2), bool(rng.integers(0, 2))) if parts else None
         if T is None:
             continue
@@ -109,6 +109,40 @@ def crowd(cfg, rng: np.random.Generator, count: int, cell: float = 0.002) -> lis
         T[:2, 3] += np.array([x0, y0]) + (np.array([i, j]) + 5) * cell - lo
         out.append((name, parts, T))
     return out
+
+
+def in_picture(view, P: np.ndarray, edge_px: float = 4.0) -> bool:
+    """这些点（木板坐标系）是不是全在画面里。"""
+    q = (P - view.T_left_cam[:3, 3]) @ view.T_left_cam[:3, :3]
+    u, v = view.fx * q[:, 0] / q[:, 2] + view.cx, view.fy * q[:, 1] / q[:, 2] + view.cy
+    H, W = view.depth_m.shape
+    return bool((np.minimum(np.minimum(u, W - u), np.minimum(v, H - v)) > edge_px).all())
+
+
+def heap(cfg, rng: np.random.Generator, count: int, pick=pick_object, view=None) -> list[tuple[str, list, np.ndarray]]:
+    """几个物体倒成一堆，互相压着、靠着。view: 给了相机画面，就要整堆都拍得到。"""
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    about = np.array([[x, y, 0.08] for x in (-0.05, 0.05) for y in (-0.05, 0.05)])
+    while True:
+        things: list[tuple[str, list]] = []
+        while len(things) < count:
+            name, parts = pick(rng)
+            if parts:
+                size = np.sort(np.ptp(np.concatenate([p.vertices for p in parts]), axis=0))
+                if size[-1] < 0.15 and size[-2] < 0.11:
+                    things.append((name, parts))
+        xy = rng.uniform([x0 + 0.11, y0 + 0.09], [x1 - 0.11, y1 - 0.09])
+        while view is not None and not in_picture(view, about + [*xy, 0.0]):
+            xy = rng.uniform([x0 + 0.11, y0 + 0.09], [x1 - 0.11, y1 - 0.09])
+        poses = K.heap(cfg, [p for _, p in things], rng, xy, float(rng.uniform(0.075, 0.10)))
+        if poses is None:
+            continue
+        all_of = [np.concatenate([p.vertices for p in parts]) @ T[:3, :3].T + T[:3, 3] for (_, parts), T in zip(things, poses)]
+        if max(P[:, 2].max() for P in all_of) < 0.22 and (view is None or all(in_picture(view, P) for P in all_of)):
+            return [(name, parts, T) for (name, parts), T in zip(things, poses)]
+
+
+KINDS = ("single", "many", "flow", "crowded", "heap", "edge")          # edge: 也是一堆，但可能有一部分在画面外
 
 
 class AfterAWhile:
@@ -165,8 +199,7 @@ class Photographer:
         if not self.cut:
             self.cut.extend(K.is_cut(m) for m in masks)
         if os.environ.get("SAM") != "1":         # 默认不占显卡：用真实轮廓，边缘随机胀缩 1~2 像素
-            grow = K.jitter_masks(masks, self.rng)
-            P.sam_outlines = lambda *a, **k: K.outlines(grow)
+            K.use_outlines(K.jitter_masks(masks, self.rng))
         self.masks = dict(zip([j for j, w in enumerate(self.world.where) if w == "board"], masks))
         return {n: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for n, v in views.items()}
 
@@ -192,11 +225,13 @@ class Bench:
     def scene(self, k: int, kind: str):
         """返回 (物体列表, 仿真世界, 手臂, 随机数发生器, 物理参数)。"""
         cfg = self.cfg
-        rng = np.random.default_rng([self.seed, k, ("single", "many", "flow", "crowded").index(kind)])
-        count = {"single": 1, "many": int(rng.integers(2, 5)), "flow": int(rng.integers(5, 9)), "crowded": int(rng.integers(5, 9))}[kind]
-        items = (crowd if kind == "crowded" else scatter)(cfg, rng, count)
+        rng = np.random.default_rng([self.seed, k, KINDS.index(kind)])
+        count = {"single": 1, "many": int(rng.integers(2, 5)), "flow": int(rng.integers(5, 9)), "crowded": int(rng.integers(5, 9)), "heap": int(rng.integers(5, 9)), "edge": int(rng.integers(5, 9))}[kind]
+        items = heap(cfg, rng, count, view=self.base["cam_high"] if kind == "heap" else None) if kind in ("heap", "edge") else (crowd if kind == "crowded" else scatter)(cfg, rng, count)
         phys = {"mu": float(rng.uniform(0.35, 0.65)), "grip_n": float(rng.uniform(4.0, 9.0)), "density": float(rng.uniform(0.6, 1.8))}
         world = K.World(cfg, [(p, T) for _, p, T in items], **phys, basket=self.basket)
+        if kind in ("heap", "edge"):
+            world.lie_down()
         # 标定误差：同一个场景里不变，所以重试时也还在
         yaw, err = rng.normal(0, np.radians(1.5)) * self.calib, np.eye(4)
         err[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]

@@ -49,7 +49,7 @@ def look(K, cfg, chk, base, bg, rng, exam=True):
         return None
     views, masks = K.render_views(cfg, bg, [(parts, T)], base, rng)
     masks = K.jitter_masks(masks, rng)
-    P.sam_outlines = lambda *a, m=masks, **k: K.outlines(m)
+    K.use_outlines(masks)
     views = {a: dataclasses.replace(v, T_left_cam=cfg.T_left_board @ v.T_left_cam) for a, v in views.items()}
     try:
         sc = P.perceive_scene(cfg, views, chk, cfg.left_arm.look, 0.095)

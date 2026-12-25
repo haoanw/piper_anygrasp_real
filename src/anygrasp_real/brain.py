@@ -28,8 +28,8 @@ from .segment import check_light, polygon_mask, roi_polygon
 from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
-SURE = 0.90                # 预计成功率到这么高就不再比较别的物体，直接抓
-WORTH = 0.80               # 指定了顺序时，把握低于这个的先放一放：仿真里低于 80% 的，实际只有一两成能抓起来，等旁边空出来把握就高了
+SURE = 0.90                # 划算到这个程度（见 GraspCandidate.worth）就不再比较别的物体，直接抓
+WORTH = 0.75               # 指定了顺序时，没这么划算的先放一放：等压着它、挨着它的拿走了，把握就高了
 PLAN_S = 6.0               # 一个物体最多花这么久找路线
 STILL_LOOKS = 5             # 伸进来的东西连着这么多眼（每眼隔半秒）一动不动，就当它是放下的物体
 BARE_M = 0.005             # 比板面高不到这么多，就是空的
@@ -398,6 +398,8 @@ class Brain:
                     continue
                 c, name = plan.candidate, t.name if len(things) == 1 else f"挨在一起的 {len(things)} 个"
                 text = f"{name}：预计成功率 {c.score * 100:.0f}%，夹宽 {c.width_m * 1000:.0f}mm，规划 {time.monotonic() - t1:.1f}s"
+                if c.stir > 0.3 or c.fall > 0.05:
+                    text += f"（可能碰动旁边的 {c.stir * 100:.0f}%，可能有东西掉下去 {c.fall * 100:.0f}%）"
                 before = [x for x in todo if wanted is not None and wanted.index(x.id) < wanted.index(t.id)]
                 if before:
                     text += f"（排在它前面的 {len(before)} 个现在不好抓，放到后面）"
@@ -417,7 +419,7 @@ class Brain:
         return self._ahead[1]
 
     def _in_turn(self, scene: ScenePerception, todo: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[list[Thing]]:
-        """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，按预计成功率从高到低。"""
+        """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，最划算的先来：压在上面的、不会带动别人的，自然排在前头。"""
         def ready(t: Thing, obj: DetectedObject) -> bool:
             t.target = retarget(self.cfg, scene, obj)
             t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
@@ -431,11 +433,11 @@ class Brain:
             later = []
             for t in sorted(todo, key=lambda t: wanted.index(t.id)):
                 if ready(t, t.obj):
-                    if t.grasps.candidates[0].score >= WORTH:
+                    if t.grasps.candidates[0].worth >= WORTH:
                         yield [t]
                     else:
                         later.append(t)
-            for t in sorted(later, key=lambda t: -t.grasps.candidates[0].score):
+            for t in sorted(later, key=lambda t: -t.grasps.candidates[0].worth):
                 yield [t]
             groups = [g for g in _joined(todo)]
         else:
@@ -444,11 +446,11 @@ class Brain:
             for t in sorted(todo, key=lambda t: (not seen(t), -len(t.obj.points))):
                 if not ready(t, t.obj):
                     continue
-                if t.grasps.candidates[0].score >= SURE and not t.failed and seen(t):
+                if t.grasps.candidates[0].worth >= SURE and not t.failed and seen(t):
                     yield [t]
                 else:
                     unsure.append(t)
-            for t in sorted(unsure, key=lambda t: -t.grasps.candidates[0].score * (0.5 if t.failed else 1.0) * (1.0 if seen(t) else 0.8)):
+            for t in sorted(unsure, key=lambda t: -max(t.grasps.candidates[0].worth, 0.02) * (0.5 if t.failed else 1.0) * (1.0 if seen(t) else 0.8)):
                 yield [t]
             groups = _joined(todo)
         # 都不行时，把挨在一起的当成一个整体来抓
