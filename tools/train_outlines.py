@@ -22,6 +22,8 @@ from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.outline_net import WEIGHTS, OutlineNet, choose, describe  # noqa: E402
 
 SMALLEST = 60          # 露出来不到这么多像素的不算
+LOG_AREA, LOG_WIDTH = 5, 9          # describe() 里跟大小有关的两个特征
+GROWN, GROW_TO = 0.3, 2.5           # 训练时把这么多比例的样本当成大了 1~2.5 倍的东西。仿真里没有大件，不这样它就会以为大的都是一堆
 
 
 def load(path: Path) -> tuple:
@@ -111,7 +113,7 @@ def fit(paths: list[str], count: int = 4) -> None:
     scale = np.maximum((hi - lo) / 3.0, np.maximum(d["x"].std(0) * 0.5, 1e-3))
     X, Y = torch.tensor(np.clip((d["x"] - mid) / scale, -4, 4).astype(np.float32)), torch.tensor(target)
     weight = torch.tensor(np.sqrt(np.minimum(d["area"], 3000.0) / 300.0).astype(np.float32)).clamp(0.4, 3.0) * torch.tensor(np.maximum(counts, 0.0))
-    nets, check = [], np.zeros(len(target))
+    nets, check, grown = [], np.zeros(len(target)), float(os.environ.get("GROWN", GROWN))
     for k in range(count):
         torch.manual_seed(k)
         net = torch.nn.Sequential(torch.nn.Linear(X.shape[1], 96), torch.nn.ReLU(), torch.nn.Dropout(0.2), torch.nn.Linear(96, 48), torch.nn.ReLU(), torch.nn.Dropout(0.1), torch.nn.Linear(48, 1))
@@ -124,6 +126,9 @@ def fit(paths: list[str], count: int = 4) -> None:
             for i in range(len(idx) // B):
                 b = order[i * B : (i + 1) * B]
                 x = X[b] + 0.05 * torch.randn(B, X.shape[1])
+                bigger = torch.rand(B) * np.log(GROW_TO) * (torch.rand(B) < grown)
+                for f, by in ((LOG_AREA, 2.0), (LOG_WIDTH, 1.0)):
+                    x[:, f] = torch.clamp(x[:, f] + by * bigger / float(scale[f]), max=4.0)
                 loss = (torch.nn.functional.binary_cross_entropy_with_logits(net(x)[:, 0], Y[b], reduction="none") * weight[b]).mean()
                 opt.zero_grad()
                 loss.backward()

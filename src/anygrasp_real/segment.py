@@ -330,6 +330,19 @@ def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], heig
     bare = board & ~blocked & seen & (np.abs(h) < 0.004) & ~grow(tall, 9)
     wood = np.median(lab[bare if bare.sum() > 200 else board & ~blocked], axis=0)
 
+    def in_a_hole(o: Outline) -> bool:
+        """正好在一样大得多的东西的洞里。"""
+        v, u = np.argwhere(o.mask)[len(o.mask[o.mask]) // 2]
+        for q in own:
+            if q.area > 4 * o.area and not q.mask[v, u] and (q.mask & o.mask).sum() < 0.2 * o.area:
+                box = (slice((a := np.flatnonzero(q.mask.any(1)))[0], a[-1] + 1), slice((b := np.flatnonzero(q.mask.any(0)))[0], b[-1] + 1))
+                rim, _ = cv2.findContours(q.mask[box].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                full = np.zeros(q.mask.shape, np.uint8)
+                cv2.drawContours(full[box], rim, -1, 1, -1)
+                if (full[o.mask] > 0).mean() > 0.9:
+                    return True
+        return False
+
     def is_board(o: Outline) -> bool:
         """平的，颜色又和木板一样：木纹、边框，还有被旁边高的东西罩在阴影里的木板。旁边没有高的东西，灰的就不是影子，是薄钢片之类。"""
         m = o.mask & ~blocked
@@ -343,6 +356,7 @@ def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], heig
         # 紧贴着高东西的都当影子：深度会被它带高，不可信。高的拿走以后会重新认，真有薄东西也漏不掉
         near = lambda k, what: bool((grow(o.mask, k) & what & ~o.mask).any())        # noqa: E731
         shaded = 0.0 < darker < 30.0 and tint < 8.0 and (near(9, high) or (np.percentile(up, 90) < 0.0075 and near(SHADOW_PX, tall | blocked)))
+        shaded = shaded or -4.0 < darker < 30.0 and tint < 12.0 and in_a_hole(o)          # 从洞里看见的木板
         return bool(np.linalg.norm(c - wood) < 7.0 or shaded or (o.mask & inner).sum() < 0.55 * o.area)
 
     return Candidates([o for o in own if not is_board(o)], lab, board, wood)
