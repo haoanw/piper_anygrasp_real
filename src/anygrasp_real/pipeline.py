@@ -20,7 +20,7 @@ import numpy as np
 
 from .brain import TRIES_PER_OBJECT, Glance, Next, Stage
 from .cameras import TOP_CAMERAS, CameraView, save_snapshot
-from .changes import WIDE_PX, arm_pixels, slid
+from .changes import WIDE_PX, arm_pixels, slid, unmoving
 from .collision import Cloud, CollisionChecker
 from .config import BenchConfig, apply
 from .gripper_view import USUAL_M, GripperView, toward_cameras
@@ -52,6 +52,7 @@ MAY_HOLD = "夹爪里可能还夹着东西。先点「左臂回原位」，用�
 FULL_FRAMES, QUICK_FRAMES = 6, 2       # 认物体的照片用几帧深度取中值；只是看一眼用几帧
 DOUBTS = 3                      # 连着这么多次说东西不在原处，就不信照片了，抓一下试试
 HAND_WAIT_S = 30.0              # 人手一直在木板上方，最多等这么久
+HAND_STILL = 3                  # 像手的那一片连着这么多眼一动不动，就不是手，是有人放了东西，或者东西挪了地方
 COVERED, AHEAD_S = 0.5, 0.12    # 手臂挡住物体这么多，就看不清它了；路上那张照片，在这之前这么久拍
 BLUR_PX = 25                    # 手臂在动，画面里它的位置只能估个大概，周围多留这么宽
 
@@ -208,6 +209,7 @@ class PickPipeline:
         self._eyes = ThreadPoolExecutor(1, thread_name_prefix="look")
         self._stage: Stage | None = None                 # 最近一次认出来的，伸下去之前拿来比
         self._doubts = 0                                 # 连着几次看着东西不在原处
+        self._rise: np.ndarray | None = None             # 上一眼里比原来高出多少：看人手还在不在动
         self.speed, self.accel, self.share = *pace(50), 0.5
         self.lift_m = 0.0                # 指尖实际比关节角算出来的高多少，轻点木板量的，见 touch.py
         self._marks: list[tuple[str, float]] = []        # 这一次抓取里，每一步是什么时候做完的
@@ -587,7 +589,7 @@ class PickPipeline:
         shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。glimpse: 路上看的那一眼。
         """
         q, w = arm.read()
-        usual, seen, since = self._usual_off(q), None, None
+        usual, seen, since, still, self._rise = self._usual_off(q), None, None, 0, None
         path = [*plan.approach_path, *plan.lift_path]
         want = np.array([self.kin.fk_link6(p) for p in path])
         try:
@@ -597,7 +599,8 @@ class PickPipeline:
                 there = self._eyes.submit(self._seen_standing, views["cam_high"], q, w, plan)
                 seen = self.gripper_view.look(views, q, w, usual)
                 where, moved = there.result()
-                if where != "hand":
+                still = still + 1 if where == "hand, still" else 0
+                if not where.startswith("hand") or still >= HAND_STILL:
                     break
                 if since is None:
                     since = arm.now()
@@ -605,7 +608,7 @@ class PickPipeline:
                 elif arm.now() - since > HAND_WAIT_S:
                     raise RobotError("木板上方一直有东西。拿开以后再点一次")
                 arm.rest(0.2)
-            if where == "hidden" and since is not None:              # 手来过，现在又看不见它：不赌，重新认
+            if still or where == "hidden" and since is not None:     # 木板上变样了，或者手来过、现在又看不见它：不赌，重新认
                 where = "gone"
             elif where == "hidden" and glimpse is not None:
                 where, moved = glimpse.result()
@@ -662,18 +665,21 @@ class PickPipeline:
         return self._where(photo.result()["cam_high"], self._arm_in(self._stage.before.view, opening_m, q0, (q0 + q1) / 2, q1, blur=True), plan)
 
     def _seen_standing(self, view: CameraView, q: np.ndarray, opening_m: float, plan: PlannedPickAndPlace) -> tuple[str, np.ndarray]:
-        """停在上方拍的那张。人手伸在木板上方时返回 hand。"""
+        """停在上方拍的那张。人手伸在木板上方时返回 hand，和上一眼比一动不动的是 hand, still。"""
         before = self._stage.before if self._stage is not None else None
         if before is None:
             return "here", np.zeros(3)
         return self._where(view, self._arm_in(before.view, opening_m, q), plan, hands=True)
 
     def _where(self, view: CameraView, arm: np.ndarray, plan: PlannedPickAndPlace, hands: bool = False) -> tuple[str, np.ndarray]:
-        """要抓的还在不在认出它的地方：here | hidden 看不见 | gone 不在了 | hand 人手在木板上方 | moved 挪了一点，后面是挪了多少（left_base）。arm: 手臂挡住的像素。"""
+        """要抓的还在不在认出它的地方：here | hidden 看不见 | gone 不在了 | moved 挪了一点，后面是挪了多少（left_base）。arm: 手臂挡住的像素。hands: 顺便看人手在不在。"""
         before, mask, up = self._stage.before, plan.obj.mask_high, plan.obj.height_m
         now = before.after(dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam), arm)
-        if hands and now.reached_into(polygon_mask(view.depth_m.shape, roi_polygon(before.view, self.cfg, 0.0), roi_polygon(before.view, self.cfg, 0.10)), WIDE_PX):
-            return "hand", np.zeros(3)
+        if hands:
+            board, last = polygon_mask(view.depth_m.shape, roi_polygon(before.view, self.cfg, 0.0), roi_polygon(before.view, self.cfg, 0.10)), self._rise
+            self._rise = now.rise
+            if now.reached_into(board, WIDE_PX):
+                return "hand, still" if unmoving(now.rise, last, board & ~now.hidden) else "hand", np.zeros(3)
         where, px = now.where(mask, self._stage.taken_up & ~mask, up)
         return where, self.cfg.T_left_board[:3, :3] @ slid(before.view, mask, up, px) if where == "moved" else np.zeros(3)
 

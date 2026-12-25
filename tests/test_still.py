@@ -142,11 +142,16 @@ def test_goes_after_a_thing_that_was_nudged():
 
 
 def test_waits_for_the_hand():
-    hand = photo(BOX, (CU + 40, CV, 55, H - CV, 0.08, False), frame="left")
-    e = Eyes(hand, hand, photo(BOX, frame="left"))
-    assert np.abs(e.aim()).max() < 1e-9 and e.t > 0.3 and any("拿开以后继续" in m for m in e.said)
-    e = Eyes(hand, hand, photo(frame="left"))
+    hand = [photo(BOX, (CU + 40 + 7 * k, CV + 5 * k, 55, H, 0.08, False), frame="left") for k in range(9)]       # 手在动
+    e = Eyes(*hand, photo(BOX, frame="left"))
+    assert np.abs(e.aim()).max() < 1e-9 and e.t > 1.0 and any("拿开以后继续" in m for m in e.said)
+    e = Eyes(*hand, photo(frame="left"))
     assert e.aim() is None                                                          # 手拿开了，东西也拿走了
+
+
+def test_a_thing_at_the_edge_of_the_picture_is_not_a_hand():
+    e = Eyes(photo(BOX, (CU + 40, CV + 90, 55, H, 0.08, False), frame="left"))          # 一直连到画面边上，但一动不动
+    assert e.aim() is None and e.t < 1.0                                            # 不傻等，马上重新认
 
 
 def test_a_photo_on_the_way_when_the_arm_will_hide_the_thing():

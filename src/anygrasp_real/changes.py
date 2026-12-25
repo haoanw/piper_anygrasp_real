@@ -86,6 +86,15 @@ def slid(view: CameraView, mask: np.ndarray, height_m: float, px: np.ndarray) ->
     return at(*(c + px)) - at(*c)
 
 
+def unmoving(rise: np.ndarray, before: np.ndarray | None, zone: np.ndarray) -> bool:
+    """多出来的又高又大的那一片，和上一眼比动没动。人的手不会一动不动；动都不动的，是放在那里的东西。rise、before: 两眼里比原来高出多少。"""
+    if before is None:
+        return False
+    now, was = np.nan_to_num(rise), np.nan_to_num(before)
+    tall = ((now > BIG_M) | (was > BIG_M)) & zone
+    return bool(tall.any()) and float((np.abs(now - was)[tall] > 0.02).mean()) < 0.05
+
+
 def _biggest(m: np.ndarray) -> int:
     """最大的一片有多少像素（先去掉细条：物体边缘的深度本来就会晃）。"""
     m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))

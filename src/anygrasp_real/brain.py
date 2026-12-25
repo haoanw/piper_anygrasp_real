@@ -23,7 +23,7 @@ from scipy.spatial import cKDTree
 
 from .board import Place, find_board, still_there
 from .cameras import CameraView
-from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before, arm_pixels, slid
+from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before, arm_pixels, slid, unmoving
 from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .grasp import Proposals, propose_grasps, solid_of
@@ -610,9 +610,8 @@ class Brain:
         board = polygon_mask(view.depth_m.shape, roi_polygon(view, self.cfg, 0.0), roi_polygon(view, self.cfg, 0.10))
         before, self._tall = self._tall, None
         if now.new_things(board, BIG_M) > BIG_PX:
-            self._tall = np.nan_to_num(now.rise)
-            tall = (self._tall > BIG_M) & board & ~now.hidden
-            self._still = self._still + 1 if before is not None and float((np.abs(self._tall - before)[tall] > 0.02).mean()) < 0.05 else 0
+            self._tall = now.rise
+            self._still = self._still + 1 if unmoving(now.rise, before, board & ~now.hidden) else 0
             hand = now.reached_into(board) and self._still < STILL_LOOKS
             return Glance(False, False, "有东西伸到木板上方了" if hand else "有物体被碰动了", hand=hand)
         self._still = 0
