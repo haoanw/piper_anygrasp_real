@@ -270,11 +270,11 @@ class Bench:
         if meddle:
             grasp = pipe._grasp
 
-            def on_the_way(arm_, plan, last, run_dir):
+            def on_the_way(arm_, plan, *rest):
                 if person.random() < meddle:
                     at = apply(cfg.T_board_left, np.asarray(plan.obj.centroid_left)[None])[0]
                     moved.append(world.shove(at[:2], person))
-                return grasp(arm_, plan, last, run_dir)
+                return grasp(arm_, plan, *rest)
 
             pipe._grasp = on_the_way
         phases: list[dict] = []
