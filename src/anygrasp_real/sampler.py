@@ -34,6 +34,7 @@ CAMERA_D = 0.094          # 腕部相机支架离指尖
 MAX_OPEN_M = 0.095
 MAX_WIDTH_M = 0.086
 _BIN = 0.004
+SIDES_M = (0.015, 0.012, 0.009, 0.0065, 0.0045)        # 伸下去时每侧比物体宽出多少：能宽就宽，挤的时候窄一点
 
 
 # 角度为度，长度为毫米，面积为平方毫米
@@ -95,6 +96,32 @@ class Evaluated:
     angle_deg: np.ndarray    # 接触面偏离开合方向的角度
     camera_ok: np.ndarray    # (C, 2) 腕部相机在 -x / +x 一侧时是否不碰物体、不碰旁边的东西
     feat: np.ndarray         # (C, F) 打分用的特征，列名见 FEATURES
+
+
+class _Heights:
+    """俯视的格子里，东西离板面多高；空着的地方和格子外面都是 0。"""
+
+    def __init__(self, grid: np.ndarray, origin: np.ndarray, cell: float) -> None:
+        self.origin, self.cell = origin.astype(np.float32), cell
+        self.n, self.m = grid.shape[0] + 2, grid.shape[1] + 2          # 外面补一圈空的，查到外面去的都落在这一圈
+        pad = np.pad(grid, 1)
+        self._flat, self._eroded = pad.ravel(), cv2.erode(pad, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_REPLICATE).ravel()
+        self._solid = np.where(self._flat > 0.0, self._flat, np.float32(-9.0))
+
+    def _at(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        i, j = (np.clip(np.floor((np.asarray(v, dtype=np.float32) - o) / self.cell) + 1.0, 0.0, n - 1.0) for v, o, n in ((x, self.origin[0], self.n), (y, self.origin[1], self.m)))
+        return (i * self.m + j).astype(np.int32)
+
+    def __call__(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return self._flat[self._at(x, y)]
+
+    def solid(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """空着的地方算作很低很低，减一减就知道不在里面。"""
+        return self._solid[self._at(x, y)]
+
+    def eroded(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """边上去掉一格以后的高度。"""
+        return self._eroded[self._at(x, y)]
 
 
 class ObjectSolid:
@@ -171,35 +198,42 @@ class ObjectSolid:
         return out
 
     @functools.cached_property
-    def _others(self) -> tuple[np.ndarray, np.ndarray, float]:
-        """(别的物体多高（俯视的格子，没有的地方是 0）, 格子的左下角, 格子多大)。"""
+    def _own(self) -> "_Heights":
+        return _Heights(self.height_map, self.origin, self.cell)
+
+    @functools.cached_property
+    def _others(self) -> "_Heights":
+        """别的物体多高。"""
         cell, lo = 0.004, self.origin - 0.20
         H = np.zeros(tuple(np.ceil((np.array(self.height_map.shape) * self.cell + 0.40) / cell).astype(int)), dtype=np.float32)
         p = self.around.points if self.around is not None else np.zeros((0, 3))
         ij = np.floor((p[:, :2] - lo) / cell).astype(int)
         on = np.all((ij >= 0) & (ij < H.shape), axis=1)
         np.maximum.at(H, tuple(ij[on].T), (p[on, 2] - self.board_z).astype(np.float32))
-        return cv2.morphologyEx(H, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) if on.any() else H, lo, cell
+        return _Heights(cv2.morphologyEx(H, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) if on.any() else H, lo, cell)
 
-    @staticmethod
-    def _look_up(grid: np.ndarray, origin: np.ndarray, cell: float, xy: np.ndarray) -> np.ndarray:
-        ij = np.floor((xy - origin.astype(np.float32)) / cell).astype(np.int32)
-        on = np.all((ij >= 0) & (ij < np.array(grid.shape)), axis=-1)
-        ij = np.where(on[..., None], ij, 0)
-        return np.where(on, grid[ij[..., 0], ij[..., 1]], 0.0)
+    def digs_in(self, R: np.ndarray, tip: np.ndarray, opening: np.ndarray) -> np.ndarray:
+        """手指张这么开伸下去，会不会扎进旁边的东西里（把它们当实心的）。离边 4 mm、深 5 mm 以内的不算，留给后面细查。"""
+        if self.around is None or not len(self.around.points):
+            return np.zeros(len(R), dtype=bool)
+        x, y, d = _finger_samples()
+        local = np.stack([np.broadcast_to(v, (len(R), 2 * len(x))) for v in (np.r_[x, x], np.r_[y, -y], np.r_[-d, -d])], axis=-1)
+        local = local + 0.5 * opening[:, None, None] * np.r_[np.ones(len(x)), -np.ones(len(x))][:, None] * [0.0, 1.0, 0.0]
+        p = tip[:, None] + np.matmul(local, R.transpose(0, 2, 1))
+        return (self._others.eroded(p[..., 0], p[..., 1]) > p[..., 2] - self.board_z + 0.005).any(1)
 
     def patch(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
         """两指之间和周围的局部外形，给打分网络看：(N, 21, 33, 20) = 沿手指宽度 7 层 ×（在物体里面多深、离板面多高、在别的物体里面多深），开合方向 33 格，深度 20 格。"""
         x, y, d = np.meshgrid(PATCH_X, PATCH_Y, PATCH_D, indexing="ij")
-        local = np.column_stack([x.ravel(), y.ravel(), -d.ravel()]).astype(np.float32)
-        out = np.empty((len(R), 3 * len(PATCH_X), len(PATCH_Y), len(PATCH_D)), dtype=np.float32)
-        inside = lambda h, z: np.where(h > 0.0, np.clip((h - z) / 0.008, -1.0, 1.0), -1.0)          # noqa: E731
-        for i in range(0, len(R), 256):
-            p = local @ R[i : i + 256].astype(np.float32).transpose(0, 2, 1) + tip[i : i + 256, None].astype(np.float32)
-            z = p[..., 2] - self.board_z
-            own, other = self._look_up(self.height_map, self.origin, self.cell, p[..., :2]), self._look_up(*self._others, p[..., :2])
-            out[i : i + 256] = np.stack([inside(own, z), np.clip(z / 0.020, -1.0, 1.0), inside(other, z)], axis=1).reshape(len(p), -1, len(PATCH_Y), len(PATCH_D))
-        return out
+        local = np.stack([x.ravel(), y.ravel(), -d.ravel()]).astype(np.float32)
+        out = np.empty((len(R), 3, local.shape[1]), dtype=np.float32)
+        for i in range(0, len(R), 128):
+            x, y, z = R[i : i + 128].astype(np.float32).transpose(1, 0, 2) @ local + tip[i : i + 128].astype(np.float32).T[..., None]          # 各 (n, M)
+            z -= self.board_z
+            for k, h in ((0, self._own.solid(x, y)), (2, self._others.solid(x, y))):
+                np.clip((h - z) / 0.008, -1.0, 1.0, out=out[i : i + 128, k])
+            np.clip(z / 0.020, -1.0, 1.0, out=out[i : i + 128, 1])
+        return out.reshape(len(R), 3 * len(PATCH_X), len(PATCH_Y), len(PATCH_D))
 
     def overview(self, R: np.ndarray, tip: np.ndarray) -> np.ndarray:
         """从上往下看周围一大块，给打分网络看：(N, 4, 28, 28) = （自己多高、别的物体多高、比指尖高多少、是不是木板），第一维垂直于开合方向，第二维顺着开合方向。"""
@@ -207,7 +241,7 @@ class ObjectSolid:
         x = np.column_stack([-y[:, 1], y[:, 0]])
         xy = tip[:, None, None, :2] + VIEW[None, :, None, None] * x[:, None, None] + VIEW[None, None, :, None] * y[:, None, None]
         xy = xy.astype(np.float32)
-        own, other = self._look_up(self.height_map, self.origin, self.cell, xy), self._look_up(*self._others, xy)
+        own, other = self._own(xy[..., 0], xy[..., 1]), self._others(xy[..., 0], xy[..., 1])
         x0, x1, y0, y1 = self.around.board if self.around is not None else (-9.0, 9.0, -9.0, 9.0)
         on = (xy[..., 0] > x0) & (xy[..., 0] < x1) & (xy[..., 1] > y0) & (xy[..., 1] < y1)
         above = (np.maximum(own, other) - (tip[:, None, None, 2] - self.board_z)) / 0.03
@@ -238,11 +272,21 @@ class ObjectSolid:
 
     def _evaluate(self, R: np.ndarray, tip: np.ndarray, opening: np.ndarray | None, recentre: bool) -> Evaluated:
         C, cell = len(R), self.cell
-        Rf, tf = R.astype(np.float32), tip.astype(np.float32)
-        q = (self.V[None] - tf[:, None]) @ Rf                      # (C, N, 3) 夹爪坐标
-        near = (np.abs(q[..., 0]) < 0.030) & (np.abs(q[..., 1]) < 0.100) & (q[..., 2] < 0.002) & (q[..., 2] > -0.077)
-        ci, ni = np.nonzero(near)
-        x, y, d = q[ci, ni, 0], q[ci, ni, 1], -q[ci, ni, 2]
+        Rf = R.astype(np.float32)
+        mid0 = np.append(self.origin, self.board_z)                 # 先减掉一个附近的点，单精度才够准
+        X, Y, D = Rf.transpose(2, 0, 1) @ (self.V - mid0).astype(np.float32).T - np.einsum("cij,ci->jc", R, tip - mid0).astype(np.float32)[..., None]          # 夹爪坐标，各 (C, N)
+        np.negative(D, out=D)                                      # 离指尖平面多深
+        ci, ni = np.nonzero((D > -0.002) & (D < 0.077) & (np.abs(X) < 0.030) & (np.abs(Y) < 0.100))
+        x, y, d = X[ci, ni], Y[ci, ni], D[ci, ni]
+
+        def extreme(f: np.ufunc, v: np.ndarray, on: np.ndarray, empty: float) -> np.ndarray:
+            """每个抓法在 on 里的最大、最小值。ci 是排好序的。"""
+            out, c = np.full(C, empty), ci[on]
+            if len(c):
+                first = np.flatnonzero(np.diff(c, prepend=-1))
+                out[c[first]] = f.reduceat(v[on], first)
+            return out
+
         hx, th = np.interp(d, _D, _HALF_X), np.interp(d, _D, _THICK_Y)
 
         # 1) 被两指跨住的那一段材料
@@ -258,9 +302,7 @@ class ObjectSolid:
         left = np.where(lg.any(1), mid_b - lg.argmax(1), 0)
         y_r, y_l = right * _BIN - 0.100, left * _BIN - 0.100
         run = zone & (y >= y_l[ci]) & (y < y_r[ci])
-        hi, lo = np.full(C, -np.inf), np.full(C, np.inf)
-        np.maximum.at(hi, ci[run], y[run])
-        np.minimum.at(lo, ci[run], y[run])
+        hi, lo = extreme(np.maximum, y, run, -np.inf), extreme(np.minimum, y, run, np.inf)
         ok = np.isfinite(hi) & np.isfinite(lo)
         hi, lo = np.where(ok, hi, 0.0), np.where(ok, lo, 0.0)
         width = hi - lo + cell
@@ -268,11 +310,7 @@ class ObjectSolid:
 
         # 2) 张开宽度：每侧留 15mm，旁边有别的材料时收窄
         wide = (np.abs(x) <= hx + 0.002) & ~run & (d >= -0.001)
-        nr, nl = np.full(C, np.inf), np.full(C, -np.inf)
-        sel = wide & (y > hi[ci] + _BIN)
-        np.minimum.at(nr, ci[sel], y[sel])
-        sel = wide & (y < lo[ci] - _BIN)
-        np.maximum.at(nl, ci[sel], y[sel])
+        nr, nl = extreme(np.minimum, y, wide & (y > hi[ci] + _BIN), np.inf), extreme(np.maximum, y, wide & (y < lo[ci] - _BIN), -np.inf)
         side_gap = np.minimum(nr - hi, lo - nl) - cell
         if opening is None:
             opening = np.minimum(np.minimum(width + 0.030, MAX_OPEN_M), width + 2.0 * (side_gap - 0.0115))
@@ -284,12 +322,12 @@ class ObjectSolid:
         ay = np.abs(y - mid[ci])
         hit = (np.abs(x) <= hx + 0.0015) & (d >= -0.0015) & (ay >= half[ci] - 0.0005) & (ay <= half[ci] + th + 0.0015)
         ok &= np.bincount(ci[hit], minlength=C) < 2
-        X, Y, Dd = q[..., 0], q[..., 1] - mid[:, None].astype(np.float32), -q[..., 2]
-        palm = (Dd > PALM_D - 0.004) & (np.abs(Y) < 0.087) & (np.abs(X) < 0.040)
-        ok &= palm.sum(1) < 2
-        cam = Dd > CAMERA_D - 0.004
-        cam_neg = (cam & (X > -0.097) & (X < 0.034) & (Y > -0.041) & (Y < 0.056)).sum(1) < 2
-        cam_pos = (cam & (X < 0.097) & (X > -0.034) & (Y < 0.041) & (Y > -0.056)).sum(1) < 2
+        cd, nd = np.nonzero(D > PALM_D - 0.004)                    # 比掌面还高的点，矮的物体一个也没有
+        X, Y, cam = X[cd, nd], Y[cd, nd] - mid[cd].astype(np.float32), D[cd, nd] > CAMERA_D - 0.004
+        few = lambda on: np.bincount(cd[on], minlength=C) < 2        # noqa: E731
+        ok &= few((np.abs(Y) < 0.087) & (np.abs(X) < 0.040))
+        cam_neg = few(cam & (X > -0.097) & (X < 0.034) & (Y > -0.041) & (Y < 0.056))
+        cam_pos = few(cam & (X < 0.097) & (X > -0.034) & (Y < 0.041) & (Y > -0.056))
         ok &= cam_neg | cam_pos
 
         # 4) 两侧接触面：面积、中心、法向偏角
@@ -320,8 +358,7 @@ class ObjectSolid:
         com = np.einsum("ci,cij->cj", self.com[None] - tip, R)
         ex, ed = com[:, 0] - (x1 + x2) / 2.0, -com[:, 2] - (d1 + d2) / 2.0
         arm = ex[:, None] * R[:, :, 0] - ed[:, None] * R[:, :, 2]
-        engage = np.zeros(C)
-        np.maximum.at(engage, ci[run], d[run])
+        engage = np.maximum(extreme(np.maximum, d, run, 0.0), 0.0)
         deg = lambda t: np.degrees(np.arctan(t))                     # noqa: E731
         # slope_d > 0：越靠近指尖越宽，往上提会滑脱；< 0 是上宽下窄，反而兜得住
         worst_d = np.where(np.abs(bd1) > np.abs(bd2), bd1, bd2)
@@ -434,7 +471,7 @@ class GraspSampler:
 
     def sample(self, solid: ObjectSolid) -> tuple[np.ndarray, np.ndarray]:
         """返回 (R, tip)：每个朝向下，每个切面里能被跨住的材料段。"""
-        Rs, tips = [], []
+        Rs, tips, widths = [], [], []
         clear = self.clearance(solid.top)
         c = solid.cell
         for R in self.orientations(solid):
@@ -468,9 +505,12 @@ class GraspSampler:
                         if w <= MAX_WIDTH_M:
                             Rs.append(R)
                             tips.append(R @ np.array([x0, (yy[a] + yy[b]) / 2.0, tz]))
+                            widths.append(w)
         if not Rs:
             return np.zeros((0, 3, 3)), np.zeros((0, 3))
-        return np.asarray(Rs), np.asarray(tips)
+        Rs, tips = np.asarray(Rs), np.asarray(tips)
+        free = ~solid.digs_in(Rs, tips, np.asarray(widths) + 2.0 * SIDES_M[-1])          # 贴着物体伸下去都会扎进旁边的东西里，就不用细算了
+        return Rs[free], tips[free]
 
     def robust_score(self, solid: ObjectSolid, R: np.ndarray, ev: Evaluated, n: int = 10) -> np.ndarray:
         """给位姿加上标定级别的误差（约 ±4mm、±4°）再评估，取平均：在边缘上勉强成立的抓取会被压下去。"""
@@ -495,14 +535,15 @@ class GraspSampler:
         rot, tip = R[idx], ev.tip[idx]
         origin = tip - TIP_Z_M * rot[:, :, 2]
         # 每侧留多宽：留得越多越不怕偏，但离旁边的东西就越近
-        side_max, best = (ev.opening[idx] - ev.width[idx]) / 2.0, np.full(len(idx), -1.0)
+        side_max, best = (ev.opening[idx] - ev.width[idx]) / 2.0, np.full(len(idx), -2.0)
         opening, free = ev.opening[idx].copy(), np.zeros(len(idx))
         ask = np.arange(len(idx))
-        for side in (0.015, 0.012, 0.009, 0.0065, 0.0045):
+        for side in SIDES_M:
             use = np.minimum(side_max[ask], side)
             wide = ev.width[idx[ask]] + 2.0 * use
-            gap = others.near(hand_points(rot[ask], origin[ask], "fingers", wide), FINGER_OBSTACLE_GAP_M)
-            worth = np.minimum(gap, FINGER_OBSTACLE_GAP_M) + np.minimum(use, 0.008)
+            gap = others.near(hand_points(rot[ask], origin[ask], "fingers", wide), FINGER_OBSTACLE_GAP_M, TIGHT_FINGER_M)
+            gap[solid.digs_in(rot[ask], tip[ask], wide)] = 0.0
+            worth = np.where(gap >= TIGHT_FINGER_M, gap + np.minimum(use, 0.008), gap - 1.0)           # 塞得下的才比哪个更宽裕
             better = worth > best[ask] + 1e-4
             j = ask[better]
             best[j], opening[j], free[j] = worth[better], wide[better], gap[better]
@@ -514,7 +555,7 @@ class GraspSampler:
         cam = ev.camera_ok.copy()
         for j, name in enumerate(("camera_neg", "camera_pos")):
             gap = np.full(len(idx), 0.0)
-            gap[ok] = others.near(hand_points(rot[ok], origin[ok], name), TIGHT_BODY_M)
+            gap[ok] = others.near(hand_points(rot[ok], origin[ok], name), TIGHT_BODY_M, TIGHT_BODY_M)
             cam[idx, j] &= gap >= TIGHT_BODY_M
         ev = dataclasses.replace(ev, camera_ok=cam)
         ev.ok[idx[~ok]] = False

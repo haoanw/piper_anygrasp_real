@@ -19,7 +19,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from .cameras import CameraView
-from .collision import CollisionChecker, close_to, one_per_cell
+from .collision import CollisionChecker, cells_of, close_to
 from .config import BenchConfig, apply
 from .segment import (
     BoardFit,
@@ -127,6 +127,13 @@ class ScenePerception:
     space: SeenSpace | None = None  # 哪些空间被相机确认是空的（抓取打分用，木板坐标系）
     views_board: dict[str, CameraView] = dataclasses.field(default_factory=dict)  # 相机位姿换到木板坐标系的观测
     prompt_found: bool = True       # 指定了要抓什么时，有没有找到它（没找到就不选目标，不拿别的凑数）
+    _solid: "Solid | None" = dataclasses.field(default=None, init=False, repr=False)          # replace() 出来的新场景会自己重算
+
+    def solid(self, cfg: BenchConfig) -> "Solid":
+        """能撞上的东西的点云，换着抓不同的目标时共用。"""
+        if self._solid is None:
+            self._solid = Solid(cfg, self.views_board, self.scene_points_left)
+        return self._solid
 
     @property
     def graspable_objects(self) -> list[DetectedObject]:
@@ -473,14 +480,18 @@ def _find_objects(
 def _beside_outline(view: CameraView, target: np.ndarray, pts: np.ndarray, reach_px: int = 14) -> np.ndarray:
     """哪些点在这台相机的画面里紧贴着目标的轮廓：D435 会在物体边缘拉出一串悬空的假点，它们不是障碍。"""
     H, W = view.depth_m.shape
-    m = np.zeros((H, W), dtype=np.uint8)
     uv = np.round(view.project(target)).astype(np.int32)
-    ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
-    m[uv[ok, 1], uv[ok, 0]] = 1
+    uv = uv[(uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)]
+    if not len(uv):
+        return np.zeros(len(pts), dtype=bool)
+    lo = np.maximum(uv.min(0) - reach_px - 9, 0)          # 只画目标附近这一块
+    w, h = np.minimum(uv.max(0) + reach_px + 10, [W, H]) - lo
+    m = np.zeros((h, w), dtype=np.uint8)
+    m[uv[:, 1] - lo[1], uv[:, 0] - lo[0]] = 1
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach_px + 1, 2 * reach_px + 1)))
-    uv = np.round(view.project(pts)).astype(np.int32)
-    ok = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+    uv = np.round(view.project(pts)).astype(np.int32) - lo
+    ok = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
     ok[ok] = m[uv[ok, 1], uv[ok, 0]] > 0
     return ok
 
@@ -493,26 +504,53 @@ def _belongs(views: dict[str, CameraView], pts: np.ndarray, obj: DetectedObject,
     around = np.flatnonzero(~mine & np.all((pts >= obj.low - 0.12) & (pts <= obj.high + 0.12), axis=1))
     for v in views.values():
         mine[around[_beside_outline(v, body, pts[around])]] = True
-    others = [o.points for o in objects if o is not obj]
+    others, near = [o.points for o in objects if o is not obj], 0.006
     if others and mine.any():
-        idx = np.flatnonzero(mine)
-        d_other = cKDTree(np.vstack(others)).query(pts[idx])[0]
-        d_self = cKDTree(obj.points).query(pts[idx])[0]
-        mine[idx[(d_other < 0.006) & (d_other < d_self)]] = False
+        idx, p = np.flatnonzero(mine), np.vstack(others)
+        p = p[np.all((p > pts[idx].min(0) - near) & (p < pts[idx].max(0) + near), axis=1)]
+        if len(p):
+            d_other = cKDTree(p).query(pts[idx], distance_upper_bound=near)[0]
+            idx, d_other = idx[d_other < near], d_other[d_other < near]
+            mine[idx[d_other < cKDTree(obj.points).query(pts[idx])[0]]] = False
     return mine
 
 
-def _obstacle_points(cfg: BenchConfig, views: dict[str, CameraView], scene_pts_left: np.ndarray, objects: list[DetectedObject], selected: DetectedObject | None) -> np.ndarray:
-    """避障点云（left_base）：全场景减去要抓的目标、板面和桌面本身；木板上的其他物体始终保留。"""
-    pts = apply(cfg.T_board_left, scene_pts_left)
-    keep = pts[:, 2] > 0.012 - float(cfg.safety["table_below_board_m"])
-    keep &= ~(in_board(pts, cfg, 0.02) & (pts[:, 2] <= 0.007))
-    if selected is not None:
-        keep &= ~_belongs(views, pts, selected, objects)
-    obs = scene_pts_left[keep]
-    if len(obs):
-        obs = _drop_isolated(obs[one_per_cell(obs, 0.006)], 0.015, 4)
-    return obs
+class Solid:
+    """场景里高出桌面、板面的点，每 6 毫米留一个。换一个要抓的目标时，只重算它周围那一块，结果和从头算一样。"""
+
+    CELL_M, NEAR_M, ENOUGH = 0.006, 0.015, 4          # 15 毫米内凑不够 4 个点的，是飘在空中的噪点
+
+    def __init__(self, cfg: BenchConfig, views: dict[str, CameraView], scene_pts_left: np.ndarray) -> None:
+        pts = apply(cfg.T_board_left, scene_pts_left)
+        keep = pts[:, 2] > 0.012 - float(cfg.safety["table_below_board_m"])
+        keep &= ~(in_board(pts, cfg, 0.02) & (pts[:, 2] <= 0.007))
+        self.views, left, pts = views, scene_pts_left[keep], pts[keep]
+        k = cells_of(left, self.CELL_M)
+        order = np.argsort(k, kind="stable")          # 同一格的排在一起，格子里还是原来的先后
+        self.left, self.pts = left[order], pts[order]
+        self.first = np.flatnonzero(np.diff(k[order], prepend=-1))          # 每一格的第一个点
+        self.tree = cKDTree(self.left[self.first]) if len(left) else None
+        self.around = self.tree.query_ball_point(self.left[self.first], r=self.NEAR_M, return_length=True) if len(left) else np.zeros(0, int)
+
+    def but(self, obj: DetectedObject | None, objects: list[DetectedObject]) -> np.ndarray:
+        """避障点云（left_base）：去掉要抓的 obj 的点，木板上的其他物体 objects 都留着。"""
+        if self.tree is None or obj is None:
+            return self.left[self.first[self.around >= self.ENOUGH]]
+        n, c = len(self.left), np.arange(len(self.first))
+        mine = _belongs(self.views, self.pts, obj, objects)
+        now = np.minimum.reduceat(np.where(mine, n, np.arange(n)), self.first)          # 每一格里头一个不是 obj 的点；整格都是它的就没有了
+        gone, new = c[now != self.first], c[(now != self.first) & (now < n)]
+        count, there = self.around.copy(), now < n
+        if len(new):
+            count[new] = self.tree.query_ball_point(self.left[now[new]], r=self.NEAR_M, return_length=True)
+        if len(gone):
+            old = self.left[self.first[gone]]
+            ask = np.flatnonzero(there & np.all((self.left[self.first] > old.min(0) - 2 * self.NEAR_M) & (self.left[self.first] < old.max(0) + 2 * self.NEAR_M), axis=1))
+            p = self.left[now[ask]]
+            count[ask] -= cKDTree(old).query_ball_point(p, r=self.NEAR_M, return_length=True)
+            if len(new):
+                count[ask] += cKDTree(self.left[now[new]]).query_ball_point(p, r=self.NEAR_M, return_length=True)
+        return self.left[now[there & (count >= self.ENOUGH)]]
 
 
 def surroundings(cfg: BenchConfig, checker: CollisionChecker, views: dict[str, CameraView], q: np.ndarray, opening_m: float) -> np.ndarray:
@@ -524,14 +562,12 @@ def surroundings(cfg: BenchConfig, checker: CollisionChecker, views: dict[str, C
         pts = pts[np.all((pts > [-0.15, -0.60, -0.06]) & (pts < [0.75, 0.40, 0.50]), axis=1)]
         pts = pts[~close_to(arm, pts, 0.045)]
         out.append(pts[~_beside_outline(v, arm, pts)])
-    return _obstacle_points(cfg, views, np.vstack(out), [], None)
+    return Solid(cfg, views, np.vstack(out)).but(None, [])
 
 
 def retarget(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
     """换一个目标物体：只重算避障点云，不重新拍照。"""
-    return dataclasses.replace(
-        scene, selected=obj, obstacle_points_left=_obstacle_points(cfg, scene.views_board, scene.scene_points_left, scene.objects + scene.skipped, obj)
-    )
+    return dataclasses.replace(scene, selected=obj, obstacle_points_left=scene.solid(cfg).but(obj, scene.objects + scene.skipped))
 
 
 def without(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
@@ -648,12 +684,12 @@ def perceive_scene(
             objects.remove(selected)
             objects.insert(0, selected)
 
-    return ScenePerception(
+    scene = ScenePerception(
         objects=objects,
         selected=selected,
         basket=basket,
         scene_points_left=scene_pts,
-        obstacle_points_left=_obstacle_points(cfg, views, scene_pts, objects + skipped, selected),
+        obstacle_points_left=np.zeros((0, 3)),
         robot_mask_high=blocked,
         skipped=skipped,
         board_fits=fits,
@@ -661,6 +697,8 @@ def perceive_scene(
         views_board=views,
         prompt_found=selected is not None or not prompt.strip(),
     )
+    scene.obstacle_points_left = scene.solid(cfg).but(selected, objects + skipped)
+    return scene
 
 
 def _match_prompt(cfg: BenchConfig, v_high: CameraView, objects: list[DetectedObject], prompt: str) -> DetectedObject | None:

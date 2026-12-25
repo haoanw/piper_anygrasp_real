@@ -177,12 +177,17 @@ def close_to(points: np.ndarray, p: np.ndarray, reach_m: float) -> np.ndarray:
     return out
 
 
-def one_per_cell(p: np.ndarray, cell: float) -> np.ndarray:
-    """每个小格子里只留第一个点，返回留下的点的序号。"""
+def cells_of(p: np.ndarray, cell: float) -> np.ndarray:
+    """每个点落在哪个小格子里，格子编成从 0 开始的号。"""
     k = np.floor(p / cell).astype(np.int64)
     k -= k.min(0) if len(k) else 0
     size = k.max(0) + 1 if len(k) else np.ones(3, dtype=np.int64)
-    return np.unique((k[:, 0] * size[1] + k[:, 1]) * size[2] + k[:, 2], return_index=True)[1]
+    return (k[:, 0] * size[1] + k[:, 1]) * size[2] + k[:, 2]
+
+
+def one_per_cell(p: np.ndarray, cell: float) -> np.ndarray:
+    """每个小格子里只留第一个点，返回留下的点的序号。"""
+    return np.unique(cells_of(p, cell), return_index=True)[1]
 
 
 class Cloud:
@@ -200,20 +205,28 @@ class Cloud:
         """p (3, ...)：每个点到点云大约多远，只用来粗筛。"""
         return self.field(p) if self.tree is not None else np.full(p.shape[1:], FAR_M)
 
-    def near(self, p: np.ndarray, far_m: float = FAR_M, block: int = 256) -> np.ndarray:
+    def near(self, p: np.ndarray, far_m: float = FAR_M, hit_m: float = 0.0, block: int = 256) -> np.ndarray:
         """和 gap 一样，一次给很多组时分块算。"""
-        return np.concatenate([self.gap(p[:, i : i + block], far_m) for i in range(0, p.shape[1], block)]) if p.shape[1] else np.zeros(0)
+        return np.concatenate([self.gap(p[:, i : i + block], far_m, hit_m) for i in range(0, p.shape[1], block)]) if p.shape[1] else np.zeros(0)
 
-    def gap(self, p: np.ndarray, far_m: float = FAR_M) -> np.ndarray:
-        """p (3, N, M)：每组 M 个点到点云的最小距离 (N,)，最多算到 far_m：只想知道够不够远时给小一点，快得多。"""
+    def gap(self, p: np.ndarray, far_m: float = FAR_M, hit_m: float = 0.0) -> np.ndarray:
+        """p (3, N, M)：每组 M 个点到点云的最小距离 (N,)。
+
+        只在 hit_m 到 far_m 之间算得准，两头只求知道结论，快得多：比 far_m 远的都算 far_m；比 hit_m 近的，只保证返回的也比 hit_m 小。
+        """
         out = np.full(p.shape[1], far_m)
         if self.tree is None or not p.shape[2]:
             return out
         rough = self.field(p)
-        i, j = np.nonzero(rough <= np.minimum(rough.min(1) + 2.0 * self.miss, far_m + self.miss)[:, None])
+        best = rough.argmin(1)
+        ask = np.flatnonzero(rough[np.arange(len(best)), best] < far_m + self.miss)
+        out[ask] = np.minimum(self.tree.query(p[:, ask, best[ask]].T, distance_upper_bound=far_m)[0], far_m)
+        ask = ask[out[ask] >= hit_m]
+        i, j = np.nonzero(rough[ask] < out[ask, None] + self.miss)          # 可能比这一点还近的
         if len(i):
-            first = np.flatnonzero(np.diff(i, prepend=-1))          # i 是排好序的，每组的开头
-            out[i[first]] = np.minimum(np.minimum.reduceat(self.tree.query(p[:, i, j].T, distance_upper_bound=far_m)[0], first), far_m)
+            first, d = np.flatnonzero(np.diff(i, prepend=-1)), self.tree.query(p[:, ask[i], j].T, distance_upper_bound=far_m)[0]
+            k = ask[i[first]]                                              # i 是排好序的，first 是每组的开头
+            out[k] = np.minimum(out[k], np.minimum.reduceat(d, first))
         return out
 
 

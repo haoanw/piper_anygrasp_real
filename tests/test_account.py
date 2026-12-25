@@ -133,7 +133,7 @@ def test_the_photo_must_be_clear_when_the_fingers_cannot_tell(monkeypatch):
     def look(found: Glance, firm: bool, seen: bool = True, height: float = 0.05) -> tuple[bool, bool, bool]:
         b = Brain.__new__(Brain)
         t = SimpleNamespace(id=1, gone=False, sure=seen, obj=SimpleNamespace(height_m=height))
-        b.pretend, b.things, b.scene, b._ahead, b._taken, b._compare, b._after = False, [t], "before", None, 0, lambda *a: found, lambda i: "after"
+        b.pretend, b.things, b.scene, b._ahead, b._taken, b._compare, b._after = False, [t], "before", [], 0, lambda *a: found, lambda scene, t: SimpleNamespace(result=lambda: "after")
         got = b.glance(None, None, 0.05, 1, None, firm)
         assert (t.gone, b.scene, b._taken) == ((True, "after", 1) if got.gone else (False, "before", 0))              # 说拿走了才改记录
         return got.ok, got.gone, bool(got.why)
