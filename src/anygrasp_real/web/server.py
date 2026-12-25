@@ -60,7 +60,7 @@ class GraspController:
 
         self._lock = threading.Lock()
         self._busy = False
-        self._mode = "idle"  # idle | planning | executing | looping | parking
+        self._mode = "idle"  # idle | planning | executing | looping | parking | touching
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -104,7 +104,8 @@ class GraspController:
             enough=self._ending.is_set,
         )
         self.pipe, self.dry, self.touch = PickPipeline(self.cfg, **doing), DryRun(self.cfg, **doing), Touch(self.cfg, **doing)
-        self.pipe.lift_m = self.dry.lift_m = Level.load()
+        self._level = Level.saved()             # 手实际比算出来的高多少，量过才有
+        self.pipe.lift_m = self.dry.lift_m = self._level.lift_m if self._level is not None else 0.0
         self._log("准备好了。")
         self._watcher = threading.Thread(target=self._watch_board, name="board-watch", daemon=True)
         if watch:
@@ -238,6 +239,7 @@ class GraspController:
                 "dry": self._dry and self._busy,
                 "held": self._held,             # 已经回了原位，但手里可能还夹着东西：再回一次原位就会松开
                 "holding": holding and not self._busy,          # 停在半路，手里可能夹着东西
+                "lift": None if self._level is None else {"mm": round(1000.0 * self._level.lift_m, 1), "when": self._level.when, "touched": bool(self._level.spots)},
                 "page": page,                   # 网页文件变了，开着的网页就自己刷新
                 "logs": list(self._logs)[-120:],
                 "history": history,
@@ -435,9 +437,10 @@ class GraspController:
         def job() -> None:
             self._begin()
             self._log("量手的高度：左臂合着手指，在空木板上轻点几下。")
-            self.pipe.lift_m = self.dry.lift_m = self.touch.level().lift_m
+            self._level = self.touch.level()
+            self.pipe.lift_m = self.dry.lift_m = self._level.lift_m
 
-        return self._start_job("parking", job)
+        return self._start_job("touching", job)
 
     def start_park(self, speed: int) -> tuple[bool, str]:
         if (bad := self.watcher.trouble()) is not None:

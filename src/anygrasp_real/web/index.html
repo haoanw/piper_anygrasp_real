@@ -120,6 +120,9 @@ button.st:hover,.st.hot{transform:translateY(-3px) rotate(-2deg)}
 #pair button{min-height:48px;border-radius:12px;border:2px solid var(--rule);font-weight:500}
 #pair button:not(:disabled):hover{border-color:var(--ink)}
 #pair button:disabled{opacity:.4}
+#measure{width:100%;min-height:48px;margin-top:14px;border-radius:12px;border:2px solid #cfccc1;font-weight:500}
+#measure:not(:disabled):hover{border-color:currentColor}
+#measure:disabled{opacity:.4}
 
 /* 速度推子 */
 #pace{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 26px;align-items:center;padding-right:18px}
@@ -157,6 +160,7 @@ button.st:hover,.st.hot{transform:translateY(-3px) rotate(-2deg)}
 #log{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:22px;padding:8px 10px}
 #log table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:15px}
 #log td{padding:8px 0;border-bottom:1px solid #dcd9cf}
+#log td:first-child{white-space:nowrap;padding-right:14px}
 #log td:last-child{text-align:right;font-weight:600}
 #log select{width:100%;min-height:44px;font:inherit;padding:0 10px;border-radius:9px;border:2px solid #cfccc1;background:#fff;color:inherit}
 #log img{width:100%;margin-top:10px;border-radius:6px;display:block}
@@ -251,7 +255,10 @@ button.st:hover,.st.hot{transform:translateY(-3px) rotate(-2deg)}
 <section id="over" hidden>
   <img alt="">
   <div id="log">
-    <table><tbody id="facts"></tbody></table>
+    <div>
+      <table><tbody id="facts"></tbody></table>
+      <button id="measure" type="button">量手的高度</button>
+    </div>
     <div>
       <select id="past" aria-label="选一次抓取的示意图"></select>
       <img id="picture" alt="选中的抓法和放进竹篮的路线" hidden>
@@ -274,6 +281,7 @@ const STEPS = [["看清楚", ["capture", "perceive", "grasp", "plan"], 14], ["�
 const SPEED_NAMES = { 25: "慢", 50: "中", 75: "快", 100: "最快" };
 const POSES = { park: "左臂在原位", look: "左臂在拍照位", folded: "左臂断电趴着", away: "左臂停在半路", none: "左臂没连上" };
 const CLEAR = "人和手请离开木板和竹篮。";
+let measureUntil = 0, lifted = null;                       // 点了"量手的高度"以后，等人再点一下；上一次量的是什么时候
 let state = null, page = 0, view = "", scale = 1, look = "", photo = null, picks = [], readError = 0, sureUntil = 0, asked = false, missed = 0, talk = 0, shown = new Set();
 let speed = +(localStorage.speed || 50);
 
@@ -416,6 +424,7 @@ function situation() {
   if (s.busy) {
     if (s.mode === "planning") return { title: "正在看木板", hint: "左臂不动。" };
     if (s.mode === "parking") return { title: "左臂正在回原位", hint: CLEAR };
+    if (s.mode === "touching") return { title: "正在量手的高度", hint: "左臂合着手指，在空木板上轻点 3 下。" + CLEAR };
     const now = Math.min((s.run.placed || 0) + 1, s.goal || 1);
     if (s.dry) return { title: `空跑第 ${now} 个，共 ${s.goal} 个`, hint: "不夹东西，只测速度。" + CLEAR, act: s.ending ? "" : "finish" };
     return { title: s.goal > 1 ? `第 ${now} 个，共 ${s.goal} 个` : "正在抓", hint: s.ending ? "放好手上这个就停。" : CLEAR, act: s.ending ? "" : "finish" };
@@ -425,6 +434,7 @@ function situation() {
   if (s.trouble) return { title: s.trouble.title, hint: s.trouble.todo, bad: true };
   if (s.held) return { title: "夹爪里还夹着东西", hint: "用手接住，再点「松开夹爪」。", act: "release" };
   if (s.holding) return { title: s.error ? split(s.error)[0] : "夹爪里可能夹着东西", hint: "夹爪里可能夹着东西。先让左臂回原位，再松开夹爪。", act: "home" };
+  if (Date.now() < measureUntil && s.board !== "hand") return { title: "量手的高度", hint: "左臂会合着手指，在木板空着的地方轻点 3 下，大约 40 秒。先把木板中间清空。" + CLEAR, act: "touch", link: "never" };
   const go = free.length ? "go" : "", [title, todo] = s.error && s.errors !== readError ? split(s.error) : [];
   const home = text => /「左臂回原位」/.test(text) && s.arm.pose !== "park" ? "home" : "";          // 说明里叫人点它，主按键就是它
   if (title) return { title, hint: todo, bad: !title.startsWith("已经"), act: home(todo) || go || (s.arm.pose === "away" ? "home" : ""), again: true };
@@ -438,7 +448,7 @@ function situation() {
   if (tried && tried === free.length) return { title: `还剩 ${tried} 个没抓起来`, hint: `${tried > 1 ? "都" : ""}${free[0].note}。${up}`, act: go, word: "再试一次" };
   if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : ""}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go };
   if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}` };
-  return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}` };
+  return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}`, link: s.lift?.touched || up ? "" : "measure" };
 }
 
 const ACTS = {
@@ -447,8 +457,12 @@ const ACTS = {
   home: { text: () => "左臂回原位", run: () => send("/api/park", { speed }) },
   release: { text: () => "松开夹爪", run: () => send("/api/park", { speed }) },
   look: { text: () => "重新看一遍", run: () => send("/api/plan", { prompt: "", use_sam: true }) },
+  touch: { text: () => "离开了，开始量", run: () => { measureUntil = 0; send("/api/touch"); } },
 };
+const measure = () => { measureUntil = Date.now() + 20000; sureUntil = 0; if (view) show(view); draw(); };
 const LINKS = {
+  measure: ["手的高度还没量过，点这里量一下", measure],
+  never: ["不量了", () => { measureUntil = 0; draw(); }],
   clear: ["改成全部抓", () => { picks = []; sureUntil = 0; draw(); }],
 };
 
@@ -462,6 +476,7 @@ $("go").onclick = () => {
 };
 $("look").onclick = ACTS.look.run;
 $("park").onclick = ACTS.home.run;
+$("measure").onclick = measure;
 
 /* ---------- 速度 ---------- */
 const setSpeed = v => { speed = v; localStorage.speed = v; sureUntil = 0; draw(); };
@@ -493,8 +508,10 @@ function details() {
   if (s.arm.seen) rows.push(["左臂状态", `${s.arm.ctrl_text}，${s.arm.status_text}`]);
   if (b) rows.push(["竹篮", b.basket_found ? `篮沿高 ${b.basket_rim_cm} 厘米，提手高 ${b.basket_handle_cm} 厘米` : "没看清"]);
   if (b?.seconds != null) rows.push(["认一遍用了", b.seconds + " 秒"]);
+  rows.push(["手的高度", !s.lift ? "还没量过" : `比算出来的${s.lift.mm < 0 ? "低" : "高"} ${Math.abs(s.lift.mm).toFixed(1)} 毫米（${s.lift.touched ? s.lift.when.replace(/^\d+-0?(\d+)-0?(\d+).*/, "$1 月 $2 日量的") : "照片估的"}）`]);
   if (p?.ok) rows.push(["预计成功率", Math.round(p.grasp_score * 100) + "%"], ["夹的宽度", p.grasp_width_mm + " 毫米"], ["离别的东西最近", p.min_obs_clearance_mm + " 毫米"]);
   if (!same($("facts"), rows)) $("facts").replaceChildren(...rows.map(r => el("tr", {}, ...r.map(t => el("td", { textContent: t })))));
+  $("measure").disabled = s.busy || !!s.trouble || s.held || s.holding;
   const words = [...s.logs].reverse().map(l => /^\[([\d:]+)\] ([^]*)/.exec(l)).filter(Boolean).map(m => [m[1], m[2]]);
   if (!same($("words"), words)) $("words").replaceChildren(...words.map(([t, w]) => el("li", {}, el("time", { textContent: t }), el("span", { textContent: w }))));
   const past = [["最近一次", s.overview_url || ""], ...(s.history || []).map(h => [h.id.replace(/^web_\d{4}(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)(?:_\d+)?$/, "$1 月 $2 日 $3:$4:$5"), h.url])];
@@ -511,7 +528,9 @@ $("past").onchange = picture;
 /* ---------- 每 0.4 秒刷新一次 ---------- */
 function draw() {
   if (!state) return;
-  const s = state, moving = s.busy && s.mode !== "planning", running = moving && s.mode !== "parking";
+  const s = state, moving = s.busy && s.mode !== "planning", running = moving && !["parking", "touching"].includes(s.mode);
+  if (lifted !== null && s.lift && s.lift.when !== lifted) say(`量好了：手比算出来的${s.lift.mm < 0 ? "低" : "高"} ${Math.abs(s.lift.mm).toFixed(1)} 毫米，以后抓东西会补上。`);
+  lifted = s.lift?.when || "";
   if (s.stage.look !== look) {                             // 重新认过了：换一张照片剪贴纸，选过的跟着换成新的编号
     look = s.stage.look;
     if (look) { const p = photo = new Image(); p.onload = draw; p.onerror = () => { if (photo === p) { photo = $("live"); draw(); } }; p.src = "/api/photo?look=" + look; }

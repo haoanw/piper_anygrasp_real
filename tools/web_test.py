@@ -2,12 +2,13 @@
 
 用法：python tools/web_test.py [场景编号]
 检查：没事时自己看着木板，东西变了就重新认；从断电趴着的姿势直接开始；点选的物体按顺序抓、别的不碰；抓完手上这个就停；
-搬运途中急停，再回原位（手里有东西时不松手，第二次才张开）；全部抓走；示教、断线时不动手臂。
+搬运途中急停，再回原位（手里有东西时不松手，第二次才张开）；全部抓走；量手的高度；示教、断线时不动手臂。
 """
 
 import dataclasses
 import json
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tools")]
 import closed_loop_test as C  # noqa: E402
 
+from anygrasp_real import touch  # noqa: E402
 from anygrasp_real.mind import Ready, SameProcess  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 from anygrasp_real.web.arm_watcher import FRAMES, LeftArmWatcher  # noqa: E402
@@ -87,6 +89,7 @@ def main() -> None:
     mind = SameProcess(bench.cfg)
     photographer = C.Photographer(bench, world, arm, rng, mind.brain.checker)
     watcher = FakeWatcher(arm, bench.cfg.left_arm)
+    touch.FILE = Path(tempfile.mkdtemp(prefix="web_test_")) / "touch.json"          # 真机量的那个不能动，也不用在仿真里
     ctrl = GraspController(cameras=FakeCameras(bench, photographer), watcher=watcher, open_arm=lambda speed: arm, mind=mind, watch=False)
     arm.stop_event = ctrl._stop_event
     arm.q = arm.q_seen = ASLEEP.copy()                     # 从断电趴着开始
@@ -244,6 +247,15 @@ def main() -> None:
     check("上一轮没抓起来的，再点一次会重新试", not left or any("次，抓" in line for line in logs) or not any("次没抓起来" in f"{o['why']}{o['note']}" for o in there))
     check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个，没抓的 {len(there)} 个都说了原因",
           s["error"] is None and s["arm"]["pose"] == "look" and all(o["note"] or o["why"] for o in there) and len(world.on_board()) <= max(len(there), left - 1))
+
+    near, arm._near, t1 = arm._near, lambda T: T[2, 3] + C.K.TIP_Z_M * T[2, 2] < 0.08, arm.clock          # 平时手边没有东西就不算碰撞，这回要让手指真的碰到木板
+    never = call("/api/state")[1]["lift"] is None
+    code, _ = call("/api/touch", {})
+    s = wait()
+    arm._near = near
+    lift, real = s["lift"] or {"mm": 0.0, "touched": False}, 1000.0 * arm.err[2, 3]
+    check(f"量手的高度：量出来 {lift['mm']:+.1f} 毫米，仿真里其实是 {real:+.1f}，用了 {arm.clock - t1:.0f} 秒", code == 200 and never and s["error"] is None and lift["touched"]
+          and abs(lift["mm"] - real) < 2.0 and s["arm"]["pose"] == "look" and abs(1000.0 * ctrl.pipe.lift_m - lift["mm"]) < 0.1 and touch.FILE.exists())
 
     count, there = s["cycle_count"], len(world.on_board())
     code, _ = call("/api/dry", {"speed": 100, "count": 2})
