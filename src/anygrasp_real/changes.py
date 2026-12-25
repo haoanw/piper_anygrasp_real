@@ -20,6 +20,8 @@ NEW_M, NEW_PX = 0.012, 80  # 比原来高出这么多、连成这么大一片，
 BIG_M, BIG_PX = 0.030, 600 # 更高更大的一片：人手伸进来了，或者有东西倒了
 OUT_PX = 40                 # 连到木板外面这么远，就不是木板上的东西
 REACH_PX = 14              # 往四周找多远
+SAME_COLOR = 12.0          # 颜色只差这么一点，说不准换没换东西
+CABLE_PX = 25              # 比这个细的是线缆，人手没有这么细
 
 
 @dataclasses.dataclass
@@ -55,6 +57,13 @@ def _biggest(m: np.ndarray) -> int:
     return int(max([0, *cv2.connectedComponentsWithStats(m)[2][1:, cv2.CC_STAT_AREA]]))
 
 
+def _joined_to(arm: np.ndarray, m: np.ndarray, through: np.ndarray) -> np.ndarray:
+    """m 里经过 through 能和手臂连上的部分。"""
+    label = cv2.connectedComponents((arm | through).astype(np.uint8))[1]
+    mine = np.unique(label[arm])
+    return m & np.isin(label, mine[mine > 0])
+
+
 class Before:
     """认物体的那张照片。"""
 
@@ -81,14 +90,23 @@ class Before:
 
 class After:
     def __init__(self, before: Before, view: CameraView, arm: np.ndarray) -> None:
-        self.before, self.height = before, before._height(view)
+        self.before, self.view, self.height = before, view, before._height(view)
         self.pattern = _pattern(cv2.cvtColor(view.rgb_bgr, cv2.COLOR_BGR2GRAY))
         self.rise = self.height - before.height
-        # 和手臂连着的、一下子近了很多的地方，也是手臂（线缆、边缘的拖影）
-        near = (self.rise > 0.05) & ~arm
-        n, label = cv2.connectedComponents((near | arm).astype(np.uint8))
-        mine = np.unique(label[arm])
-        self.hidden = _grow(arm | (near & np.isin(label, mine[mine > 0])), 4) | before.hidden
+        # 和手臂连着的、一下子近了很多的地方，也是手臂（边缘的拖影、线缆）。手臂旁边的深度会缺一块，线缆常常隔着这一块
+        near, high = (self.rise > 0.05) & ~arm, (self.rise > 0.02) & ~arm
+        lost = np.isnan(self.height) & np.isfinite(before.height) & ~arm
+        thin = high & (cv2.morphologyEx(high.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CABLE_PX, CABLE_PX))) == 0)
+        self.hidden = _grow(arm | _joined_to(arm, near, near) | _joined_to(arm, thin, thin | lost), 4) | before.hidden
+
+    def still_at(self, mask: np.ndarray, others: np.ndarray) -> bool:
+        """只看图案和颜色，mask 里原来的东西是不是还在（薄得看高度分不清，或者那里没有深度时用）。"""
+        look = self.look(mask, others)
+        if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4:
+            return True
+        core = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        at = core & ~self.hidden if (core & ~self.hidden).any() else mask
+        return float(np.linalg.norm(np.median(self.view.rgb_bgr[at], axis=0) - np.median(self.before.view.rgb_bgr[at], axis=0))) < SAME_COLOR
 
     def look(self, mask: np.ndarray, others: np.ndarray) -> Moved:
         """before 里占着 mask 这些像素的物体，现在怎么样了。others: 别的物体（包括刚拿走的）占的像素，不拿来比。"""

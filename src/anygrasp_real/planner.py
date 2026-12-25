@@ -34,7 +34,8 @@ NEAR_TARGET_M = 0.006        # 移动到物体上方时，离物体本身最少�
 CORNERS_RAD = (CORNER_RAD, 0.2, 0.1, 0.05)       # 拐角从大到小试，哪个不碰东西用哪个
 PACE = (1.65, 3.75)          # 比较哪条路快时用的速度、加速度
 LEVEL_DEG = 20.0            # 搬运途中，重力方向在手里最好别转过这么多度：再多物体容易在手指间转动、滑脱
-CLEAR = 0.02                 # 手臂挡住的木板不到这么多，就算不挡相机了
+CLEAR = 0.02                 # 手臂挡住的不到这么多，就算不挡相机了
+OWN_M = 0.012                # 计划定好以后才看见的点，离物体这么近的，算它自己的
 
 
 @dataclasses.dataclass
@@ -83,8 +84,7 @@ class PlannedPickAndPlace:
     carry_corners: list[float]          # 第一个是抬起的终点那个拐角
     inside_basket: float                # 松手时物体有多少比例在篮口范围内
     basket: tuple[np.ndarray, float, float]     # 照片里量到的篮口：中心 xy、半径、篮沿多高（left_base）
-    clear_at: float                     # 搬运走到几成（0~1）以后，手臂不再挡着相机看木板
-    hides: float                        # 停在篮子上方时，手臂挡住木板的比例
+    hides: float                        # 停在篮子上方时，手臂挡住了木板上那些东西（连同刚拿走的这个原来的地方）的多大一部分
     home_corner: float = 0.0            # 从松手的地方直接回拍照位时，在篮子上方那个拐角磨多圆
     surroundings: np.ndarray | None = None      # 周围的东西和物体本身（left_base），中途要退回去时现找路用
 
@@ -413,7 +413,7 @@ class PickToBasketPlanner:
 
         keep, near = np.array(keep), np.array(spare)
         first = np.argsort(np.where(near >= ROOMY_M, 0.0, 1.0) + cost[keep], kind="stable")[:120]
-        # 停在篮子上方时最好不挡相机：这样不用让开就能拍下一张
+        # 停在篮子上方时最好别挡住剩下的东西：松手时看一眼就能接着抓，要重新认也不用转开
         hides = np.zeros(len(hi))
         hides[keep[first]] = sight.hidden(hi[keep[first]], open_m)
         cost = cost + 1.5 * np.maximum(0.0, hides - CLEAR)
@@ -482,6 +482,22 @@ class PickToBasketPlanner:
                 return found_way
         stats["basket_way"] += 1
         return None
+
+    def still_free(self, plan: PlannedPickAndPlace, points: np.ndarray) -> bool:
+        """计划定好以后又看见了这些点（left_base）：照着走一遍，会不会碰到它们。"""
+        if not len(points):
+            return True
+        cloud, held, T = Cloud(points), plan.obj.points_left, plan.T_left_link6_grasp
+        for path, width in ((plan.approach_path, plan.open_width_m), (plan.lift_path, float(plan.candidate.width_m))):
+            if not self.checker.check_states(np.array(path), width, cloud=cloud, tight=True)[0].all():
+                return False
+        go, carry = rounded(plan.go, plan.go_corners)[::4], rounded([plan.lift_path[-1], *plan.carry], [0.0] * (len(plan.carry) - 1))[::4]
+        if self.checker.quick_batch(go, plan.open_width_m, cloud).min() < 0.0 or self.checker.quick_batch(carry, float(plan.candidate.width_m), cloud).min() < 0.0:
+            return False
+        apart = points[cKDTree(held).query(points, distance_upper_bound=OWN_M)[0] > OWN_M]          # 离它很近的，多半是它自己露出来的另一块
+        body = (_thin(held, 0.010, 200) - T[:3, 3]) @ T[:3, :3]
+        way = np.concatenate([np.array(plan.lift_path), carry])
+        return not len(apart) or bool(self.checker.quick_batch(way, float(plan.candidate.width_m), Cloud(apart), carried=body).min() >= 0.0)
 
     # ------------------------------------------------------------------ 从任意位置回去
     def way_home(self, q: np.ndarray, opening: float, q_home: np.ndarray, obstacles: np.ndarray) -> list[np.ndarray] | None:
@@ -596,7 +612,7 @@ class PickToBasketPlanner:
         up = self.cfg.T_left_board[:3, 2]
         hull = _thin(body, 0.010, 260)
         vias = self._transit_poses(obj, start[-1])
-        sight = BoardSight(self.cfg, self.checker, scene.views_board["cam_high"])
+        sight = BoardSight(self.cfg, self.checker, scene.views_board["cam_high"], [o.mask_high for o in scene.objects])
 
         def order(i: int) -> float:
             c = candidates[i]
@@ -644,25 +660,13 @@ class PickToBasketPlanner:
                 stats["basket_fail"] += 1
                 continue
             worst = min(gap_a, gap_l, route[2], drop["gap"])
-            plan = PlannedPickAndPlace(
+            return PlannedPickAndPlace(
                 obj=obj, candidate=cand, candidate_index=i, flip_sign=flip, T_left_link6_grasp=T, open_width_m=opening, drop_xyz_m=drop["xyz"],
                 ik_pos_err_mm=pe * 1000.0, ik_rot_err_deg=float(np.degrees(re)), min_obs_clearance_mm=worst * 1000.0 if worst < 900 else 999.0,
                 go=route[0], go_corners=route[1], approach_path=[*reversed(back[:-1]), q_grasp], lift_path=lift, carry=drop["carry"], carry_corners=drop["corners"],
-                inside_basket=drop["inside"], basket=(scene.basket.center_xy_m, scene.basket.radius_m, scene.basket.rim_z_m), clear_at=1.0, hides=drop["hides"], home_corner=drop["home_corner"],
-            )
-            plan.clear_at = self._clear_at(plan, sight, carried)
-            return plan, dict(stats)
+                inside_basket=drop["inside"], basket=(scene.basket.center_xy_m, scene.basket.radius_m, scene.basket.rim_z_m), hides=drop["hides"], home_corner=drop["home_corner"],
+            ), dict(stats)
         return None, dict(stats)
-
-    @staticmethod
-    def _clear_at(plan: PlannedPickAndPlace, sight: BoardSight, carried: np.ndarray) -> float:
-        """搬运途中，从哪里（0~1）开始手臂和手里的东西都不再挡着相机看木板。一直挡着的话，取挡得最少的那一段的开头。"""
-        path = rounded(plan.way_to_basket, plan.way_corners)[::4]
-        hidden = sight.hidden(path, float(plan.candidate.width_m), carried)
-        after = np.maximum.accumulate(hidden[::-1])[::-1]              # 从这里往后，最多会挡多少
-        k = int(np.argmax(after <= max(CLEAR, after[-1] + 0.01)))
-        s = np.r_[0.0, np.cumsum(np.abs(np.diff(path, axis=0)).max(1))]
-        return float(s[k] / max(s[-1], 1e-9))
 
 
 def explain_failure(stats: dict[str, int]) -> str:

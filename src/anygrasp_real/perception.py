@@ -264,20 +264,23 @@ def _robot_mask(view: CameraView, arm_cloud: np.ndarray, near_arm_uv: np.ndarray
 
 
 class BoardSight:
-    """手臂在某个姿态时，会挡住 cam_high 看木板的多大一部分。按画面的四分之一大小粗算，一次能算很多个姿态。"""
+    """手臂在某个姿态时，会挡住 cam_high 要看的地方的多大一部分。按画面的四分之一大小粗算，一次能算很多个姿态。"""
 
     SHRINK = 4
 
-    def __init__(self, cfg: BenchConfig, checker: CollisionChecker, view: CameraView) -> None:
-        """view 的相机位姿要在木板坐标系里。"""
+    def __init__(self, cfg: BenchConfig, checker: CollisionChecker, view: CameraView, things: list[np.ndarray] | None = None) -> None:
+        """view 的相机位姿要在木板坐标系里。things: 要看的是这些物体（各是画面里的轮廓），不给就是整块木板。"""
         k = self.SHRINK
         self.cfg, self.checker = cfg, checker
         self.view = dataclasses.replace(view, fx=view.fx / k, fy=view.fy / k, cx=view.cx / k, cy=view.cy / k)
         self.size = (view.depth_m.shape[0] // k, view.depth_m.shape[1] // k)
         self.board = polygon_mask(self.size, roi_polygon(self.view, cfg, 0.0), roi_polygon(self.view, cfg, 0.06))
+        if things:
+            on = cv2.dilate(np.logical_or.reduce(things).astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8))[k // 2 :: k, k // 2 :: k] > 0
+            self.board = on if on.any() else self.board
 
     def hidden(self, q: np.ndarray, opening_m: float, carried: np.ndarray | None = None) -> np.ndarray:
-        """关节构型 (N, 6) → 被挡住的木板比例 (N,)。carried: 夹着的物体在 link6 坐标系里的点。"""
+        """关节构型 (N, 6) → 被挡住的比例 (N,)。carried: 夹着的物体在 link6 坐标系里的点。"""
         H, W = self.size
         pts = apply(self.cfg.T_board_left, self.checker.arm_batch(q, opening_m, carried))
         uv = np.round(self.view.project(pts.reshape(-1, 3))).astype(np.int64).reshape(*pts.shape[:2], 2)
