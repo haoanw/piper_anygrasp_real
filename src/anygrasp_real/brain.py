@@ -16,9 +16,10 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from .board import Place, find_board
 from .cameras import CameraView
 from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
-from .collision import CollisionChecker
+from .collision import CollisionChecker, close_to
 from .config import BenchConfig, apply
 from .grasp import Proposals, propose_grasps
 from .kinematics import PiperKinematics
@@ -86,6 +87,7 @@ class Stage:
     hidden: float = 0.0                # 拍照时手臂挡住了木板的多少（0 到 1）：挡着的地方有没有东西，不知道
     seen_from: np.ndarray | None = None      # 拍照时手臂的关节角
     missing: list[int] = dataclasses.field(default_factory=list)   # 没抓走，却不在木板上了的
+    board: tuple[float, float, float] = (0.0, 0.0, 0.0)            # 木板比标定时挪了多少：dx、dy（米）、转角（弧度）
 
     def renumber(self, ids: list[int]) -> list[int]:
         """手臂挡着时被看成好几块的，换成现在的编号，顺序不变。"""
@@ -189,7 +191,8 @@ def _outline(mask: np.ndarray) -> tuple[list[list[int]], list[int]]:
 
 class Brain:
     def __init__(self, cfg: BenchConfig) -> None:
-        self.cfg = cfg
+        self.cfg = cfg = dataclasses.replace(cfg)    # 自己留一份：木板挪了地方，改的是这份
+        self.place = Place()                         # 木板比标定时挪了多少
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
@@ -223,11 +226,22 @@ class Brain:
         tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
         t0, self.pretend = time.monotonic(), False
+        self._find_board(views["cam_high"], q, opening_m)
         scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
         return self._stage(q, t0, *self._who_is_who([*scene.objects, *scene.skipped], tried, idle), prompt)
+
+    def _find_board(self, view: CameraView, q: np.ndarray, opening_m: float) -> None:
+        """木板在桌上可以挪动，先看它现在在哪。差得不多就还按原来的，免得来回抖；看不清也按原来的。"""
+        T = np.linalg.inv(self.cfg.T_left_nominal)
+        pts, _ = dataclasses.replace(view, T_left_cam=T @ view.T_left_cam).unproject(z_min=0.14, z_max=1.50, in_left_base=True)
+        pts = pts[np.abs(pts[:, 2]) < 0.06][::2]
+        seen = find_board(pts[~close_to(apply(T, self.checker.all_arm_cloud(q, opening_m)), pts, 0.04)], self.cfg)
+        if seen is not None and not seen.near(self.place):
+            self.place = Place() if seen.near(Place()) else seen
+            self.cfg.place_board(self.place.dx, self.place.dy, self.place.turn)
 
     def imagine(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, boxes: list[tuple[float, ...]]) -> Stage:
         """空跑用：要抓的换成假想的盒子（木板坐标 x、y、朝向、长、宽、高），避障还是按真的点云。黑着灯也行。"""
@@ -260,7 +274,7 @@ class Brain:
         }
         board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
         hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
-        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing)
+        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing, (self.place.dx, self.place.dy, self.place.turn))
 
     def _basket_outline(self, scene: ScenePerception) -> list[list[int]] | None:
         """竹篮连提手在俯视画面里的轮廓，网页上照它把竹篮抠出来。"""

@@ -26,7 +26,7 @@ from .mind import Later
 from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
-from .robot_left import HZ, STOPPED, OperatorStopped, RobotError, pace
+from .robot_left import HZ, LOADED, STOPPED, OperatorStopped, RobotError, pace
 from .segment import SensingError, check_light
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
@@ -150,7 +150,8 @@ class PickPipeline:
         save_photos: bool = True,
     ) -> None:
         """snap(几帧): 从现在起拍一张，返回以后才有的照片。mind: 见 mind.py。stopped: 要不要立刻停；enough: 要不要抓完手上这个就停。"""
-        self.cfg = cfg
+        self.cfg = cfg = dataclasses.replace(cfg)        # 自己留一份：木板挪了地方，改的是这份
+        self.board = (0.0, 0.0, 0.0)                     # 木板比标定时挪了多少，每认一次更新
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
@@ -203,6 +204,10 @@ class PickPipeline:
                     raise
                 self.log(f"这张照片不可靠，重拍一次：{exc}")
                 self._wait_a_bit(arm, 0.5)
+        if stage.board != self.board:
+            self.board = stage.board
+            self.cfg.place_board(*stage.board)
+            self.log(f"木板比标定时挪了 {np.hypot(*stage.board[:2]) * 100:.0f} 厘米、转了 {abs(np.degrees(stage.board[2])):.0f}°，按现在的位置找东西。" if any(stage.board) else "木板回到标定时的位置了。")
         there = [o for o in stage.objects if o["state"] == "free"]
         self.log(f"识别完成（{stage.info['seconds']:.1f}s），木板上：{'、'.join(o['name'] for o in there) or '没有可抓的物体'}。")
         for o in stage.objects:
@@ -454,7 +459,7 @@ class PickPipeline:
         gone = lambda: not arm.still_holding() or arm.read()[1] < min(EMPTY_M, touched - 0.003)        # noqa: E731
         while True:
             begin = len(arm.trace)
-            arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮")
+            arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮", weight=LOADED)
             if not early:
                 break
             if gone():

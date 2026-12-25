@@ -11,6 +11,7 @@ import numpy as np
 
 STEP_RAD = 0.01            # 路径上每隔多远取一个点
 CORNER_RAD = 0.35          # 拐角最多提前这么多开始转弯
+FEWEST = 8                 # 一段路至少分成这么多小段
 SMOOTH_S = 0.12            # 速度曲线再平滑这么久，加减速不突然
 
 
@@ -58,7 +59,7 @@ class Motion:
     """一条算好时间的运动。at(t) 是 t 秒时该在的关节角。"""
 
     path: np.ndarray           # (N, 6)
-    s: np.ndarray              # 每个点走过的距离（变化最大的关节，rad）
+    s: np.ndarray              # 每个点走过的距离（变化最大的关节乘上它的 weight，rad）
     t: np.ndarray              # 每个点的时刻（平滑之前）
     smooth_s: float
 
@@ -80,21 +81,25 @@ class Motion:
         return float(self.t[k]) + 0.5 * self.smooth_s
 
 
-def timed(path: np.ndarray, speed: float | np.ndarray, accel: float, smooth_s: float = SMOOTH_S) -> Motion:
-    """按最快的走法给路径排时间：每个关节不超过 speed（rad/s）和 accel（rad/s²），两头静止。speed 可以给每个点单独指定。"""
-    path = np.asarray(path, dtype=np.float64)
+def timed(path: np.ndarray, speed: float | np.ndarray, accel: float, smooth_s: float = SMOOTH_S, weight: np.ndarray | float = 1.0) -> Motion:
+    """按最快的走法给路径排时间：每个关节不超过 speed（rad/s）和 accel（rad/s²），两头静止。speed 可以给每个点单独指定。
+
+    weight: 每个关节再慢几倍，比如 1.5 就是速度、加速度都只用三分之二。
+    """
+    path, w = np.asarray(path, dtype=np.float64), np.broadcast_to(np.asarray(weight, dtype=np.float64), np.shape(path)[1])
     limit = np.broadcast_to(np.asarray(speed, dtype=np.float64), len(path))
-    ds = np.abs(np.diff(path, axis=0)).max(1) if len(path) > 1 else np.zeros(0)
-    if len(ds) and ds.max() > 2.5 * STEP_RAD:          # 相邻两点隔得太远：中间补上点，不然没法加速
-        at = np.concatenate([*(i + np.arange(n) / n for i, n in enumerate(np.maximum(1, np.ceil(ds / STEP_RAD)).astype(int))), [len(ds)]])
+    ds = np.abs(np.diff(path, axis=0) * w).max(1) if len(path) > 1 else np.zeros(0)
+    if len(ds) and (ds.max() > 2.5 * STEP_RAD or len(ds) < FEWEST):          # 隔得太远，或者点太少：中间补上点。两头速度都是 0，中间没有点就永远走不完
+        n = np.maximum(int(np.ceil(FEWEST / len(ds))), np.ceil(ds / STEP_RAD)).astype(int)
+        at = np.concatenate([*(i + np.arange(k) / k for i, k in enumerate(n)), [len(ds)]])
         path, limit = np.stack([np.interp(at, np.arange(len(path)), p) for p in path.T], axis=1), np.interp(at, np.arange(len(path)), limit)
-        ds = np.abs(np.diff(path, axis=0)).max(1)
+        ds = np.abs(np.diff(path, axis=0) * w).max(1)
     keep = np.r_[True, ds > 1e-9]
     path, ds, limit = path[keep], ds[ds > 1e-9], limit[keep].copy()
     if not len(ds):
         return Motion(path, np.zeros(1), np.zeros(1), 0.0)
     s = np.r_[0.0, np.cumsum(ds)]
-    way = np.diff(path, axis=0) / ds[:, None]
+    way = np.diff(path, axis=0) * w / ds[:, None]
     bend = np.abs(np.diff(way, axis=0)).max(1) / (0.5 * (ds[1:] + ds[:-1]))        # 每走 1 rad，方向变多少
     limit[1:-1] = np.minimum(limit[1:-1], np.sqrt(accel / np.maximum(bend, 1e-6)))
     v = limit.copy()

@@ -12,7 +12,7 @@ import numpy as np
 from . import THIRD_PARTY_DIR
 from .cameras import CameraView
 from .collision import Cloud, one_per_cell
-from .config import BenchConfig, apply
+from .config import RIM_M, BenchConfig, apply
 from .kinematics import TCP_Z_M, TIP_Z_M, PiperKinematics
 from .perception import DetectedObject, ScenePerception
 from .sampler import MAX_WIDTH_M, Around, GraspSampler, ObjectSolid, worth
@@ -77,7 +77,6 @@ def _narrowest_m(solid: ObjectSolid) -> float:
     return float((proj.max(0) - proj.min(0)).min() + solid.cell)
 
 
-RIM_M = 0.017           # 木板每边比抓取范围多出这么多，再往外就掉下去了（真实照片上量的）
 
 
 def solid_of(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ObjectSolid:

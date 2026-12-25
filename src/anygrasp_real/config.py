@@ -14,6 +14,7 @@ from . import CONFIG_DIR
 from .lens import Lens
 
 
+RIM_M = 0.017              # 木板每边比抓取范围多出这么多，再往外就掉下去了（真实照片上量的）
 EDGE_RAD = 0.014            # 目标离固件的限位至少留这么多（0.8°）
 SAG_RAD = 0.10              # 断电以后，关节会被自重压到限位外面：最多这么多（5.7°，实测 1.8°），再多就是读数不对
 
@@ -121,8 +122,8 @@ class BenchConfig:
         return Lens.from_json(self.cameras[name].get("lens"))
 
     @functools.cached_property
-    def T_left_board(self) -> np.ndarray:
-        """木板坐标系 → left_base。木板坐标系：z=0 就是木板上表面，x/y 和 left_base 基本同向，原点附近数值也一致。
+    def T_left_nominal(self) -> np.ndarray:
+        """标定时的木板坐标系 → left_base。木板坐标系：z=0 就是木板上表面，x/y 和 left_base 基本同向，原点附近数值也一致。
 
         手臂底座相对木板有一点倾斜，所以在 left_base 里板面不是水平的；找物体、算抓取都在木板坐标系里做，最后再换回来。
         """
@@ -139,8 +140,23 @@ class BenchConfig:
         return T
 
     @functools.cached_property
+    def T_left_board(self) -> np.ndarray:
+        """木板坐标系 → left_base。木板挪过的话（见 place_board），坐标系跟着木板走，抓取范围的数字不变。"""
+        return self.T_left_nominal
+
+    @functools.cached_property
     def T_board_left(self) -> np.ndarray:
         return np.linalg.inv(self.T_left_board)
+
+    def place_board(self, dx: float, dy: float, turn: float) -> None:
+        """木板在桌上挪了：比标定时挪了 dx、dy 米，绕中心转了 turn 弧度。之后所有用这份配置的地方都按新位置算。"""
+        middle = np.array([np.mean(self.board["x_range_m"]), np.mean(self.board["y_range_m"])])
+        c, s = np.cos(turn), np.sin(turn)
+        move = np.eye(4)
+        move[:2, :2] = [[c, -s], [s, c]]
+        move[:2, 3] = middle + [dx, dy] - move[:2, :2] @ middle
+        self.__dict__["T_left_board"] = self.T_left_nominal @ move
+        self.__dict__["T_board_left"] = np.linalg.inv(self.T_left_board)
 
     def height_above_board(self, pts_left: np.ndarray) -> np.ndarray:
         """left_base 里的点离木板上表面（及其延伸平面）的高度，米。"""
