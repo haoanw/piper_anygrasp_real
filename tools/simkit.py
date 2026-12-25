@@ -568,6 +568,8 @@ def _skin(parts: list[trimesh.Trimesh], seed: int | None, look: int = 0) -> tupl
 
 def _shadow(pts: np.ndarray, tops: np.ndarray, sun: np.ndarray, spread: float, rng: np.random.Generator, cell: float = 0.004) -> np.ndarray:
     """这些点有多暗 (N,) 0~1：旁边高的东西挡住了多少光。tops: 所有物体表面的点；sun: 光从哪边来（单位向量）。"""
+    if not len(pts):                    # 只剩手里夹着的那个，它又在竹篮上方：照片里没有它的影子
+        return np.zeros(0, np.float32)
     lo = np.minimum(pts[:, :2].min(0), tops[:, :2].min(0)) - 0.01
     shape = np.ceil((np.maximum(pts[:, :2].max(0), tops[:, :2].max(0)) + 0.01 - lo) / cell).astype(int) + 1
     H = np.zeros(shape, np.float32)
