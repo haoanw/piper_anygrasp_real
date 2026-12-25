@@ -22,9 +22,9 @@ from .pipeline import FULL_FRAMES, PickPipeline
 from .robot_left import RobotError, pace
 
 FILE = RUNS_DIR / "touch.json"
-SPOTS = [(0.23, -0.05), (0.23, 0.06), (0.32, 0.005), (0.32, -0.06), (0.32, 0.07), (0.275, 0.0)]        # 木板坐标，挑空着的点
 ENOUGH = 3                  # 点到这么多个地方就够了
 BARE_M = 0.055              # 周围这么远以内没有东西，才往下点
+EDGE_M, EVERY_M = 0.04, 0.045            # 离板边这么远以内不点；隔这么远试一个点
 ABOVE_M, BELOW_M = 0.05, 0.025           # 从离板面这么高开始，最多到算出来的板面以下这么深
 DOWN_MPS = 0.015            # 往下点的速度
 FELT_RAD = 0.005            # 哪个关节跟不上指令差了这么多（0.3°），就是碰到了
@@ -50,7 +50,7 @@ class Level:
 
 class Touch(PickPipeline):
     def level(self) -> Level:
-        """转到拍照位 → 挑空着的地方轻点几下 → 回拍照位。结果存进 runs/touch.json。"""
+        """转到拍照位 → 认出木板在哪 → 挑空着的地方轻点几下 → 回拍照位。结果存进 runs/touch.json。"""
         self.speed, self.accel = pace(30)
         self.share, self.lift_m = 0.3, 0.0
         q, _ = self.read_pose()
@@ -59,17 +59,15 @@ class Touch(PickPipeline):
             raise RobotError("左臂不在原位。先点「左臂回原位」")
         with self.open_arm(30) as arm:
             self._to_look(arm)
+            self.see(arm)                        # 木板可能挪过：先认准它在哪，点的位置跟着它走
             q, w = arm.read()
             cloud = surroundings(self.cfg, self.checker, self._wait(self.snap(FULL_FRAMES), arm), q, w)
             arm.fingers(0.0)
             arm.rest(0.9)
             found: list[tuple[float, float, float]] = []
-            for x, y in SPOTS:
+            for x, y, down in self._spots(cloud):
                 if len(found) == ENOUGH:
                     break
-                at = apply(self.cfg.T_board_left, cloud)
-                if (np.linalg.norm(at[:, :2] - [x, y], axis=1) < BARE_M).sum() > 3 or (down := self._way_down(x, y, Cloud(cloud))) is None:
-                    continue
                 arm.move(np.array([arm.target(), down[0]]), self.speed, self.accel, label="移到空着的地方上方")
                 arm.settle()
                 felt = arm.glide(down, self._slowly(down, DOWN_MPS), self.accel, tol_rad=FELT_RAD)
@@ -92,7 +90,20 @@ class Touch(PickPipeline):
         out = Level(lift, found, time.strftime("%Y-%m-%d %H:%M:%S"))
         FILE.parent.mkdir(parents=True, exist_ok=True)
         FILE.write_text(json.dumps(dataclasses.asdict(out), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        self.log(f"量好了：指尖实际比算出来的高 {lift * 1000:.1f}mm（{'、'.join(f'{v * 1000:.1f}' for v in lifts)}），以后往下多伸这么多。")
+        up, far = lift >= 0, "、".join(f"{abs(v) * 1000:.1f}" for v in lifts)
+        self.log(f"量好了：指尖实际比算出来的{'高' if up else '低'} {abs(lift) * 1000:.1f}mm（{len(lifts)} 次：{far}），以后往下{'多' if up else '少'}伸这么多。")
+        return out
+
+    def _spots(self, cloud: np.ndarray) -> list[tuple[float, float, np.ndarray]]:
+        """木板上空着、够得着的点（木板坐标 x、y，直着下去的路）。排在前面的几个彼此离得最远。"""
+        (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
+        at, near = apply(self.cfg.T_board_left, cloud)[:, :2], Cloud(cloud)
+        grid = [(float(x), float(y)) for x in np.arange(x0 + EDGE_M, x1 - EDGE_M + 1e-6, EVERY_M) for y in np.arange(y0 + EDGE_M, y1 - EDGE_M + 1e-6, EVERY_M)]
+        rest = [(x, y, way) for x, y in grid if (np.linalg.norm(at - [x, y], axis=1) < BARE_M).sum() <= 3 and (way := self._way_down(x, y, near)) is not None]
+        out: list[tuple[float, float, np.ndarray]] = []
+        while rest:
+            others = [o[:2] for o in out] or [tuple(np.mean([r[:2] for r in rest], axis=0))]
+            out.append(rest.pop(int(np.argmax([min(np.hypot(r[0] - a, r[1] - b) for a, b in others) for r in rest]))))
         return out
 
     def _way_down(self, x: float, y: float, cloud: Cloud) -> np.ndarray | None:

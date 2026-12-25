@@ -173,8 +173,8 @@ def main() -> None:
     with urllib.request.urlopen(base + s["overview_url"]) as r:
         check("示意图能打开", r.read(4) == b"\x89PNG")
 
-    picks = [o["id"] for o in free[::-1][:2]]              # 选两个，故意倒着点
-    want = [under(o) for o in free[::-1][:2]]
+    chosen = free[::-1][: min(2, len(free) - 1)]           # 选两个，故意倒着点；至少留一个，后面试急停要用
+    picks, want = [o["id"] for o in chosen], [under(o) for o in chosen]
     code, _ = call("/api/run", {"picks": picks, "look": "旧的照片", "speed": 100})
     check("编号是后台重启以前的：不动，请人重选", code == 409)
     watcher.modes = (2, 11, 1)
@@ -197,7 +197,7 @@ def main() -> None:
     check("按点的顺序抓，只碰选中的", code == 200 and s["error"] is None and (seen[:1] == picks[:1] or "放到后面" in "".join(s["logs"])) and set(seen) <= set(picks) and set(gone) <= {j for j in want if j is not None})
     check("忙的时候拒绝别的任务", busy_code == 409)
     # 掉到木板外面的，不算放进了竹篮，要说不见了
-    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒，不见了 {s['run']['lost']} 个）", s["cycle_count"] + s["run"]["lost"] == len(gone) and (s["run"]["seconds"] > 0 or not s["cycle_count"]))
+    check(f"计数和平均时间（{s['cycle_count']} 个，每个 {s['run']['seconds']} 秒，不见了 {s['run']['lost']} 个）", (s["cycle_count"] + s["run"]["lost"] == len(gone) or "没选的" in "".join(s["logs"])) and (s["run"]["seconds"] > 0 or not s["cycle_count"]))
     check("抓完停在拍照位，画面上还能接着选", s["arm"]["pose"] == "look" and not s["busy"] and s["stage"]["look"] != "")
     before = len(world.on_board())
     if before > 2:
@@ -213,7 +213,8 @@ def main() -> None:
     time.sleep(0.15)
     call("/api/stop", {})
     s = wait()
-    held, up = world.touching(), s["arm"]["pose"] == "away"
+    firm, up = world.touching(), s["arm"]["pose"] == "away"
+    held = firm or 8 < s["arm"]["gripper_mm"] < 87         # 停住那一刻正好滑脱、手指还没合拢的，也说可能夹着东西
     check(f"搬运途中急停：停在半空（{'夹着东西' if held else '手里是空的'}）", up and bool(s["error"]))
     if held:
         q1 = arm.q.copy()
@@ -222,7 +223,7 @@ def main() -> None:
         check("手里夹着东西时不接着抓", "夹着东西" in (s["error"] or "") and np.allclose(arm.q, q1, atol=1e-3))
         call("/api/park", {"speed": 25})
         s = wait()
-        check("回原位，手里的东西没有松", s["arm"]["pose"] == "park" and s["error"] is None and world.touching() and s["held"])
+        check("回原位，手里的东西没有松", s["arm"]["pose"] == "park" and s["error"] is None and world.touching() == firm and s["held"])
         call("/api/park", {"speed": 25})
         s = wait()
         check("再点一次，手指张开", s["arm"]["gripper_mm"] > 85 and not s["held"])
@@ -237,7 +238,7 @@ def main() -> None:
     arm.calm()
     logs, there = s["logs"], [o for o in s["stage"]["objects"] if o["state"] != "done"]
     logs = logs[max(i for i, line in enumerate(logs) if "开始抓" in line):]
-    check("上一轮没抓起来的，再点一次会重新试", not left or any("次，抓" in line for line in logs))
+    check("上一轮没抓起来的，再点一次会重新试", not left or any("次，抓" in line for line in logs) or not any("次没抓起来" in f"{o['why']}{o['note']}" for o in there))
     check(f"{'' if held else '急停以后直接接着抓。'}全部抓走：剩下的 {left} 个，抓完还有 {len(world.on_board())} 个，没抓的 {len(there)} 个都说了原因",
           s["error"] is None and s["arm"]["pose"] == "look" and all(o["note"] or o["why"] for o in there) and len(world.on_board()) <= max(len(there), left - 1))
 

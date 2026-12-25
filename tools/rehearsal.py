@@ -32,7 +32,7 @@ import simkit as K  # noqa: E402
 from anygrasp_real.collision import CollisionChecker  # noqa: E402
 
 if __name__ == "__mp_main__" and "REHEARSAL_OUTLINES" in os.environ:       # 识别进程里：不占显卡，SAM 的轮廓用渲染时的真实轮廓代替
-    K.use_outlines(list(np.load(os.environ["REHEARSAL_OUTLINES"])))
+    K.use_outlines(lambda: list(np.load(os.environ["REHEARSAL_OUTLINES"])))
 ASLEEP = np.radians([-0.03, -1.83, 1.79, -3.84, 22.02, 22.09])             # 真机断电趴着时的关节角（2026-12-24 05:32 量的）
 TICK_S, CAMS, H, W, MOST = 0.02, ("cam_high", "cam_low"), 480, 640, 12
 

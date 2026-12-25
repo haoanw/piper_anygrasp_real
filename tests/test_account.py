@@ -25,7 +25,7 @@ def stage(*ids: int, fate: str = "", back=(), missing=(), also=None, part_of=Non
     return Stage(1, objects, {"seconds": 0.0}, fate, list(back), 0.0, None, list(missing))
 
 
-def run(steps: list, stages: list[Stage], picks: list[int] | None = None, hides: float = 1.0, turns: list | None = None):
+def run(steps: list, stages: list[Stage], picks: list[int] | None = None, hides: float = 1.0, turns: list | None = None, only_one: bool = False):
     """steps: 依次抓 (编号, 经过, 一起抓的另外几个)；None 是没有能抓的了、但有试够了先跳过的。stages: 依次认出来的木板。
 
     hides: 停在竹篮上方时手臂挡住木板的多少。turns: 记下每次认之前转没转开。
@@ -53,7 +53,7 @@ def run(steps: list, stages: list[Stage], picks: list[int] | None = None, hides:
     pipe._unchanged = lambda *a: False
     pipe.publish = lambda **k: numbers.update(k)
     clock = iter(np.arange(1000.0))
-    res = pipe._run(SimpleNamespace(now=lambda: next(clock), target=lambda: np.zeros(6)), picks, "", False, 20, False, None)
+    res = pipe._run(SimpleNamespace(now=lambda: next(clock), target=lambda: np.zeros(6)), picks, "", False, 20, only_one, None)
     assert numbers["placed"] == res.placed and numbers["lost"] == res.lost and not steps and not stages
     return res.placed, res.lost, [*said, res.message]
 
@@ -86,7 +86,12 @@ def test_neighbours_that_went_along():
     assert (placed, lost, said[-1]) == (2, 0, "选的都抓完了")
     placed, lost, said = run([(1, HELD, ())], [stage(1, 2), stage(missing=[2])], [1, 2])                      # 没打算抓的那个也不见了
     assert (placed, lost) == (1, 1) and any("没抓就不见了" in m for m in said)
-    assert run([(1, HELD, ())], [stage(1, 2), stage(missing=[2])], [1])[:2] == (1, 0)                         # 没选它，不算在这一轮里
+    placed, lost, said = run([(1, HELD, ())], [stage(1, 2), stage(missing=[2])], [1])                         # 没选它，可是碰掉了：也得说
+    assert (placed, lost, said[-1]) == (1, 0, "选的都抓完了") and sum("没选的 1 个也不见了" in m for m in said) == 1
+    slipped = [(1, SLIPPED, ()), (1, HELD, ())], [stage(1, 2), stage(1, fate="left", missing=[2]), stage(missing=[2])]
+    assert run(*slipped, only_one=True)[:2] == (1, 1)                                                         # 只抓一个时，旁边的不见了不算抓完
+    placed, lost, said = run([(1, SLIPPED, ())], [stage(1, 2), stage(2, fate="gone", missing=[1])], only_one=True)
+    assert (placed, lost) == (0, 1) and "也没确认放进竹篮" in said[-1]
 
 
 def test_numbers_that_changed_are_followed():

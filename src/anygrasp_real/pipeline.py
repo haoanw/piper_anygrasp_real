@@ -642,7 +642,9 @@ class PickPipeline:
             self.log(f"选的东西里有 {len(missing)} 个已经不在木板上了。")
             wanted = [i for i in wanted if i not in missing]
         self.publish(picks=wanted, goal=len(wanted) if wanted is not None else sum(o["state"] == "free" for o in stage.objects), placed=0, lost=0)
-        here = set(wanted) if wanted is not None else {o["id"] for o in stage.objects if o["state"] == "free"}       # 这一轮要抓的：没抓走就不见了，得说出来
+        free = {o["id"] for o in stage.objects if o["state"] == "free"}
+        here = set(wanted) if wanted is not None else free       # 这一轮要抓的：没抓走就不见了，得说出来
+        aside = free - here                  # 没选的：不算在这一轮里，可是不见了也得说
         others: list[int] = []               # 挨在一起、这次一起抓的另外几个
         along: set[int] = set()              # 其中抓成了的
         told: set[int] = set()               # 已经说过不见了的
@@ -660,8 +662,8 @@ class PickPipeline:
 
         def account(stage: Stage, tried: tuple[int, bool | None] | None, last: Got | None, plan: PlannedPickAndPlace | None) -> None:
             """重新认过以后对账：放进竹篮几个，不见了几个，还要抓哪些。"""
-            nonlocal wanted, here, told
-            here = set(stage.renumber(list(here)))
+            nonlocal wanted, here, told, aside
+            here, aside = (set(stage.renumber(list(ids))) for ids in (here, aside))
             wanted = stage.renumber(wanted) if wanted is not None else None
             if stage.back:                         # 手臂挡着没看到、只凭手指的读数算抓走了的，其实还在
                 res.placed -= len(stage.back)
@@ -680,6 +682,9 @@ class PickPipeline:
             lost = here & set(stage.missing)
             if new := lost - told - {tried[0] if tried is not None else None}:
                 self.log(f"⚠️ 有 {len(new)} 个没抓就不见了：可能和别的一起抓走了，也可能碰掉在旁边了，请看一下。")
+            if off := aside & set(stage.missing):
+                aside -= off
+                self.log(f"⚠️ 没选的 {len(off)} 个也不见了：可能本来就和它连着、一起抓走了，也可能碰掉在旁边了，请看一下。")
             told, res.lost = told | lost, len(lost)
             self.publish(picks=wanted, placed=res.placed, lost=res.lost)
             if wanted is not None:                 # 选的那个其实是挨在一起的两个，剩下的也要抓
@@ -752,7 +757,7 @@ class PickPipeline:
                 stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried)
             res.looks += 1
             account(stage, tried, last, plan)
-            if only_one and res.placed + res.lost:
+            if only_one and (res.placed or number in stage.missing):
                 res.message = "已放进竹篮" if res.placed else "物体不在木板上，也没确认放进竹篮"
                 return res
             if self.enough() or res.attempts >= max_attempts:

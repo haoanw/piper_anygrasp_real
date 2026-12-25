@@ -275,9 +275,13 @@ def jitter_masks(masks: list[np.ndarray], rng: np.random.Generator) -> list[np.n
     return out
 
 
-def use_outlines(masks: list[np.ndarray]) -> None:
-    """不跑 SAM，也不用挑：认物体时直接用这些轮廓。被手臂挡住的、不在木板上的照样会去掉。"""
-    P.sam_outlines = lambda *_, **__: [Outline(m, 1.0, 1.0, (0, 1, 0)) for m in masks if m.sum() >= 50]
+def use_outlines(masks) -> None:
+    """不跑 SAM，也不用挑：认物体时直接用这些轮廓。被手臂挡住的、不在木板上的照样会去掉。
+
+    masks: 一组轮廓；画面一直在变的话给一个函数，每次认之前现取。
+    """
+    now = masks if callable(masks) else lambda: masks
+    P.sam_outlines = lambda *_, **__: [Outline(m, 1.0, 1.0, (0, 1, 0)) for m in now() if m.sum() >= 50]
     P.split_objects = lambda view, cfg, found, height, blocked: sorted((o.mask for o in candidates(view, cfg, found, height, blocked).outlines), key=lambda m: -m.sum())
 
 

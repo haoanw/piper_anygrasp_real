@@ -56,7 +56,7 @@ def measure(high, tmp_path, monkeypatch, things=()):
     monkeypatch.setattr(touch, "surroundings", lambda *a: np.array([[0.0, 0.6, 0.3], *things], dtype=np.float64))
     pipe = touch.Touch(CFG, snap=lambda n: None, mind=SimpleNamespace(ask=None), read_pose=lambda: (CFG.left_arm.look, 0.095), new_run_dir=None, log=said.append)
     arm = Floor(pipe, high)
-    pipe.open_arm, pipe._wait = lambda speed: arm, lambda x, arm=None: x
+    pipe.open_arm, pipe._wait, pipe.see = lambda speed: arm, lambda x, arm=None: x, lambda arm: None
     return pipe, arm, said
 
 
@@ -70,17 +70,29 @@ def test_measures_the_real_height(lift, tmp_path, monkeypatch):
 
 
 def test_keeps_away_from_things_on_the_board(tmp_path, monkeypatch):
-    spot = np.array([[*touch.SPOTS[0], 0.03]])
-    block = np.repeat(touch.apply(CFG.T_left_board, spot), 20, axis=0) + np.random.default_rng(0).normal(0, 0.004, (20, 3))
-    pipe, arm, said = measure(lambda x, y: 0.005, tmp_path, monkeypatch, things=block)
-    assert touch.SPOTS[0] not in [s[:2] for s in pipe.level().spots]
+    pipe, *_ = measure(lambda x, y: 0.005, tmp_path, monkeypatch)
+    x, y, _ = pipe.level().spots[0]                                                     # 原来第一个会点的地方，放上一个东西
+    block = np.repeat(touch.apply(CFG.T_left_board, np.array([[x, y, 0.03]])), 20, axis=0) + np.random.default_rng(0).normal(0, 0.004, (20, 3))
+    pipe, *_ = measure(lambda x, y: 0.005, tmp_path, monkeypatch, things=block)
+    spots = np.array(pipe.level().spots)[:, :2]
+    assert np.linalg.norm(spots - [x, y], axis=1).min() > touch.BARE_M - 0.015
 
 
 def test_uneven_or_missing_board_is_not_used(tmp_path, monkeypatch):
-    pipe, *_ = measure(lambda x, y: 0.0 if x > 0.30 else 0.012, tmp_path, monkeypatch)
+    pipe, *_ = measure(lambda x, y: 0.0 if y > 0.0 else 0.012, tmp_path, monkeypatch)
     with pytest.raises(RobotError, match="差得太多"):
         pipe.level()
     pipe, arm, _ = measure(lambda x, y: 1.0, tmp_path, monkeypatch)                     # 一直没碰到：到最低处就停，不会一直往下
     with pytest.raises(RobotError, match="不够"):
         pipe.level()
     assert arm.lowest > 1.0 - touch.BELOW_M - 0.002 and touch.Level.load(tmp_path / "touch.json") == 0.0
+
+
+def test_spots_follow_the_board(tmp_path, monkeypatch):
+    pipe, *_ = measure(lambda x, y: 0.006, tmp_path, monkeypatch)
+    pipe.see = lambda arm: pipe.cfg.place_board(0.06, -0.02, 0.1)                       # 认出来木板挪了 6 厘米、转了一点
+    out = pipe.level()
+    (x0, x1), (y0, y1) = CFG.board["x_range_m"], CFG.board["y_range_m"]
+    assert abs(out.lift_m - 0.006) < 0.0012 and all(x0 < x < x1 and y0 < y < y1 for x, y, _ in out.spots)
+    spots = np.array(out.spots)[:, :2]
+    assert min(np.linalg.norm(a - b) for i, a in enumerate(spots) for b in spots[:i]) > 0.08       # 三个点离得够开
