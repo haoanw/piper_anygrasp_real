@@ -10,7 +10,7 @@ PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，
 AIM=0 时抓之前不看夹爪，用来比较这一步有没有用。
 MEDDLE=0.3 时有个捣乱的人：每次抓，有三成可能在手伸过去的路上，把正要抓的东西挪开 3~9 厘米、转个方向。
 CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准差）改成 5 mm，用来看成功率对标定有多敏感。
-物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，OBJECTS=flat 时用随机的薄片和细杆，ONLY="名字 名字 ..." 时只用这些。
+物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，OBJECTS=flat 时用随机的薄片和细杆，OBJECTS=desk 时个头照着真机木板上的东西来，ONLY="名字 名字 ..." 时只用这些。
 """
 
 import dataclasses
@@ -39,6 +39,8 @@ from anygrasp_real.segment import SensingError  # noqa: E402
 def pick_object(rng: np.random.Generator) -> tuple[str, list | None]:
     if os.environ.get("OBJECTS") == "flat":
         return K.made_up_object(rng, ("flat", "rod"))
+    if os.environ.get("OBJECTS") == "desk":
+        return K.desk_object(rng)
     only = os.environ.get("ONLY", "").split() or (K.NAMES if os.environ.get("OBJECTS") == "robotwin" else [])
     if only:
         name = str(rng.choice(only))

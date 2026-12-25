@@ -37,15 +37,21 @@ class Level:
     """指尖实际比关节角算出来的高 lift_m。"""
 
     lift_m: float
-    spots: list[tuple[float, float, float]]          # 每个点：木板坐标 x、y，差多少（米）
+    spots: list[tuple[float, float, float]]          # 每个点：木板坐标 x、y，差多少（米）。空的就不是点出来的，是照着照片估的
     when: str
 
     @staticmethod
-    def load(path: Path = FILE) -> float:
+    def saved(path: Path | None = None) -> "Level | None":
         try:
-            return float(np.clip(json.loads(path.read_text(encoding="utf-8"))["lift_m"], -USUAL_M, USUAL_M))
-        except (OSError, KeyError, ValueError):
-            return 0.0
+            d = json.loads((path or FILE).read_text(encoding="utf-8"))
+            return Level(float(np.clip(d["lift_m"], -USUAL_M, USUAL_M)), list(d.get("spots", [])), str(d.get("when", "")))
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def load(path: Path | None = None) -> float:
+        got = Level.saved(path)
+        return got.lift_m if got is not None else 0.0
 
 
 class Touch(PickPipeline):
