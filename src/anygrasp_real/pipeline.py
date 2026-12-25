@@ -162,6 +162,7 @@ class PickPipeline:
         self.save_photos = save_photos
         self._saver = ThreadPoolExecutor(1, thread_name_prefix="save")
         self.speed, self.accel, self.share = *pace(50), 0.5
+        self.lift_m = 0.0                # 指尖实际比关节角算出来的高多少，轻点木板量的，见 touch.py
         self._marks: list[tuple[str, float]] = []        # 这一次抓取里，每一步是什么时候做完的
 
     # ---------------------------------------------------------------- 等结果
@@ -530,6 +531,7 @@ class PickPipeline:
         shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。
         """
         q, w = arm.read()
+        shift = shift - self.lift_m * self.cfg.T_left_board[:3, 2]          # 指尖实际比算出来的高，就往下多伸这么多
         path = [*plan.approach_path, *plan.lift_path]
         want = np.array([self.kin.fk_link6(p) for p in path])
         want[:, :3, 3] += shift
@@ -577,7 +579,7 @@ class PickPipeline:
         """指尖最低的地方离板面多高。"""
         T = self.kin.fk_link6(q)
         tips = np.array([[x, 0.0, TIP_Z_M] for x in FINGER_X_M])
-        return float(self.cfg.height_above_board(tips @ T[:3, :3].T + T[:3, 3]).min())
+        return float(self.cfg.height_above_board(tips @ T[:3, :3].T + T[:3, 3]).min()) + self.lift_m
 
     # ---------------------------------------------------------------- 一个接一个
     def run(self, *, picks: list[int] | None = None, prompt: str = "", use_sam: bool = True, speed_percent: int = 50, max_attempts: int = 60,
