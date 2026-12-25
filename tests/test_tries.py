@@ -31,7 +31,7 @@ class Bench:
         self.brain = b = Brain.__new__(Brain)
         view = SimpleNamespace(rgb_bgr=np.full((480, 640, 3), 90, np.uint8))
         b.scene = SimpleNamespace(views_board={"cam_high": view}, robot_mask_high=np.zeros((480, 640), bool))
-        b.things, b.unseen, b._ids, b._taken, b._ahead, b._coming = [], [], 0, 0, None, None
+        b.things, b.unseen, b._ids, b._taken, b._ahead, b._coming = [], [], 0, 0, [], None
 
     def look(self, *objects: DetectedObject, tried=None, idle=False) -> list[dict]:
         self.fate, _, self.missing = self.brain._who_is_who(list(objects), tried, idle)

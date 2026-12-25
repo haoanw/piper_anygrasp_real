@@ -1,13 +1,18 @@
 """看和想：木板上有什么、谁是谁、下一个抓谁、怎么抓。不碰手臂，也不碰相机。
 
 手臂在动的时候，它在另一个进程里提前算好下一个（见 mind.py）。所以大块的数据都留在这里，来回只传小东西。
+算抓法最费时间：几个线程一起算；没挪过的东西，算好的一直留着用；挑好了下一个，就在后台按"它已经拿走了"接着算剩下的。
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import functools
+import itertools
 import json
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -18,13 +23,13 @@ from scipy.spatial import cKDTree
 
 from .board import Place, find_board, still_there
 from .cameras import CameraView
-from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
-from .collision import CollisionChecker, close_to
+from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before
+from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
-from .grasp import Proposals, propose_grasps
+from .grasp import Proposals, propose_grasps, solid_of
 from .kinematics import PiperKinematics
 from .perception import DetectedObject, ScenePerception, patched, perceive_scene, retarget, without
-from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
+from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, buried, explain_failure
 from .segment import check_light, polygon_mask, roi_polygon
 from .visualize import render_overview
 
@@ -44,6 +49,9 @@ MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的
 SAME_COLOR = 40.0          # 主要颜色只差这么点，就算同一种颜色（真实照片里，同一个物体前后两张差 2~15）
 PRETEND_M = 0.040          # 空跑时指尖离板面至少这么高
 OFTEN = 8                  # 最多连着抓这么多个，就重新认一遍（篮子里的东西也在变多）
+HANDS = 4                  # 几个线程一起算抓法
+BESIDE_M = 0.05            # 离得这么近的东西，会影响怎么抓
+_new_stamp = itertools.count(1).__next__
 
 
 @dataclasses.dataclass(eq=False)
@@ -62,7 +70,13 @@ class Thing:
     cut: bool = False                  # 拍照时手臂挨着它，可能挡住了一部分
     also: list[int] = dataclasses.field(default_factory=list)      # 原来只露出几块，被当成了好几个：这些编号其实都是它
     grasps: Proposals | None = None
-    target: ScenePerception | None = None
+    stamp: int = dataclasses.field(default_factory=_new_stamp)     # 挪了地方、变了样子就换一个新的
+    known: dict[frozenset[int], Future] = dataclasses.field(default_factory=dict)      # 旁边有哪些东西（stamp）→ 那时候的抓法，可能还在后台算
+
+    @functools.cached_property
+    def dots(self) -> np.ndarray:
+        """稀疏一些的点云，量它离别的东西多远用。"""
+        return self.obj.points[one_per_cell(self.obj.points, 0.006)]
 
     @property
     def name(self) -> str:
@@ -163,6 +177,38 @@ def _covers(a: DetectedObject, b: DetectedObject) -> float:
     return float((a.mask_high & b.mask_high).sum() / max(int(b.mask_high.sum()), 1))
 
 
+def _unmoved(now: After, a: DetectedObject, b: DetectedObject, others: list[DetectedObject]) -> bool:
+    """换了一张照片（now），a 还在原来的地方没动，认出来的 b 也还是那一块：以前算好的抓法还能用。"""
+    if min(_covers(a, b), _covers(b, a)) < 0.85:
+        return False
+    look = now.look(a.mask_high, np.logical_or.reduce([o.mask_high for o in others if o is not a] or [np.zeros_like(a.mask_high)]))
+    return look.same and look.seen > 0.9 and float(np.hypot(*look.shift_px)) < SAME_PX
+
+
+def _beside(a: Thing, b: Thing) -> bool:
+    return _gap(a.obj, b.obj) < BESIDE_M and float(cKDTree(a.dots).query(b.dots, distance_upper_bound=BESIDE_M)[0].min()) < BESIDE_M
+
+
+def _sure(got: Proposals) -> bool:
+    return bool(got.candidates) and got.candidates[0].worth >= SURE
+
+
+def _work(cfg: BenchConfig, kin: PiperKinematics, scene: Future, obj: DetectedObject) -> Proposals:
+    """scene 里的 obj 怎么抓。上面压着东西的不用算，反正抬不起来。"""
+    target = retarget(cfg, scene.result(), obj)
+    solid = solid_of(cfg, target, obj)
+    body = apply(cfg.T_left_board, solid.V)
+    if buried(cfg, target.obstacle_points_left, body):
+        return Proposals([], body, "上面压着别的东西，先抓上面的")
+    return propose_grasps(cfg, kin, target, obj, solid=solid)
+
+
+def _taken_away(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> ScenePerception:
+    scene = without(cfg, scene, obj)
+    scene.solid(cfg)                    # 后面几个线程都要用，先算好
+    return scene
+
+
 def _joined(things: list[Thing], gap_m: float = 0.015) -> list[list[Thing]]:
     """挨得很近的物体分成堆：可能本来就是一个东西被看成了几块，也可能是靠得太紧、单独伸不进手指。"""
     groups: list[list[Thing]] = []
@@ -210,7 +256,8 @@ class Brain:
         self.scene: ScenePerception | None = None        # 拿走的物体已经去掉了
         self.before: Before | None = None
         self.views: dict[str, CameraView] = {}
-        self._ahead: tuple[int, ScenePerception] | None = None      # (正被拿走的物体, 假设它已经不在的场景)
+        self._ahead: list[tuple[ScenePerception, DetectedObject, Future]] = []      # (场景, 拿走的物体, 拿走以后的场景)
+        self._crew = ThreadPoolExecutor(HANDS, thread_name_prefix="grasps")
         self._taken = 0                                   # 上次认完以后拿走了几个
         self._tall: np.ndarray | None = None              # 上一眼看到有东西伸进来时的高度，比一比就知道它动不动
         self._coming: int | None = None                   # 提前算好的下一个是谁：松手时那一眼要看它还在不在、动没动
@@ -234,6 +281,7 @@ class Brain:
         tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
         t0, self.pretend = time.monotonic(), False
+        self._drop_jobs()
         moved = self._find_board(views["cam_high"], q, opening_m)
         old = self.scene if at_basket else None
         if old is not None and moved is not None and old.space is not None:
@@ -242,9 +290,11 @@ class Brain:
         if old is not None:
             scene = patched(self.cfg, scene, old)
         self.number += 1
-        self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
-        self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
-        return self._stage(q, t0, *self._who_is_who([*scene.objects, *scene.skipped], tried, idle), prompt)
+        self.scene, self.views, self._ahead, self._taken = scene, views, [], 0
+        view = scene.views_board["cam_high"]
+        now = self.before.after(view, scene.robot_mask_high) if self.before is not None and moved is None and any(t.known for t in self.things) else None
+        self.before = Before(view, scene.board_fits["cam_high"], scene.robot_mask_high)
+        return self._stage(q, t0, *self._who_is_who([*scene.objects, *scene.skipped], tried, idle, now), prompt)
 
     def _find_board(self, view: CameraView, q: np.ndarray, opening_m: float) -> np.ndarray | None:
         """木板在桌上可以挪动，先看它现在在哪。挪了就返回旧的木板坐标系到新的变换；差得不多、或者看不清，就还按原来的，返回 None。"""
@@ -265,9 +315,10 @@ class Brain:
     def imagine(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, boxes: list[tuple[float, ...]]) -> Stage:
         """空跑用：要抓的换成假想的盒子（木板坐标 x、y、朝向、长、宽、高），避障还是按真的点云。黑着灯也行。"""
         t0, self.pretend = time.monotonic(), True
+        self._drop_jobs()
         self.scene = scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, use_sam=False, dark=True)
         self.number += 1
-        self.views, self._ahead, self._taken, self.unseen = views, None, 0, []
+        self.views, self._ahead, self._taken, self.unseen = views, [], 0, []
         view = scene.views_board["cam_high"]
         self.before = Before(view, scene.board_fits["cam_high"], scene.robot_mask_high)
         self.things = []
@@ -316,8 +367,8 @@ class Brain:
             })
         return out
 
-    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool | None] | None, idle: bool = False) -> tuple[str, list[int], list[int]]:
-        """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的, 没抓走却不见了的)。"""
+    def _who_is_who(self, found: list[DetectedObject], tried: tuple[int, bool | None] | None, idle: bool = False, now: After | None = None) -> tuple[str, list[int], list[int]]:
+        """给新照片里的物体对上原来的编号。返回 (刚抓过的那个怎么样了, 以为拿走了其实还在的, 没抓走却不见了的)。now: 新照片和上一张比，没给就当都动过。"""
         rgb = self.scene.views_board["cam_high"].rgb_bgr
         color = {id(o): np.median(rgb[o.mask_high], axis=0) if o.mask_high.any() else np.zeros(3) for o in found}
         edge = np.ones((2 * ARM_EDGE_PX + 1,) * 2, np.uint8)
@@ -332,7 +383,9 @@ class Brain:
             back.extend([t.id] if t.gone else [])
             if idle and _apart(t.obj, o) > MOVED_M:
                 t = dataclasses.replace(t, failed=[], tries=0)
-            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, target=None))
+            same = now is not None and t.known and _unmoved(now, t.obj, o, [x.obj for x in self.things])
+            fresh = {} if same else {"stamp": _new_stamp(), "known": {}}
+            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, **fresh))
 
         def pair(things: list[Thing], fits) -> None:
             """一对一配起来，fits(物体, 新照片里的) 越小越像，None 是不可能。"""
@@ -420,15 +473,15 @@ class Brain:
 
         start: 从哪出发（几个点依次经过）。wanted: 只抓这些，按这个顺序；None 是都要。leaving: 正被拿走的那个，按它已经不在了来算。
         """
-        scene, self._coming = self._after(leaving), None
-        there = [t for t in self.things if not t.gone and t.id != leaving]
+        self._coming, last = None, next((t for t in self.things if t.id == leaving), None)
+        there = [t for t in self.things if not t.gone and t is not last]
         why, notes = {t.id: t.why for t in there if t.why}, {t.id: t.note for t in there if t.note}
         todo = [t for t in there if not t.why and not t.note and (wanted is None or t.id in wanted)]
         if leaving is None or self._taken < OFTEN:
-            for things in self._in_turn(scene, todo, wanted, start, why):
+            for things, scene, obj in self._in_turn(last, todo, there, wanted, start, why):
                 t1, t = time.monotonic(), things[0]
-                failed = [f for x in things for f in x.failed]
-                plan, stats = self.planner.plan(t.target, t.grasps, start, home=self.cfg.left_arm.look, avoid=failed, time_limit_s=PLAN_S)
+                failed, target = [f for x in things for f in x.failed], retarget(self.cfg, scene, obj)
+                plan, stats = self.planner.plan(target, t.grasps, start, home=self.cfg.left_arm.look, avoid=failed, time_limit_s=PLAN_S)
                 if plan is None:
                     if len(things) == 1:
                         why[t.id] = explain_failure(stats) + _cut_hint(t.obj)
@@ -443,60 +496,85 @@ class Brain:
                 if before:
                     text += f"（排在它前面的 {len(before)} 个现在不好抓，放到后面）"
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
-                plan.surroundings = np.vstack([t.target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
+                plan.surroundings = np.vstack([target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
                 self._coming = t.id if leaving is not None else None
+                if len(things) == 1:                      # 它多半能拿走：趁手臂在动，把剩下的先算好
+                    self._ask(self._after(scene, t), [x for x in todo if x is not t], [x for x in there if x is not t])
                 return Next(t.id, name, plan, why, notes, text, summary, [x.id for x in things[1:]])
         return Next(None, "", None, why, notes, "", {"ok": False, "why": [*why.values(), *notes.values()]})
 
-    def _after(self, leaving: int | None) -> ScenePerception:
-        """leaving 拿走以后的场景。"""
-        if leaving is None:
-            return self.scene
-        if self._ahead is None or self._ahead[0] != leaving:
-            t = next(t for t in self.things if t.id == leaving)
-            self._ahead = (leaving, without(self.cfg, self.scene, t.obj))
-        return self._ahead[1]
+    def _after(self, scene: ScenePerception, t: Thing) -> Future:
+        """scene 里的 t 拿走以后的场景。"""
+        job = next((f for base, obj, f in self._ahead if base is scene and obj is t.obj), None)
+        if job is None:
+            job = self._crew.submit(_taken_away, copy.copy(self.cfg), scene, t.obj)
+            self._ahead.append((scene, t.obj, job))
+        return job
 
-    def _in_turn(self, scene: ScenePerception, todo: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[list[Thing]]:
-        """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，最划算的先来：压在上面的、不会带动别人的，自然排在前头。"""
-        def ready(t: Thing, obj: DetectedObject) -> bool:
-            t.target = retarget(self.cfg, scene, obj)
-            t.grasps = propose_grasps(self.cfg, self.kin, t.target, obj)
+    def _take(self, t: Thing) -> None:
+        """t 已经不在木板上了。"""
+        self.scene, t.gone = self._after(self.scene, t).result(), True
+        self._ahead = [x for x in self._ahead if x[0] is self.scene]
+        self._taken += 1
+
+    def _drop_jobs(self) -> None:
+        """还没开始算的抓法先不算了。"""
+        for t in self.things:
+            t.known = {k: job for k, job in t.known.items() if not job.cancel()}
+
+    def _ask(self, scene: Future, todo: list[Thing], there: list[Thing]) -> dict[int, Future]:
+        """算 todo 里每个物体的抓法，排在前面的先算。没挪过、旁边也没变的用以前算好的；旁边只是少了东西，原来就很有把握的也不用重算。"""
+        self._drop_jobs()
+        cfg, jobs = copy.copy(self.cfg), {}
+        for t in todo:
+            now = frozenset(x.stamp for x in there if x is not t and _beside(x, t))
+            if now not in t.known:
+                old = next((job for was, job in t.known.items() if now < was and job.done() and _sure(job.result())), None)
+                t.known[now] = old or self._crew.submit(_work, cfg, self.kin, scene, t.obj)
+            jobs[t.id] = t.known[now]
+        return jobs
+
+    def _in_turn(self, last: Thing | None, todo: list[Thing], there: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[tuple[list[Thing], ScenePerception, DetectedObject]]:
+        """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，最划算的先来：压在上面的、不会带动别人的，自然排在前头。last: 正被拿走的。"""
+        def ready(t: Thing, got: Proposals) -> bool:
             if self.pretend:                   # 空跑：手指离木板远一点，别碰到板上的东西
-                t.grasps.candidates = [c for c in t.grasps.candidates if float(self.cfg.height_above_board(np.asarray(c.tip_left)[None])[0]) > PRETEND_M]
-            if not t.grasps.candidates:
-                why[t.id] = t.grasps.reason + _cut_hint(t.obj)
-            return bool(t.grasps.candidates)
+                got = dataclasses.replace(got, candidates=[c for c in got.candidates if float(self.cfg.height_above_board(np.asarray(c.tip_left)[None])[0]) > PRETEND_M])
+            t.grasps = got
+            if not got.candidates:
+                why[t.id] = got.reason + _cut_hint(t.obj)
+            return bool(got.candidates)
 
-        if wanted is not None:
-            later = []
-            for t in sorted(todo, key=lambda t: wanted.index(t.id)):
-                if ready(t, t.obj):
-                    if t.grasps.candidates[0].worth >= WORTH:
-                        yield [t]
-                    else:
-                        later.append(t)
-            for t in sorted(later, key=lambda t: -t.grasps.candidates[0].worth):
-                yield [t]
-            groups = [g for g in _joined(todo)]
+        if not todo:
+            return
+        if last is not None:
+            later = self._after(self.scene, last)
         else:
-            hidden, unsure = self._hidden_from(start[0]) if len(start) > 1 else None, []
-            seen = lambda t: hidden is None or float(hidden[t.obj.mask_high].mean()) < HIDDEN        # noqa: E731
-            for t in sorted(todo, key=lambda t: (not seen(t), -len(t.obj.points))):
-                if not ready(t, t.obj):
-                    continue
-                if t.grasps.candidates[0].worth >= SURE and not t.failed and seen(t):
-                    yield [t]
-                else:
-                    unsure.append(t)
-            for t in sorted(unsure, key=lambda t: -max(t.grasps.candidates[0].worth, 0.02) * (0.5 if t.failed else 1.0) * (1.0 if seen(t) else 0.8)):
-                yield [t]
-            groups = _joined(todo)
+            later = Future()
+            self.scene.solid(self.cfg)
+            later.set_result(self.scene)
+        hidden = self._hidden_from(start[0]) if wanted is None and len(start) > 1 else None
+        seen = lambda t: hidden is None or float(hidden[t.obj.mask_high].mean()) < HIDDEN        # noqa: E731
+        order = sorted(todo, key=(lambda t: (not seen(t), -len(t.obj.points))) if wanted is None else lambda t: wanted.index(t.id))
+        jobs, unsure = self._ask(later, order, there), []
+        scene = later.result()
+        if wanted is None:                     # 已经算好、又有把握的先来，最好的排最前
+            good = lambda t: not t.failed and seen(t) and jobs[t.id].done() and _sure(jobs[t.id].result())        # noqa: E731
+            order.sort(key=lambda t: -jobs[t.id].result().candidates[0].worth if good(t) else 0.0)
+        for t in order:
+            if not ready(t, jobs[t.id].result()):
+                continue
+            if t.grasps.candidates[0].worth >= WORTH if wanted is not None else t.grasps.candidates[0].worth >= SURE and not t.failed and seen(t):
+                yield [t], scene, t.obj
+            else:
+                unsure.append(t)
+        less = lambda t: (0.5 if t.failed else 1.0) * (1.0 if seen(t) else 0.8) if wanted is None else 1.0        # noqa: E731
+        for t in sorted(unsure, key=lambda t: -max(t.grasps.candidates[0].worth, 0.02) * less(t)):
+            yield [t], scene, t.obj
         # 都不行时，把挨在一起的当成一个整体来抓
-        for g in groups:
+        for g in _joined(todo):
             whole = _as_one(g)
-            if ready(g[0], whole):
-                yield g
+            if ready(g[0], _work(self.cfg, self.kin, later, whole)):
+                yield g, scene, whole
 
     def _hidden_from(self, q: np.ndarray, opening_m: float = 0.08) -> np.ndarray:
         """手臂在 q 时挡住的像素。"""
@@ -522,8 +600,7 @@ class Brain:
             look = self._compare(view, q, opening_m, taken, upcoming)
             t = next((t for t in self.things if t.id == taken and not t.gone), None)
             if t is not None:
-                t.gone, self.scene, self._ahead = True, self._after(t.id), None
-                self._taken += 1
+                self._take(t)
             return look if look.hand else Glance(True, True)
         check_light(view)
         return self._compare(view, q, opening_m, taken, upcoming)
@@ -556,9 +633,7 @@ class Brain:
                     low = 0.0 if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4 else 1.0
                 if low < 0.7:
                     return Glance(False, False, "原来的地方还有东西")
-            last.gone = True
-            self.scene, self._ahead = self._after(last.id), None
-            self._taken += 1
+            self._take(last)
             gone_masks.append(last.obj.mask_high)
             there.remove(last)
         everything = np.logical_or.reduce([t.obj.mask_high for t in self.things] or [np.zeros(view.depth_m.shape, bool)])

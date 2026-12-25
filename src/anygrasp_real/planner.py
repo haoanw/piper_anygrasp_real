@@ -17,7 +17,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from .collision import CollisionChecker, Cloud, one_per_cell
+from .collision import CARRIED_GAP_M, CollisionChecker, Cloud, one_per_cell
 from .config import BenchConfig, apply
 from .grasp import GraspCandidate, Proposals
 from .kinematics import PAD_Z_M, PiperKinematics
@@ -168,6 +168,31 @@ def _camera_up_link6(tcp_xyz: np.ndarray, yaw_rad: float, down_pitch_rad: float,
 def _thin(pts: np.ndarray, cell: float, limit: int) -> np.ndarray:
     out = pts[np.sort(one_per_cell(pts, cell))]
     return out if len(out) <= limit else out[np.linspace(0, len(out) - 1, limit).astype(int)]
+
+
+def _on_top(cfg: BenchConfig, obstacles: np.ndarray, body: np.ndarray, cell: float = 0.005) -> np.ndarray:
+    """障碍点里压在物体上面的那些。物体边上 5 mm 以内的不算：挨着的东西，边缘的深度本来就分不太清。"""
+    b, o = (apply(cfg.T_board_left, p) for p in (body, obstacles))
+    if not len(b) or not len(o):
+        return obstacles[:0]
+    lo = b[:, :2].min(0) - 2 * cell
+    ij, io = (np.floor((p[:, :2] - lo) / cell).astype(int) for p in (b, o))
+    top = np.zeros(ij.max(0) + 3, dtype=np.float32)
+    np.maximum.at(top, tuple(ij.T), b[:, 2].astype(np.float32))
+    inner = cv2.erode(cv2.morphologyEx((top > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), np.ones((3, 3), np.uint8)) > 0
+    near = np.all((io >= 0) & (io < top.shape), axis=1)
+    out = np.zeros(len(o), dtype=bool)
+    i, j = io[near].T
+    out[near] = inner[i, j] & (o[near, 2] > top[i, j] + 0.005)
+    return obstacles[out]
+
+
+
+def buried(cfg: BenchConfig, obstacles: np.ndarray, body: np.ndarray) -> bool:
+    """上面压着别的东西：不管怎么抓，竖直抬起来都会顶到它，得先把上面的拿走。"""
+    rise = np.arange(3, int(round(MIN_LIFT_M / LINE_STEP_M)) + 1) * LINE_STEP_M          # 前 2 厘米刚离开，挨着的不算；同 plan() 里抬起那一段
+    p, top = _thin(body, 0.010, 260) + rise[:, None, None] * cfg.T_left_board[:3, 2], _on_top(cfg, obstacles, body)
+    return len(top) >= 10 and float(cKDTree(top).query(p.reshape(-1, 3), distance_upper_bound=CARRIED_GAP_M)[0].min()) < CARRIED_GAP_M - 0.001
 
 
 def _turn_z(rad: np.ndarray) -> np.ndarray:
@@ -567,7 +592,7 @@ class PickToBasketPlanner:
         q_home = start[-1] if home is None else home
         t_end = time.monotonic() + time_limit_s
         candidates, body = proposals.candidates, proposals.body_left
-        cloud, target, on_top = Cloud(scene.obstacle_points_left), Cloud(body), Cloud(self._on_top(scene.obstacle_points_left, body))
+        cloud, target, on_top = Cloud(scene.obstacle_points_left), Cloud(body), Cloud(_on_top(self.cfg, scene.obstacle_points_left, body))
         up = self.cfg.T_left_board[:3, 2]
         hull = _thin(body, 0.010, 260)
         vias = self._transit_poses(obj, start[-1])
@@ -628,22 +653,6 @@ class PickToBasketPlanner:
             plan.clear_at = self._clear_at(plan, sight, carried)
             return plan, dict(stats)
         return None, dict(stats)
-
-    def _on_top(self, obstacles: np.ndarray, body: np.ndarray, cell: float = 0.005) -> np.ndarray:
-        """障碍点里压在物体上面的那些。物体边上 5 mm 以内的不算：挨着的东西，边缘的深度本来就分不太清。"""
-        b, o = (apply(self.cfg.T_board_left, p) for p in (body, obstacles))
-        if not len(b) or not len(o):
-            return obstacles[:0]
-        lo = b[:, :2].min(0) - 2 * cell
-        ij, io = (np.floor((p[:, :2] - lo) / cell).astype(int) for p in (b, o))
-        top = np.zeros(ij.max(0) + 3, dtype=np.float32)
-        np.maximum.at(top, tuple(ij.T), b[:, 2].astype(np.float32))
-        inner = cv2.erode(cv2.morphologyEx((top > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), np.ones((3, 3), np.uint8)) > 0
-        near = np.all((io >= 0) & (io < top.shape), axis=1)
-        out = np.zeros(len(o), dtype=bool)
-        i, j = io[near].T
-        out[near] = inner[i, j] & (o[near, 2] > top[i, j] + 0.005)
-        return obstacles[out]
 
     @staticmethod
     def _clear_at(plan: PlannedPickAndPlace, sight: BoardSight, carried: np.ndarray) -> float:

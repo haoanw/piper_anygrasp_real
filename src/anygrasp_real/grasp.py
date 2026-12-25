@@ -110,10 +110,10 @@ class Proposals:
 
 def propose_grasps(
     cfg: BenchConfig, kin: PiperKinematics, scene: ScenePerception, obj: DetectedObject,
-    *, keep: int = 60, extra: list[GraspCandidate] | None = None,
+    *, keep: int = 60, extra: list[GraspCandidate] | None = None, solid: ObjectSolid | None = None,
 ) -> Proposals:
-    """为一个物体生成并排好序的抓取候选。extra: 其他模型给的候选，用同一套标准打分。"""
-    solid = solid_of(cfg, scene, obj)
+    """为一个物体生成并排好序的抓取候选。extra: 其他模型给的候选，用同一套标准打分。solid: 算好了的 solid_of()。"""
+    solid = solid or solid_of(cfg, scene, obj)
     sampler = GraspSampler(cfg, kin)
     R, tip = sampler.sample(solid)
     if extra:
