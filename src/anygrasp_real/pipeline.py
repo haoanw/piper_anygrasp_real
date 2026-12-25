@@ -2,6 +2,7 @@
 
 拍照认一遍全部物体 → 抓第一个。手臂在动的时候，后台已经在算下一个 → 在篮子上方松手，同时拍一张和原来的比：
 刚抓的不在了、下一个没动过，就直接去抓下一个，不回原位。没抓到、有东西被碰动、木板上多了东西，才转开手臂重新认一遍。
+伸过去的路上、停在物体上方时各看一眼：物体还在不在原处，夹爪偏了多少。有人把它拿走、挪开了，就不伸下去，重新认；人手还在木板上方，就停着等。
 """
 
 from __future__ import annotations
@@ -14,12 +15,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ContextManager, Protocol
 
+import cv2
 import numpy as np
 
 from .brain import TRIES_PER_OBJECT, Glance, Next, Stage
-from .cameras import TOP_CAMERAS, save_snapshot
+from .cameras import TOP_CAMERAS, CameraView, save_snapshot
+from .changes import WIDE_PX, arm_pixels, slid
 from .collision import Cloud, CollisionChecker
-from .config import BenchConfig
+from .config import BenchConfig, apply
 from .gripper_view import USUAL_M, GripperView, toward_cameras
 from .kinematics import TIP_Z_M, PiperKinematics
 from .mind import Later
@@ -27,7 +30,7 @@ from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
 from .robot_left import HZ, LOADED, STOPPED, OperatorStopped, RobotError, pace
-from .segment import SensingError, check_light
+from .segment import SensingError, check_light, polygon_mask, roi_polygon
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
 FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
@@ -47,6 +50,10 @@ ASIDE = 0.35                    # 停在竹篮上方时，手臂挡住木板的�
 SHADED = 0.003                  # 手臂挡住了木板的这么多，就算有地方没看到
 MAY_HOLD = "夹爪里可能还夹着东西。先点「左臂回原位」，用手接住，再点「松开夹爪」"
 FULL_FRAMES, QUICK_FRAMES = 6, 2       # 认物体的照片用几帧深度取中值；只是看一眼用几帧
+DOUBTS = 3                      # 连着这么多次说东西不在原处，就不信照片了，抓一下试试
+HAND_WAIT_S = 30.0              # 人手一直在木板上方，最多等这么久
+COVERED, AHEAD_S = 0.5, 0.12    # 手臂挡住物体这么多，就看不清它了；路上那张照片，在这之前这么久拍
+BLUR_PX = 25                    # 手臂在动，画面里它的位置只能估个大概，周围多留这么宽
 
 
 class Arm(Protocol):
@@ -82,6 +89,7 @@ class Got:
     sure: bool = True                  # 手指合得太拢时，读数分不出手里有没有东西：重新认一遍才算数
     glance: Glance | None = None       # 松手时看的那一眼
     following: Next | None = None      # 提前算好的下一个
+    away: bool = False                 # 伸下去之前就发现东西已经不在原处：没有真的抓
 
 
 @dataclasses.dataclass
@@ -135,6 +143,40 @@ class Shake:
         return self.stuck
 
 
+class Glimpse:
+    """手臂伸过去的路上，趁它还没挡住要抓的东西，拍一张看看还在不在：停到上方以后，多半就看不见了。
+
+    只是多看一眼：拍不成、算出错，都当没看见，手臂照样走。
+    """
+
+    def __init__(self, pipe: "PickPipeline", arm: Arm, plan: PlannedPickAndPlace, path: np.ndarray) -> None:
+        self.pipe, self.arm, self.plan = pipe, arm, plan
+        self.when = pipe._eyes.submit(pipe._before_covered, plan, path)
+        self.q: np.ndarray | None = None
+        self.photo: Later | None = None
+        self.seen: Any = None
+
+    def __call__(self, t: float, w: float, left: float) -> None:
+        """每个控制周期叫一次，到时候了就拍，拍好了就交给后台去比。"""
+        if self.photo is None:
+            if self.when.done() and t >= self._or(self.when, float("inf")):
+                self.q, self.photo = self.arm.read()[0], self.pipe.snap(1)
+        elif self.seen is None and self.photo.done():
+            self.seen = self.pipe._eyes.submit(self.pipe._seen_moving, self.photo, self.q, self.arm.read()[0], w, self.plan)
+
+    def result(self) -> tuple[str, np.ndarray]:
+        if self.seen is None and self.photo is not None:
+            self.pipe._eyes.submit(self.photo.result)          # 到了还没拍好：不等了，取走就是
+        return self._or(self.seen, ("hidden", np.zeros(3)))
+
+    @staticmethod
+    def _or(later: Any, otherwise: Any) -> Any:
+        try:
+            return later.result() if later is not None else otherwise
+        except Exception:
+            return otherwise
+
+
 class PickPipeline:
     def __init__(
         self,
@@ -163,6 +205,9 @@ class PickPipeline:
         self.log, self.step, self.publish, self.stopped, self.enough = log, step, publish, stopped, enough
         self.save_photos = save_photos
         self._saver = ThreadPoolExecutor(1, thread_name_prefix="save")
+        self._eyes = ThreadPoolExecutor(1, thread_name_prefix="look")
+        self._stage: Stage | None = None                 # 最近一次认出来的，伸下去之前拿来比
+        self._doubts = 0                                 # 连着几次看着东西不在原处
         self.speed, self.accel, self.share = *pace(50), 0.5
         self.lift_m = 0.0                # 指尖实际比关节角算出来的高多少，轻点木板量的，见 touch.py
         self._marks: list[tuple[str, float]] = []        # 这一次抓取里，每一步是什么时候做完的
@@ -214,6 +259,7 @@ class PickPipeline:
             self.cfg.place_board(dx, dy, turn)
             if np.hypot(dx - was[0], dy - was[1]) > 0.01 or abs(turn - was[2]) > np.radians(2.0):
                 self.log(f"木板比标定时挪了 {np.hypot(dx, dy) * 100:.0f} 厘米、转了 {abs(np.degrees(turn)):.0f}°，按现在的位置找东西。" if any(stage.board) else "木板回到标定时的位置了。")
+        self._stage = stage
         there = [o for o in stage.objects if o["state"] == "free"]
         self.log(f"识别完成（{stage.info['seconds']:.1f}s），木板上：{'、'.join(o['name'] for o in there) or '没有可抓的物体'}。")
         for o in stage.objects:
@@ -289,8 +335,9 @@ class PickPipeline:
         rest = [q for q in on_way[1:-1] if int(np.argmin(np.abs(path - q).max(1))) > k]
         return [*rest, look] if rest else None
 
-    def _swing(self, arm: Arm, points: list[np.ndarray], corners: list[float], width_m: float, held_m: float | None, *, clear_at: int = 1, back_to_drop: bool = False) -> None:
-        """沿折线走，路上确认没有东西挂在手指上，再张开到 width_m。
+    def _swing(self, arm: Arm, points: list[np.ndarray], corners: list[float], width_m: float, held_m: float | None, *, clear_at: int = 1, back_to_drop: bool = False,
+               watch: Callable[[float, float, float], None] = lambda t, w, left: None) -> None:
+        """沿折线走，路上确认没有东西挂在手指上，再张开到 width_m。watch: 路上每个控制周期叫一次。
 
         held_m: 刚松开的东西夹着时手指的读数，0 是没夹过东西；None 是不用确认。走过第 clear_at 个点、手指周围空了以后合一下，合不拢就是还挂着。
                 夹扁到只剩几毫米的，合一下也看不出来，直接张开。
@@ -299,12 +346,12 @@ class PickPipeline:
         path = rounded(points, corners)
         if held_m is None or 0.0 < held_m < EMPTY_M:
             arm.fingers(width_m)
-            arm.move(path, self.speed, self.accel)
+            arm.move(path, self.speed, self.accel, during=watch)
             return
         t_out = timed(path, self.speed, self.accel).when(int(np.argmin(np.abs(path - points[clear_at]).max(1))))
         for _ in range(3):
             shake = Shake(arm, held_m, width_m, t_out)
-            arm.move(path, self.speed, self.accel, during=shake)
+            arm.move(path, self.speed, self.accel, during=lambda *now: (watch(*now), shake(*now))[1])
             if not shake.finish():
                 return
             if not back_to_drop:
@@ -408,7 +455,8 @@ class PickPipeline:
     def _grasp(self, arm: Arm, plan: PlannedPickAndPlace, last: Got | None, run_dir: Path) -> Got:
         """到物体上方 → 看一眼夹爪、修正 → 伸下去 → 合爪。没夹到就退回物体上方。"""
         held = last.touched_m if last is not None and last.carried else None
-        self._swing(arm, plan.go, plan.go_corners, plan.open_width_m, held, back_to_drop=True)
+        glimpse = Glimpse(self, arm, plan, rounded(plan.go, plan.go_corners))
+        self._swing(arm, plan.go, plan.go_corners, plan.open_width_m, held, back_to_drop=True, watch=glimpse)
         if arm.spread(plan.open_width_m) < plan.open_width_m - 0.006 and arm.spread(plan.open_width_m, timeout_s=1.5) < plan.open_width_m - 0.006:
             if self._jammed:
                 raise RobotError(f"夹爪张不开。看看它是不是卡住了（要张到 {plan.open_width_m * 1000:.0f}mm，只到 {arm.read()[1] * 1000:.0f}mm）")
@@ -419,9 +467,12 @@ class PickPipeline:
         self._mark(arm, "go")
         arm.settle()
         shift = last.glance.shift_m if last is not None and last.glance is not None else np.zeros(3)
-        aimed = self._aim(arm, plan, shift, run_dir)
-        plan.approach_path, plan.lift_path = aimed
+        aimed = self._aim(arm, plan, shift, run_dir, glimpse)
         self._mark(arm, "aim")
+        if aimed is None:
+            self.step("approach", "error")
+            return Got(False, "它已经不在原来的地方", away=True)
+        plan.approach_path, plan.lift_path = aimed
         down = rounded([arm.target(), *plan.approach_path], 0.02)
         short = arm.approach(down, self._tip_speed(down, APPROACH_MPS * self.share), self.accel)
         self._mark(arm, "down")
@@ -530,25 +581,46 @@ class PickPipeline:
             self._mark(arm, "wait")
         return got
 
-    def _aim(self, arm: Arm, plan: PlannedPickAndPlace, shift: np.ndarray, run_dir: Path) -> tuple[list[np.ndarray], list[np.ndarray]]:
-        """停在物体上方时看一眼夹爪：实际位置和计算的差多少，伸下去和抬起时就补多少。看不清就按原计划走。
+    def _aim(self, arm: Arm, plan: PlannedPickAndPlace, shift: np.ndarray, run_dir: Path, glimpse: Glimpse | None = None) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+        """停在物体上方时看一眼。夹爪的实际位置和计算的差多少，伸下去和抬起时就补多少，看不清就按原计划走。物体已经不在原处，就返回 None。
 
-        shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。
+        shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。glimpse: 路上看的那一眼。
         """
         q, w = arm.read()
-        usual = self._usual_off(q)
+        usual, seen, since = self._usual_off(q), None, None
         path = [*plan.approach_path, *plan.lift_path]
         want = np.array([self.kin.fk_link6(p) for p in path])
-        want[:, :3, 3] += shift
-        seen = None
         try:
-            views = self._wait(self.snap(QUICK_FRAMES), arm)
-            self._save(save_snapshot, views, run_dir / "aim", small=True)
-            seen = self.gripper_view.look(views, q, w, usual)
-        except OperatorStopped:
+            while True:
+                views = self._wait(self.snap(QUICK_FRAMES), arm)
+                self._save(save_snapshot, views, run_dir / "aim", small=True)
+                there = self._eyes.submit(self._seen_standing, views["cam_high"], q, w, plan)
+                seen = self.gripper_view.look(views, q, w, usual)
+                where, moved = there.result()
+                if where != "hand":
+                    break
+                if since is None:
+                    since = arm.now()
+                    self.log("有东西伸到木板上方了，停在这里不往下伸，拿开以后继续。")
+                elif arm.now() - since > HAND_WAIT_S:
+                    raise RobotError("木板上方一直有东西。拿开以后再点一次")
+                arm.rest(0.2)
+            if where == "hidden" and since is not None:              # 手来过，现在又看不见它：不赌，重新认
+                where = "gone"
+            elif where == "hidden" and glimpse is not None:
+                where, moved = glimpse.result()
+            if where == "gone" and self._doubts < DOUBTS:
+                self._doubts += 1
+                return None
+            if where == "moved":
+                shift = moved
+                self.log(f"它被碰得挪了 {np.linalg.norm(moved) * 1000:.0f}mm，跟着挪过去抓。")
+        except (OperatorStopped, RobotError):
             raise
         except Exception as exc:        # 相机没出图不耽误抓，手臂不能因此停在半路
             self.log(f"看夹爪的照片没拍成（{exc}）。")
+        self._doubts = 0
+        want[:, :3, 3] += shift
         if seen is None or not seen.clear:
             self.log("没看清夹爪，按标定的位置伸下去。")
         else:
@@ -567,6 +639,43 @@ class PickPipeline:
         moved = [self.kin.nudge(p, T) for p, T in zip(path, want)]
         n = len(plan.approach_path)
         return moved[:n], moved[n:]
+
+    def _before_covered(self, plan: PlannedPickAndPlace, path: np.ndarray) -> float:
+        """手臂沿 path 伸过去，路上什么时候拍（出发后几秒）：它就要挡住物体之前。一直不挡、一开始就挡着，都不用拍，返回无穷大。"""
+        before = self._stage.before if self._stage is not None else None
+        if before is None:
+            return float("inf")
+        way, last = timed(path, self.speed, self.accel), None
+        for t in np.linspace(0.0, way.seconds, 12):
+            if self._arm_in(before.view, 0.08, way.at(t), blur=True)[plan.obj.mask_high].mean() > COVERED:
+                return float("inf") if last is None else max(0.0, last - AHEAD_S)
+            last = t
+        return float("inf")
+
+    def _arm_in(self, view: CameraView, opening_m: float, *qs: np.ndarray, blur: bool = False) -> np.ndarray:
+        """手臂在这几个姿势时一共挡住哪些像素。blur: 它在动，位置只能估个大概，周围多留一圈。"""
+        arm = np.logical_or.reduce([arm_pixels(view, apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m))) for q in qs])
+        return cv2.dilate(arm.astype(np.uint8), np.ones((BLUR_PX, BLUR_PX), np.uint8)) > 0 if blur else arm
+
+    def _seen_moving(self, photo: Later, q0: np.ndarray, q1: np.ndarray, opening_m: float, plan: PlannedPickAndPlace) -> tuple[str, np.ndarray]:
+        """路上拍的那张：拍的时候手臂在 q0 和 q1 中间的某个地方，三处都当它挡着。"""
+        return self._where(photo.result()["cam_high"], self._arm_in(self._stage.before.view, opening_m, q0, (q0 + q1) / 2, q1, blur=True), plan)
+
+    def _seen_standing(self, view: CameraView, q: np.ndarray, opening_m: float, plan: PlannedPickAndPlace) -> tuple[str, np.ndarray]:
+        """停在上方拍的那张。人手伸在木板上方时返回 hand。"""
+        before = self._stage.before if self._stage is not None else None
+        if before is None:
+            return "here", np.zeros(3)
+        return self._where(view, self._arm_in(before.view, opening_m, q), plan, hands=True)
+
+    def _where(self, view: CameraView, arm: np.ndarray, plan: PlannedPickAndPlace, hands: bool = False) -> tuple[str, np.ndarray]:
+        """要抓的还在不在认出它的地方：here | hidden 看不见 | gone 不在了 | hand 人手在木板上方 | moved 挪了一点，后面是挪了多少（left_base）。arm: 手臂挡住的像素。"""
+        before, mask, up = self._stage.before, plan.obj.mask_high, plan.obj.height_m
+        now = before.after(dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam), arm)
+        if hands and now.reached_into(polygon_mask(view.depth_m.shape, roi_polygon(before.view, self.cfg, 0.0), roi_polygon(before.view, self.cfg, 0.10)), WIDE_PX):
+            return "hand", np.zeros(3)
+        where, px = now.where(mask, self._stage.taken_up & ~mask, up)
+        return where, self.cfg.T_left_board[:3, :3] @ slid(before.view, mask, up, px) if where == "moved" else np.zeros(3)
 
     def _usual_off(self, q: np.ndarray) -> np.ndarray:
         """手平时就比算出来的偏多少（left_base）。量过的只有高低（lift_m），但照片里左右看不出偏，所以是沿着相机的视线偏的。"""
@@ -647,8 +756,8 @@ class PickPipeline:
         res, self._jammed = Result(), False            # _jammed: 上一次手指没张开。偶尔是碰到了旁边的东西，连着两次就是夹爪坏了
         self.mind.ask("again")
         self._to_look(arm)
-        stage = known if self._unchanged(arm, known) else self.see(arm, prompt=prompt, use_sam=use_sam)
-        begin = arm.now()
+        stage = self._stage = known if self._unchanged(arm, known) else self.see(arm, prompt=prompt, use_sam=use_sam)
+        begin, self._doubts = arm.now(), 0
         wanted = stage.renumber(wanted) if wanted is not None else None
         if wanted is not None and (missing := [i for i in wanted if i not in {o["id"] for o in stage.objects}]):
             self.log(f"选的东西里有 {len(missing)} 个已经不在木板上了。")
@@ -745,7 +854,10 @@ class PickPipeline:
                 last = self._pick(arm, nxt, rest, last, run_dir, only_one or self.enough() or res.attempts >= max_attempts)
                 self._note(run_dir, nxt, last, arm)
                 look, nxt = last.glance, last.following
-                if look is None or not look.gone:
+                if last.away:                  # 没有真的抓，不算一次
+                    tried, res.attempts = None, res.attempts - 1
+                    self.log(f"{last.note}了（被拿走，或者碰动了），没有往下伸，重新认一遍。")
+                elif look is None or not look.gone:
                     tried = (number, last.carried if last.sure or not last.carried else None)          # 说不准抓没抓到，重新认一遍再说
                 else:
                     placed(number)

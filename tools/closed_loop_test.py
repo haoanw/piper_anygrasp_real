@@ -8,6 +8,7 @@ PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，
 仿真里有自己的时钟：手臂走路、手指张合、拍照、后台计算都要花时间，所以"几秒一个"和真机差不多。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
 AIM=0 时抓之前不看夹爪，用来比较这一步有没有用。
+MEDDLE=0.3 时有个捣乱的人：每次抓，有三成可能在手伸过去的路上，把正要抓的东西挪开 3~9 厘米、转个方向。
 CALIB_MM=5 时把标定误差从默认的 3 mm（水平、每个方向的标准差）改成 5 mm，用来看成功率对标定有多敏感。
 物体默认是留作考试的扫描物体（没参与过训练）；OBJECTS=robotwin 时用本机模型库，OBJECTS=flat 时用随机的薄片和细杆，ONLY="名字 名字 ..." 时只用这些。
 """
@@ -161,6 +162,13 @@ class AfterAWhile:
         return self.make()
 
 
+class AtOnce:
+    """代替主流程里看照片的后台线程：仿真的手臂和画面不能两个线程一起用，当场算完。"""
+
+    def submit(self, fn, *args) -> Ready:
+        return Ready.of(fn, *args)
+
+
 class SimMind:
     """后台那个"看和想"的进程：一件一件来，每件花多少仿真时间按显卡上量过的算。来回传的东西都复制一份，和真的隔着进程一样。"""
 
@@ -257,7 +265,18 @@ class Bench:
         camera = Photographer(self, world, arm, rng, mind.brain.checker)
         pipe = PickPipeline(cfg, snap=camera.snap, mind=mind, read_pose=arm.read, open_arm=lambda speed: arm, new_run_dir=new_dir,
                             log=lambda m: lines.append(f"{arm.clock:6.1f} {m}"), save_photos=False)
-        pipe.lift_m = float(os.environ.get("LIFT_MM", "0")) / 1000.0
+        pipe.lift_m, pipe._eyes = float(os.environ.get("LIFT_MM", "0")) / 1000.0, AtOnce()
+        meddle, person, moved = float(os.environ.get("MEDDLE", "0")), np.random.default_rng([self.seed, k, 77]), []
+        if meddle:
+            grasp = pipe._grasp
+
+            def on_the_way(arm_, plan, last, run_dir):
+                if person.random() < meddle:
+                    at = apply(cfg.T_board_left, np.asarray(plan.obj.centroid_left)[None])[0]
+                    moved.append(world.shove(at[:2], person))
+                return grasp(arm_, plan, last, run_dir)
+
+            pipe._grasp = on_the_way
         phases: list[dict] = []
         note = pipe._note
         pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))
@@ -277,6 +296,7 @@ class Bench:
             "load": [round(v, 2) for v in need],      # 重量 ÷ 最大摩擦力，接近或超过 1 就是物理上夹不住
             "chosen": None if picks is None else len(picks), "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
             "clock": round(arm.clock, 1), "each": round(res.seconds, 2) if res else None, "looks": res.looks if res else 0, "phases": phases, "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),
+            "meddled": sum(moved),
         }
 
 
