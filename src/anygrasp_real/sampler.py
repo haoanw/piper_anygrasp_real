@@ -501,7 +501,7 @@ class GraspSampler:
         for side in (0.015, 0.012, 0.009, 0.0065, 0.0045):
             use = np.minimum(side_max[ask], side)
             wide = ev.width[idx[ask]] + 2.0 * use
-            gap = others.near(hand_points(rot[ask], origin[ask], "fingers", wide))
+            gap = others.near(hand_points(rot[ask], origin[ask], "fingers", wide), FINGER_OBSTACLE_GAP_M)
             worth = np.minimum(gap, FINGER_OBSTACLE_GAP_M) + np.minimum(use, 0.008)
             better = worth > best[ask] + 1e-4
             j = ask[better]
@@ -514,7 +514,7 @@ class GraspSampler:
         cam = ev.camera_ok.copy()
         for j, name in enumerate(("camera_neg", "camera_pos")):
             gap = np.full(len(idx), 0.0)
-            gap[ok] = others.near(hand_points(rot[ok], origin[ok], name))
+            gap[ok] = others.near(hand_points(rot[ok], origin[ok], name), TIGHT_BODY_M)
             cam[idx, j] &= gap >= TIGHT_BODY_M
         ev = dataclasses.replace(ev, camera_ok=cam)
         ev.ok[idx[~ok]] = False

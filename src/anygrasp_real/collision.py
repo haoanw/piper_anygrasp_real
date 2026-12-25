@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from scipy.ndimage import distance_transform_edt
@@ -30,6 +30,7 @@ BODY_BOARD_GAP_M = 0.006     # 掌面、腕部相机、连杆离板面最少留�
 FINGER_OBSTACLE_GAP_M = 0.008
 TIGHT_FINGER_M, TIGHT_BODY_M = 0.0025, 0.006     # 伸进挤在一起的东西中间时，手指、手掌和相机最少留多少
 FAR_M = 0.06
+CLOSE_M = 0.03               # 细查路线时，距离只精确算到这么远：要求的都比这小
 CARRIED_GAP_M = 0.008        # 夹着的物体离障碍点云最少留多少
 
 
@@ -77,9 +78,22 @@ def _tree_gap(tree: cKDTree, points: np.ndarray) -> float:
     return min(FAR_M, float(tree.query(points, distance_upper_bound=FAR_M)[0].min()))
 
 
-def _box_gap(points: np.ndarray, low: np.ndarray, high: np.ndarray) -> float:
-    outside = np.maximum(np.maximum(low - points, points - high), 0.0)
-    return float(np.linalg.norm(outside, axis=1).min())
+def _placed(T: np.ndarray, local: np.ndarray) -> np.ndarray:
+    """N 个位姿 (N, 4, 4) 下的 M 个点 (3, N, M)。x、y、z 分开放，逐项算比 (N, M, 3) 快几倍；下面成批算的都是这种摆法。"""
+    return np.matmul(T[:, :3, :3], local.T).transpose(1, 0, 2) + T[:, :3, 3].T[:, :, None]
+
+
+def _box_gaps(p: np.ndarray, span: tuple[np.ndarray, np.ndarray], low: np.ndarray, high: np.ndarray, need: np.ndarray | float) -> np.ndarray:
+    """p (3, N, M)：每组 M 个点离一个盒子多远 (N,)。span 是每组点的外包盒：先按它算，已经够 need 这么远的就不再逐点算。"""
+    gap = np.linalg.norm(np.maximum(np.maximum(low[:, None] - span[1], span[0] - high[:, None]), 0.0), axis=0)
+    ask = np.flatnonzero(gap < need)
+    if len(ask):
+        far = 0.0
+        for v, a, b in zip(p, low, high):
+            v = v[ask]
+            far = far + np.maximum(np.maximum(a - v, v - b), 0.0) ** 2
+        gap[ask] = np.sqrt(far.min(1))
+    return gap
 
 
 @functools.cache
@@ -113,13 +127,15 @@ def _hand_parts() -> dict[str, np.ndarray]:
 
 
 def hand_points(R: np.ndarray, origin: np.ndarray, part: str, opening: np.ndarray | None = None) -> np.ndarray:
-    """很多个 link6 位姿 (N, 3, 3)、(N, 3) 下手的表面点 (N, M, 3)。part: fingers（要给 opening）、camera_neg / camera_pos（手掌和相机）。"""
-    own, Rt = _hand_parts(), R.transpose(0, 2, 1)
+    """很多个 link6 位姿 (N, 3, 3)、(N, 3) 下手的表面点 (3, N, M)。part: fingers（要给 opening）、camera_neg / camera_pos（手掌和相机）。"""
+    own, T = _hand_parts(), np.concatenate([R, origin[:, :, None]], axis=2)
     if part != "fingers":
-        return np.matmul(own[part], Rt) + origin[:, None]
-    return np.concatenate([
-        np.matmul(own[f], Rt) + (origin + own[f + "_way"] * 0.5 * opening[:, None] * R[:, :, 1])[:, None] for f in ("finger_l", "finger_r")
-    ], axis=1)
+        return _placed(T, own[part])
+    out = []
+    for f in ("finger_l", "finger_r"):
+        T[:, :, 3] = origin + own[f + "_way"] * 0.5 * opening[:, None] * R[:, :, 1]
+        out.append(_placed(T, own[f]))
+    return np.concatenate(out, axis=2)
 
 
 class DistanceField:
@@ -133,12 +149,17 @@ class DistanceField:
         free = np.ones(self.shape, dtype=bool)
         free[tuple(ij.T)] = False
         self.dist = (distance_transform_edt(free) * cell).astype(np.float32) if len(ij) else np.full(self.shape, FAR_M, dtype=np.float32)
-        self._flat, self._step = self.dist.ravel(), np.array([self.shape[1] * self.shape[2], self.shape[2], 1])
+        for axis in range(3):                  # 最外面一层离障碍都很远，格子外面的点查到的就是它
+            self.dist[(slice(None),) * axis + ([0, -1],)] = FAR_M
+        self._flat = self.dist.ravel()
 
     def __call__(self, p: np.ndarray) -> np.ndarray:
-        ij = np.round((p - self.low) / self.cell).astype(np.int64)
-        ok = np.all((ij >= 0) & (ij < self.shape), axis=-1)
-        return np.where(ok, self._flat[np.where(ok, ij @ self._step, 0)], FAR_M).astype(np.float32)
+        """p (3, ...)：x、y、z 分开放。"""
+        at = 0.0
+        for v, low, n in zip(p, self.low, self.shape):
+            k = np.rint((v - low) / self.cell)
+            at = at * n + np.clip(k, 0, n - 1, out=k)
+        return self._flat[at.astype(np.int64)]
 
 
 def close_to(points: np.ndarray, p: np.ndarray, reach_m: float) -> np.ndarray:
@@ -149,7 +170,7 @@ def close_to(points: np.ndarray, p: np.ndarray, reach_m: float) -> np.ndarray:
     lo, hi = points.min(0) - reach_m, points.max(0) + reach_m
     idx = np.flatnonzero(np.all((p > lo) & (p < hi), axis=1))
     field = DistanceField(points, lo - 0.01, hi + 0.01, 0.008)
-    rough, miss = field(p[idx]), 1.75 * field.cell
+    rough, miss = field(p[idx].T), 1.75 * field.cell
     out[idx[rough < reach_m - miss]] = True
     ask = idx[np.abs(rough - reach_m) <= miss]
     out[ask] = cKDTree(points).query(p[ask], distance_upper_bound=reach_m)[0] < reach_m
@@ -176,24 +197,23 @@ class Cloud:
             self.miss = 1.75 * self.field.cell      # 格子里的距离最多差这么多（查的点和障碍点各取整一次）
 
     def rough(self, p: np.ndarray) -> np.ndarray:
-        """每个点到点云大约多远，只用来粗筛。"""
-        return self.field(p) if self.tree is not None else np.full(p.shape[:-1], FAR_M)
+        """p (3, ...)：每个点到点云大约多远，只用来粗筛。"""
+        return self.field(p) if self.tree is not None else np.full(p.shape[1:], FAR_M)
 
-    def near(self, p: np.ndarray, block: int = 256) -> np.ndarray:
+    def near(self, p: np.ndarray, far_m: float = FAR_M, block: int = 256) -> np.ndarray:
         """和 gap 一样，一次给很多组时分块算。"""
-        return np.concatenate([self.gap(p[i : i + block]) for i in range(0, len(p), block)]) if len(p) else np.zeros(0)
+        return np.concatenate([self.gap(p[:, i : i + block], far_m) for i in range(0, p.shape[1], block)]) if p.shape[1] else np.zeros(0)
 
-    def gap(self, p: np.ndarray) -> np.ndarray:
-        """p (N, M, 3)：每组 M 个点到点云的最小距离 (N,)，最多算到 FAR_M。"""
-        out = np.full(len(p), FAR_M)
-        if self.tree is None or not p.shape[1]:
+    def gap(self, p: np.ndarray, far_m: float = FAR_M) -> np.ndarray:
+        """p (3, N, M)：每组 M 个点到点云的最小距离 (N,)，最多算到 far_m：只想知道够不够远时给小一点，快得多。"""
+        out = np.full(p.shape[1], far_m)
+        if self.tree is None or not p.shape[2]:
             return out
         rough = self.field(p)
-        near = rough.min(1)
-        pick = (rough <= near[:, None] + 2.0 * self.miss) & (rough < FAR_M + self.miss)
-        i, j = np.nonzero(pick)
+        i, j = np.nonzero(rough <= np.minimum(rough.min(1) + 2.0 * self.miss, far_m + self.miss)[:, None])
         if len(i):
-            np.minimum.at(out, i, np.minimum(self.tree.query(p[i, j], distance_upper_bound=FAR_M)[0], FAR_M))
+            first = np.flatnonzero(np.diff(i, prepend=-1))          # i 是排好序的，每组的开头
+            out[i[first]] = np.minimum(np.minimum.reduceat(self.tree.query(p[:, i, j].T, distance_upper_bound=far_m)[0], first), far_m)
         return out
 
 
@@ -214,6 +234,7 @@ class CollisionChecker:
         self.camera_body = _box_points(*CAMERA_BOX, n=3) @ turn.T + np.array([-up, side, ahead])
         cad_cam = np.load(WRIST_CAM_PTS_PATH).astype(np.float64)[::4]
         self.camera_all = np.concatenate([cad_cam, self.camera_body, _box_points(*MOUNT_BOX, n=3)], axis=0)
+        self._palm = np.concatenate([_gripper_pts(), self.camera_all])
 
         # 固定工作台障碍盒（left_base 坐标系）：中立柱 + 咖啡机包络盒
         post = cfg.bench["post_box_left"]
@@ -233,7 +254,12 @@ class CollisionChecker:
         self.other_arm_y = float(cfg.safety.get("other_arm_y_limit_m", cfg.bench["other_arm_y_left"]))
         self.table_below_board = float(cfg.safety["table_below_board_m"])
 
-    def quick_batch(self, q: np.ndarray, opening_m: float, field: Callable[[np.ndarray], np.ndarray], *, carried: np.ndarray | None = None, stop_below: float = 0.0) -> np.ndarray:
+    def _above(self, p: np.ndarray) -> np.ndarray:
+        """p (3, ...) 离木板上表面的高度，同 cfg.height_above_board。"""
+        a, b, c, d = self.cfg.T_board_left[2]
+        return a * p[0] + b * p[1] + c * p[2] + d
+
+    def quick_batch(self, q: np.ndarray, opening_m: float, cloud: Cloud, *, carried: np.ndarray | None = None, stop_below: float = 0.0) -> np.ndarray:
         """一次粗查很多个关节构型 (N, 6)：连杆、夹爪和夹着的物体离固定障碍、点云够不够远。
 
         返回每个构型的余量（最近距离减去要求的距离，米），小于 stop_below 的不再往下算。用的是稀疏的点和格子，过了的还要细查。
@@ -250,12 +276,12 @@ class CollisionChecker:
             idx = np.flatnonzero(spare >= stop_below)
             if not len(idx):
                 break
-            T = poses[name][idx]
-            p = np.einsum("nij,mj->nmi", T[:, :3, :3], local) + T[:, None, :3, 3]
-            room = np.minimum(field(p).min(1) - gap_obs, p[..., 1].min(1) - self.other_arm_y)
-            room = np.minimum(room, self.cfg.height_above_board(p).min(1) + self.table_below_board - 0.004)
+            p = _placed(poses[name][idx], local)
+            span = p.min(2), p.max(2)
+            room = np.minimum(cloud.rough(p).min(1) - gap_obs, span[0][1] - self.other_arm_y)
+            room = np.minimum(room, self._above(p).min(1) + self.table_below_board - 0.004)
             for _, lo, hi in self.fixed_boxes:
-                room = np.minimum(room, np.linalg.norm(np.maximum(np.maximum(lo - p, p - hi), 0.0), axis=2).min(1) - gap_box)
+                room = np.minimum(room, _box_gaps(p, span, lo, hi, room + gap_box) - gap_box)
             spare[idx] = np.minimum(spare[idx], room)
         return spare
 
@@ -287,22 +313,12 @@ class CollisionChecker:
         return np.concatenate([pts[k] for k in ("link1", "link2", "link3", "link4", "link5", "link6", "gripper", "finger_l", "finger_r", "camera")], axis=0)
 
     def _base_gap(self, poses: dict[str, np.ndarray], p: np.ndarray) -> np.ndarray:
-        """p (N, M, 3) 离左臂自己的底座、大臂、小臂多远 (N,)，最多算到 FAR_M。"""
-        out = np.full(len(p), FAR_M)
+        """p (3, N, M) 离左臂自己的底座、大臂、小臂多远 (N,)，最多算到 CLOSE_M。"""
+        p, out = p.transpose(1, 2, 0), np.full(p.shape[1], CLOSE_M)
         for name, tree in self.base_trees.items():
             T = poses[name]
             local = np.matmul(p - T[:, None, :3, 3], T[:, :3, :3])
-            out = np.minimum(out, tree.query(local, distance_upper_bound=FAR_M)[0].min(1))
-        return out
-
-    def _boxes_gap(self, p: np.ndarray, need: float) -> dict[str, np.ndarray]:
-        """p (N, M, 3) 离每个固定障碍盒多远。先按整组点的外包盒算，够远的就不再逐点算。"""
-        lo_p, hi_p, out = p.min(1), p.max(1), {}
-        for name, lo, hi in self.fixed_boxes:
-            gap = np.linalg.norm(np.maximum(np.maximum(lo - hi_p, lo_p - hi), 0.0), axis=1)
-            for i in np.flatnonzero(gap < need):
-                gap[i] = _box_gap(p[i], lo, hi)
-            out[name] = gap
+            out = np.minimum(out, tree.query(local, distance_upper_bound=CLOSE_M)[0].min(1))
         return out
 
     def gaps(self, q: np.ndarray, opening_m: float | np.ndarray, *, cloud: Cloud | None = None, carried: np.ndarray | None = None,
@@ -314,16 +330,16 @@ class CollisionChecker:
         poses = self.kin.fk_batch(q)
         width = np.round(np.clip(np.broadcast_to(opening_m, len(q)), 0.0, 0.10) * 1000).astype(int)
         own = {w: np.vstack(_finger_pts(int(w))) for w in np.unique(width)}
-        hands = np.stack([own[w] for w in width]) if len(own) > 1 else next(iter(own.values()))
-        at = lambda name, local: np.matmul(local, poses[name][:, :3, :3].transpose(0, 2, 1)) + poses[name][:, None, :3, 3]       # noqa: E731
-        body = np.concatenate([*(at(n, self.links[n]) for n in ("link3", "link4", "link5", "link6")), at("link6", _gripper_pts()), at("link6", self.camera_all)], axis=1)
-        fingers, upper = at("link6", hands), at("link2", self.links["link2"])
+        body = np.concatenate([*(_placed(poses[n], self.links[n]) for n in ("link3", "link4", "link5", "link6")), _placed(poses["link6"], self._palm)], axis=2)
+        fingers, upper = np.empty((3, len(q), len(next(iter(own.values()))))), _placed(poses["link2"], self.links["link2"])
+        for w, local in own.items():
+            fingers[:, width == w] = _placed(poses["link6"][width == w], local)
         (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
 
         def over(p: np.ndarray) -> np.ndarray:
-            return (p[..., 0] > x0 - BOARD_EDGE_M) & (p[..., 0] < x1 + BOARD_EDGE_M) & (p[..., 1] > y0 - BOARD_EDGE_M) & (p[..., 1] < y1 + BOARD_EDGE_M)
+            return (p[0] > x0 - BOARD_EDGE_M) & (p[0] < x1 + BOARD_EDGE_M) & (p[1] > y0 - BOARD_EDGE_M) & (p[1] < y1 + BOARD_EDGE_M)
 
-        high_b, high_f = self.cfg.height_above_board(body), self.cfg.height_above_board(fingers)
+        high_b, high_f = self._above(body), self._above(fingers)
         limits = self.kin.rig.joint_limits
         out = {
             "hard_margin": np.minimum(q - limits[:, 0], limits[:, 1] - q).min(1),
@@ -331,24 +347,25 @@ class CollisionChecker:
             "table_gap": np.minimum(high_b.min(1), high_f.min(1)) + self.table_below_board,
             "finger_board_gap": np.minimum(np.where(over(fingers), high_f, 1.0).min(1), 1.0),
             "body_board_gap": np.minimum(np.where(over(body), high_b, 1.0).min(1), 1.0),
-            "other_arm_gap": np.minimum(np.minimum(body[..., 1].min(1), fingers[..., 1].min(1)), upper[..., 1].min(1)) - self.other_arm_y,
-            "cam_self_gap": self._base_gap(poses, at("link6", self.camera_body)),
+            "other_arm_gap": np.minimum(np.minimum(body[1].min(1), fingers[1].min(1)), upper[1].min(1)) - self.other_arm_y,
+            "cam_self_gap": self._base_gap(poses, _placed(poses["link6"], self.camera_body)),
         }
-        for name, gap in self._boxes_gap(np.concatenate([body, fingers, upper], axis=1), FAR_M).items():
-            out[f"{name}_gap"] = gap
+        parts = [(p, (p.min(2), p.max(2))) for p in (body, fingers, upper)]
+        for name, lo, hi in self.fixed_boxes:
+            out[f"{name}_gap"] = np.min([_box_gaps(p, span, lo, hi, CLOSE_M) for p, span in parts], axis=0)
         if cloud is not None:
-            out["finger_obs_gap"], out["body_obs_gap"] = cloud.gap(fingers), cloud.gap(body)
+            out["finger_obs_gap"], out["body_obs_gap"] = cloud.gap(fingers, CLOSE_M), cloud.gap(body, CLOSE_M)
             out["obs_gap"] = np.minimum(out["finger_obs_gap"], out["body_obs_gap"])
         if target is not None:
-            out["target_gap"] = np.minimum(target.gap(fingers), target.gap(body))
+            out["target_gap"] = np.minimum(target.gap(fingers, CLOSE_M), target.gap(body, CLOSE_M))
         if carried is not None:
-            c = at("link6", carried)
-            low = self.cfg.height_above_board(c)
+            c = _placed(poses["link6"], carried)
+            low, span = self._above(c), (c.min(2), c.max(2))
             out["carry_floor_gap"] = np.where(over(c), low, low + self.table_below_board).min(1)
-            out["carry_box_gap"] = np.min(list(self._boxes_gap(c, FAR_M).values()), axis=0)
+            out["carry_box_gap"] = np.min([_box_gaps(c, span, lo, hi, CLOSE_M) for _, lo, hi in self.fixed_boxes], axis=0)
             out["carry_self_gap"] = self._base_gap(poses, c)
             around = carried_cloud or cloud
-            out["carry_obs_gap"] = around.gap(c) if around is not None else np.full(len(q), FAR_M)
+            out["carry_obs_gap"] = around.gap(c, CLOSE_M) if around is not None else np.full(len(q), CLOSE_M)
         return out
 
     def check_states(self, q: np.ndarray, opening_m: float | np.ndarray, *, cloud: Cloud | None = None, min_obs_gap: float | None = None,

@@ -359,7 +359,7 @@ class PickToBasketPlanner:
     def _basket_route(self, scene: ScenePerception, q_home: np.ndarray, q_grasp: np.ndarray, lift: list[np.ndarray], vias: list[np.ndarray], opening: float,
                       carried: np.ndarray, cloud: Cloud, sight: BoardSight, stats: collections.Counter, limit: int = 8) -> dict[str, Any] | None:
         """从抬起的位置到篮子：先成批粗筛，再按代价从小到大细查全程，返回第一个走得通的。"""
-        q_lift, field, hull = lift[-1], cloud.rough, _thin(carried, 0.018, 90)
+        q_lift, hull = lift[-1], _thin(carried, 0.018, 90)
         found = self._drop_poses(scene.basket, q_lift, hull)
         if found is None:
             stats["basket_ik"] += 1
@@ -372,7 +372,7 @@ class PickToBasketPlanner:
             room = np.full(len(idx), np.inf)
             for q, width, body in ((lo, opening, hull), (hi, opening, hull), (lo, open_m, None)):
                 on = room >= 0.0
-                room[on] = np.minimum(room[on], quick(q[idx[on]], width, field, carried=body))
+                room[on] = np.minimum(room[on], quick(q[idx[on]], width, cloud, carried=body))
             keep += idx[room >= 0.0].tolist()
             spare += room[room >= 0.0].tolist()
             if sum(v >= ROOMY_M for v in spare) >= 30:
@@ -384,7 +384,7 @@ class PickToBasketPlanner:
         def room_on_way(q0: np.ndarray, targets: np.ndarray, width: float, body: np.ndarray | None, n: int = 14) -> np.ndarray:
             a = np.linspace(0.0, 1.0, n + 1)[1:-1, None]
             Q = np.broadcast_to(q0, targets.shape)[:, None] + (targets - q0)[:, None] * a
-            return quick(Q.reshape(-1, 6), width, field, carried=body).reshape(len(targets), -1).min(1)
+            return quick(Q.reshape(-1, 6), width, cloud, carried=body).reshape(len(targets), -1).min(1)
 
         keep, near = np.array(keep), np.array(spare)
         first = np.argsort(np.where(near >= ROOMY_M, 0.0, 1.0) + cost[keep], kind="stable")[:120]
@@ -488,7 +488,7 @@ class PickToBasketPlanner:
             from_q = np.array([points[k] for k in ks])
             a = np.linspace(0.0, 1.0, 26)[1:-1, None]
             way = from_q[:, None] + (q_home - from_q)[:, None] * a
-            room = self.checker.quick_batch(way.reshape(-1, 6), opening, cloud.rough).reshape(len(ks), -1).min(1)
+            room = self.checker.quick_batch(way.reshape(-1, 6), opening, cloud).reshape(len(ks), -1).min(1)
             for j in sorted(np.flatnonzero(room >= 0.0), key=lambda j: (room[j] < ROOMY_M, ks[j]))[:6]:
                 if self.checker.check_segment(from_q[j], q_home, opening, step_rad=0.04, cloud=cloud)[0]:
                     return [*first, *points[1 : ks[j] + 1], q_home.copy()]
