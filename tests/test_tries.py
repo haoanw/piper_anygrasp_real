@@ -1,15 +1,19 @@
 """离线验证：一个物体试够 3 次就先跳过，说清楚原因；人再点一次开始、或者把它挪了地方，就重新给机会。没抓走却不见了的，也要记着。"""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party")]
 
+from anygrasp_real import brain as B  # noqa: E402
 from anygrasp_real.brain import TRIES_PER_OBJECT, Brain  # noqa: E402
+from anygrasp_real.grasp import Proposals  # noqa: E402
 from anygrasp_real.perception import DetectedObject  # noqa: E402
 
 RNG = np.random.default_rng(1)
@@ -52,6 +56,19 @@ def test_skipped_after_three_but_still_choosable():
     assert nxt.plan is None and not nxt.why and "没抓起来" in nxt.notes[one["id"]] and "往木板中间挪" in nxt.notes[one["id"]]
     (now,) = bench.brain.listed()
     assert now["state"] == "free" and now["note"] == nxt.notes[one["id"]]          # 网页上还能选它
+
+
+@pytest.mark.parametrize("cut, score, goes", [(True, 0.4, False), (True, 0.9, True), (False, 0.4, True)])
+def test_half_seen_things_are_only_taken_when_sure(monkeypatch, cut, score, goes):
+    """有一截在画面外、把握又不大的：不去碰它，说清楚往哪挪。拍全了的，把握不大也试一试。"""
+    b = (bench := Bench()).brain
+    (one,) = bench.look(thing_at(0.30, 0.20, cut=cut), idle=True)
+    assert one["edge"] == ("左" if cut else "")
+    b.cfg, b.kin, b.pretend, b._crew, b.scene.solid = None, None, False, ThreadPoolExecutor(1), lambda cfg: None
+    monkeypatch.setattr(B, "_work", lambda *_: Proposals([SimpleNamespace(worth=score, score=score)], np.zeros((1, 3))))
+    why: dict[int, str] = {}
+    assert [t.id for (t,), *_ in b._in_turn(None, b.things, b.things, None, [np.zeros(6)], why)] == ([one["id"]] if goes else [])
+    assert goes != ("画面左边" in why.get(one["id"], "") and "往木板中间挪" in why[one["id"]])
 
 
 def test_a_new_start_gives_new_tries_and_remembers_the_bad_grasps():

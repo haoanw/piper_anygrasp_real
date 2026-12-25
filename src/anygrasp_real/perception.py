@@ -76,10 +76,11 @@ class DetectedObject:
         return float(self.high[2])
 
     @functools.cached_property
-    def cut_off(self) -> bool:
-        """有一部分伸出了 cam_high 的画面，形状看不全。"""
+    def cut_off(self) -> str:
+        """从 cam_high 画面的哪边伸出去了一截、形状看不全：左、右、上、下；全在画面里是空的。"""
         m = self.mask_high
-        return bool(m[0].any() or m[-1].any() or m[:, 0].any() or m[:, -1].any())
+        side, out = max((("左", m[:, 0]), ("右", m[:, -1]), ("上", m[0]), ("下", m[-1])), key=lambda e: int(e[1].sum()))
+        return side if out.any() else ""
 
     @functools.cached_property
     def points_left(self) -> np.ndarray:

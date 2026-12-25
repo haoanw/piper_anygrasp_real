@@ -35,6 +35,7 @@ from .visualize import render_overview
 
 TRIES_PER_OBJECT = 3
 SURE = 0.90                # 划算到这个程度（见 GraspCandidate.worth）就不再比较别的物体，直接抓
+HALF_SEEN = 0.50           # 有一截伸出了画面的，把握不到这么多就不抓：仿真里 18 次只成 3 次，多半是把它推下木板
 WORTH = 0.75               # 指定了顺序时，没这么划算的先放一放：等压着它、挨着它的拿走了，把握就高了
 PLAN_S = 6.0               # 一个物体最多花这么久找路线
 STILL_LOOKS = 5             # 伸进来的东西连着这么多眼（每眼隔半秒）一动不动，就当它是放下的物体
@@ -95,7 +96,7 @@ class Stage:
     """认完一张照片的结果：木板上有哪些物体。"""
 
     number: int                        # 第几次认的
-    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、note、part_of、also
+    objects: list[dict[str, Any]]      # id、name、outline、at、mm、state、why、note、edge、part_of、also
     info: dict[str, Any]               # 给网页看的数
     fate: str = ""                     # 刚抓过的那个：gone 不在了 | part 拿走了一部分 | left 还在 | new 没夹住，木板上又多出了好几个认不准的，其中一个多半就是它
     back: list[int] = dataclasses.field(default_factory=list)      # 以为拿走了、其实还在的
@@ -139,7 +140,7 @@ class Glance:
 
 
 def _cut_hint(o: DetectedObject) -> str:
-    return "。它有一部分在相机画面外，往木板中间挪一挪就好抓了" if o.cut_off else ""
+    return f"。它从画面{o.cut_off}边伸出去了一截，往木板中间挪一挪就好抓了" if o.cut_off else ""
 
 
 def color_name(bgr: np.ndarray) -> str:
@@ -369,7 +370,7 @@ class Brain:
             outline, at = _outline(t.obj.mask_high)
             out.append({
                 "id": t.id, "name": t.name, "outline": outline, "at": at, "mm": [round(float(v) * 1000) for v in [*(t.obj.high - t.obj.low)[:2], t.obj.height_m]],
-                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "note": t.note, "part_of": t.part_of, "also": t.also,
+                "state": "done" if t.gone else "cant" if t.why else "free", "why": t.why, "note": t.note, "edge": t.obj.cut_off, "part_of": t.part_of, "also": t.also,
             })
         return out
 
@@ -542,12 +543,14 @@ class Brain:
 
     def _in_turn(self, last: Thing | None, todo: list[Thing], there: list[Thing], wanted: list[int] | None, start: list[np.ndarray], why: dict[int, str]) -> Iterator[tuple[list[Thing], ScenePerception, DetectedObject]]:
         """按顺序给出要试的物体（算好了抓法）。没把握的都放到后面，最划算的先来：压在上面的、不会带动别人的，自然排在前头。last: 正被拿走的。"""
-        def ready(t: Thing, got: Proposals) -> bool:
+        def ready(t: Thing, obj: DetectedObject, got: Proposals) -> bool:
             if self.pretend:                   # 空跑：手指离木板远一点，别碰到板上的东西
                 got = dataclasses.replace(got, candidates=[c for c in got.candidates if float(self.cfg.height_above_board(np.asarray(c.tip_left)[None])[0]) > PRETEND_M])
+            elif obj.cut_off and got.candidates and got.candidates[0].score < HALF_SEEN:
+                got = dataclasses.replace(got, candidates=[], reason="没拍全，没把握抓住")
             t.grasps = got
             if not got.candidates:
-                why[t.id] = got.reason + _cut_hint(t.obj)
+                why[t.id] = got.reason + _cut_hint(obj)
             return bool(got.candidates)
 
         if not todo:
@@ -567,7 +570,7 @@ class Brain:
             good = lambda t: not t.failed and seen(t) and jobs[t.id].done() and _sure(jobs[t.id].result())        # noqa: E731
             order.sort(key=lambda t: -jobs[t.id].result().candidates[0].worth if good(t) else 0.0)
         for t in order:
-            if not ready(t, jobs[t.id].result()):
+            if not ready(t, t.obj, jobs[t.id].result()):
                 continue
             if t.grasps.candidates[0].worth >= WORTH if wanted is not None else t.grasps.candidates[0].worth >= SURE and not t.failed and seen(t):
                 yield [t], scene, t.obj
@@ -579,7 +582,7 @@ class Brain:
         # 都不行时，把挨在一起的当成一个整体来抓
         for g in _joined(todo):
             whole = _as_one(g)
-            if ready(g[0], _work(self.cfg, self.kin, later, whole)):
+            if ready(g[0], whole, _work(self.cfg, self.kin, later, whole)):
                 yield g, scene, whole
 
     def _hidden_from(self, q: np.ndarray, opening_m: float = 0.08) -> np.ndarray:

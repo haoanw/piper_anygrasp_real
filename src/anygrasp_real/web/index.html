@@ -397,11 +397,10 @@ function drawLine(running) {
     });
     return;
   }
-  const list = free;
-  if (same($("line"), ["wait", list.map(o => [o.id, o.outline]), picks, look, ready, s.busy])) return;
-  if (!list.length) { $("line").replaceChildren(...(all.length || !s.stage.objects ? [] : [el("ol", {}, ...Array.from({ length: 3 }, () => el("li", { className: "ghost" })))])); shown = new Set(); return; }
-  const k = innerWidth < 760 ? .95 : list.length > 8 ? 1 : 1.2;
-  $("line").replaceChildren(el("ol", { className: picks.length ? "some" : "" }, ...list.map(o => {
+  const list = free, line = $("line");
+  if (same(line, ["wait", list.map(o => [o.id, o.outline]), picks, look, ready, s.busy, line.clientHeight, line.clientWidth])) return;
+  if (!list.length) { line.replaceChildren(...(all.length || !s.stage.objects ? [] : [el("ol", {}, ...Array.from({ length: 3 }, () => el("li", { className: "ghost" })))])); shown = new Set(); return; }
+  const all_of_them = k => el("ol", { className: picks.length ? "some" : "" }, ...list.map(o => {
     const b = sticker(o, k), n = picks.indexOf(o.id) + 1;
     b.append(n ? el("b", { textContent: n }) : el("i"));
     b.classList.toggle("on", !!n);
@@ -411,7 +410,11 @@ function drawLine(running) {
     b.setAttribute("aria-label", (n ? `第 ${n} 个抓，点一下不抓它：` : "点一下选它：") + size(o));
     link(b, o);
     return el("li", {}, b);
-  })));
+  }));
+  for (const k of innerWidth < 760 ? [.95] : [1.2, 1, .85, .7, .55]) {           // 放得下的最大的那种，不压住上面的字和下面的速度
+    line.replaceChildren(all_of_them(k));
+    if (line.firstChild.offsetHeight <= line.clientHeight) break;
+  }
   shown = new Set(list.map(o => o.id));
 }
 
@@ -444,9 +447,10 @@ function situation() {
   if (s.scene_info?.basket_found === false && s.arm.pose !== "away" && all.length) return { title: "没看到竹篮", hint: "把竹篮放回木板右边，再重新看一遍。", bad: true, act: "look" };
   const up = s.arm.pose === "folded" ? "左臂现在趴着，开始后会先慢慢起来。" : "";
   if (n) return { title: `抓这 ${n} 个`, hint: `${n > 1 ? "按编号的顺序抓，" : ""}别的不碰。${up}`, act: go, link: "clear" };
-  const tried = free.filter(o => o.note).length;
+  const tried = free.filter(o => o.note).length, out = [...free, ...cant].filter(o => o.edge), dark = cant.filter(o => !o.edge).length;
+  const half = out.length ? `画面${out[0].edge}边有 ${out.length} 个没拍全，往木板中间挪一挪才好抓。` : "";
   if (tried && tried === free.length) return { title: `还剩 ${tried} 个没抓起来`, hint: `${tried > 1 ? "都" : ""}${free[0].note}。${up}`, act: go, word: "再试一次" };
-  if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : ""}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${cant.length ? `虚线的 ${cant.length} 个抓不了，点它看原因。` : ""}${up}`, act: go };
+  if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${half || (free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : "")}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${dark ? `虚线的 ${dark} 个抓不了，点它看原因。` : ""}${up}`, act: go };
   if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}` };
   return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}`, link: s.lift?.touched || up ? "" : "measure" };
 }
