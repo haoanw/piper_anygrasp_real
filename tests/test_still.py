@@ -120,11 +120,11 @@ class Eyes:
     def rest(self, seconds):
         self.t += seconds
 
-    def aim(self, glimpse=None):
+    def aim(self, glimpse=None, veiled=False):
         lower = self.pipe.kin.fk_link6(OVER_BOARD)
         lower[:3, 3] -= 0.05 * CFG.T_left_board[:3, 2]
         plan = SimpleNamespace(approach_path=[OVER_BOARD, self.pipe.kin.nudge(OVER_BOARD, lower)], lift_path=[OVER_BOARD], obj=SimpleNamespace(mask_high=MASK, height_m=0.03))
-        got = self.pipe._aim(self, plan, np.zeros(3), Path("/nonexistent"), glimpse)
+        got = self.pipe._aim(self, plan, np.zeros(3), Path("/nonexistent"), glimpse, veiled)
         return None if got is None else self.pipe._tip(got[0][-1]) - self.pipe._tip(plan.approach_path[-1])
 
 
@@ -182,6 +182,11 @@ def test_a_photo_on_the_way_when_the_arm_will_hide_the_thing():
     assert cover(way.at(taken[0]))[mask].mean() <= COVERED < cover(way.at(taken[0] + 0.45))[mask].mean()      # 快要挡住之前才拍
     assert go(lambda: {"cam_high": photo(frame="left")}) == (taken, "gone")
     assert go(lambda: 1 / 0)[1] == "hidden"                                        # 相机没出图：当没看见
+    there, back = path, rounded([OVER_BOARD, CFG.left_arm.look, OVER_BOARD])        # 出发时也挡着，路上让开了一会儿：趁那时候拍
+    path, way = back, timed(back, pipe.speed, pipe.accel)
+    late, seen = go(lambda: {"cam_high": photo(thing, frame="left")})
+    assert len(late) == 1 and seen == "here" and cover(way.at(0.0))[mask].mean() > COVERED >= cover(way.at(late[0]))[mask].mean()
+    path, way = there, timed(there, pipe.speed, pipe.accel)
     pipe._before_covered = lambda *a: 1 / 0
     assert go(None) == ([], "hidden")
 
@@ -192,3 +197,5 @@ def test_the_earlier_look_decides_when_the_arm_is_in_the_way():
     assert e.aim(gone) is not None                                                  # 停稳了看得见，就听后来这张的
     e.pipe._seen_standing = lambda *a: ("hidden", np.zeros(3))
     assert e.aim(gone) is None and e.aim(here) is not None and e.aim() is not None
+    blind = SimpleNamespace(result=lambda: ("hidden", np.zeros(3)))
+    assert e.aim(blind) is not None and e.aim(blind, veiled=True) is None and e.aim(here, veiled=True) is not None      # 它可能被碰动了：没看见就不伸下去

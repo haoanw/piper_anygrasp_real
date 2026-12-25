@@ -23,7 +23,7 @@ from scipy.spatial import cKDTree
 
 from .board import Place, find_board, still_there
 from .cameras import CameraView
-from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before, arm_pixels, slid, unmoving
+from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_M, NEW_PX, SAME_PX, After, Before, arm_pixels, big_enough, slid, unmoving
 from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .grasp import Proposals, propose_grasps, solid_of
@@ -42,6 +42,7 @@ BARE_M = 0.005             # 比板面高不到这么多，就是空的
 HIDDEN = 0.25              # 松手时手臂会挡住物体的这么多，就没法当场确认它动没动
 NEARBY_M = 0.10            # 离下一个要抓的物体这么近的东西，也要确认没动过
 CLOSE_M = 0.03             # 离刚抓走的物体这么近，就可能被带着动了，得看见了才算没动
+FRESH_PX = 40              # 挪过来的、露出来的东西至少这么大一片；再小的多半是深度在晃
 SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
 MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的就不算数了
@@ -71,6 +72,7 @@ class Thing:
     grasps: Proposals | None = None
     stamp: int = dataclasses.field(default_factory=_new_stamp)     # 挪了地方、变了样子就换一个新的
     known: dict[frozenset[int], Future] = dataclasses.field(default_factory=dict)      # 旁边有哪些东西（stamp）→ 那时候的抓法，可能还在后台算
+    moved: bool = False                # 松手时看到它被碰动了：重新认过以前，先抓别的
 
     @functools.cached_property
     def dots(self) -> np.ndarray:
@@ -130,9 +132,10 @@ class Glance:
 
     ok: bool
     gone: bool                         # 刚抓的已经不在原处
-    why: str = ""
+    why: str = ""                      # 有什么变了；ok 也可能有，只是不碍着下一个
     shift_m: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(3))      # 下一个物体挪了多少（left_base）
     hand: bool = False                 # 有又高又大的东西伸进来了，多半是人手
+    veiled: bool = False               # 下一个挨着刚抓的，又被手臂挡住了，看不出动没动：伸下去之前要看见它没动才行
 
 
 def _cut_hint(o: DetectedObject) -> str:
@@ -261,7 +264,7 @@ class Brain:
         self._crew = ThreadPoolExecutor(HANDS, thread_name_prefix="grasps")
         self._taken = 0                                   # 上次认完以后拿走了几个
         self._tall: np.ndarray | None = None              # 上一眼看到有东西伸进来时的高度，比一比就知道它动不动
-        self._coming: int | None = None                   # 提前算好的下一个是谁：松手时那一眼要看它还在不在、动没动
+        self._coming: tuple[PlannedPickAndPlace, int] | None = None      # 提前算好的下一个怎么抓、是谁：松手时那一眼要看它还在不在、动没动，路上有没有多出东西
         self._still = 0                                   # 它连着几眼没动了
 
     def warm_up(self) -> bool:
@@ -388,7 +391,7 @@ class Brain:
                 t = dataclasses.replace(t, failed=[], tries=0)
             same = now is not None and t.known and _unmoved(now, t.obj, o, [x.obj for x in self.things])
             fresh = {} if same else {"stamp": _new_stamp(), "known": {}}
-            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, **fresh))
+            kept.append(dataclasses.replace(t, obj=o, color=color[id(o)], gone=False, sure=True, why="", part_of=None, cut=cut[id(o)], also=[], grasps=None, moved=False, **fresh))
 
         def pair(things: list[Thing], fits) -> None:
             """一对一配起来，fits(物体, 新照片里的) 越小越像，None 是不可能。"""
@@ -479,7 +482,7 @@ class Brain:
         self._coming, last = None, next((t for t in self.things if t.id == leaving), None)
         there = [t for t in self.things if not t.gone and t is not last]
         why, notes = {t.id: t.why for t in there if t.why}, {t.id: t.note for t in there if t.note}
-        todo = [t for t in there if not t.why and not t.note and (wanted is None or t.id in wanted)]
+        todo = [t for t in there if not t.why and not t.note and not t.moved and (wanted is None or t.id in wanted)]
         if leaving is None or self._taken < OFTEN:
             for things, scene, obj in self._in_turn(last, todo, there, wanted, start, why):
                 t1, t = time.monotonic(), things[0]
@@ -500,7 +503,7 @@ class Brain:
                     text += f"（排在它前面的 {len(before)} 个现在不好抓，放到后面）"
                 summary = {**plan.to_summary(), "object_label": name, "object_id": t.id, "ok": True}
                 plan.surroundings = np.vstack([target.obstacle_points_left[::3], t.grasps.body_left[::4]]).astype(np.float32)
-                self._coming = t.id if leaving is not None else None
+                self._coming = (plan, t.id) if leaving is not None else None
                 if len(things) == 1:                      # 它多半能拿走：趁手臂在动，把剩下的先算好
                     self._ask(self._after(scene, t), [x for x in todo if x is not t], [x for x in there if x is not t])
                 return Next(t.id, name, plan, why, notes, text, summary, [x.id for x in things[1:]])
@@ -594,14 +597,14 @@ class Brain:
         if not act:
             check_light(view)
         look = self._compare(view, q, opening_m, taken, upcoming)
-        if not firm and not act and not (look.ok and last is not None and last.sure and last.obj.height_m >= 2 * BARE_M):
+        if not firm and not act and not (look.ok and not look.why and last is not None and last.sure and last.obj.height_m >= 2 * BARE_M):
             return dataclasses.replace(look, ok=False, gone=False, why=look.why or "照片里看不清原来的地方")
         if last is not None and (look.gone or act):
             self._take(last)
         return look if look.hand or not act else Glance(True, True)
 
     def _compare(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None, upcoming: int | None) -> Glance:
-        upcoming = self._coming if upcoming is None and taken is not None else upcoming
+        plan, upcoming = self._coming if upcoming is None and taken is not None and self._coming is not None else (None, upcoming)
         view = dataclasses.replace(view, T_left_cam=self.cfg.T_board_left @ view.T_left_cam)
         now = self.before.after(view, self._hidden_from(q, opening_m))
         there = [t for t in self.things if not t.gone]
@@ -614,42 +617,63 @@ class Brain:
             self._still = self._still + 1 if unmoving(now.rise, before, board & ~now.hidden) else 0
             hand = now.reached_into(board) and self._still < STILL_LOOKS
             return Glance(False, False, "有东西伸到木板上方了" if hand else "有物体被碰动了", hand=hand)
-        self._still = 0
+        self._still, changed, blind = 0, "", np.zeros((0, 3))          # changed: 变了的。下一个已经定好了怎么抓，就看碍不碍着它；没定好，变了就得重新认
         if last is not None:
             m = last.obj.mask_high & ~now.hidden
             last.sure = bool(m.sum() > 0.4 * last.obj.mask_high.sum())      # 手臂挡住了原来的地方：先信手指的读数，下次认的时候再核对
             if last.sure:
-                h = now.height[m]
-                low = float(np.nanmean(np.abs(h) < max(BARE_M, 0.3 * last.obj.height_m))) if np.isfinite(h).any() else 0.0
-                others = np.logical_or.reduce([t.obj.mask_high for t in there if t is not last] or [np.zeros_like(m)])
-                if last.obj.height_m < 2 * BARE_M:           # 薄的看高度分不清，看图案
-                    look = now.look(last.obj.mask_high, others)
-                    low = 0.0 if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4 else 1.0
-                if low < 0.7:
-                    return Glance(False, False, "原来的地方还有东西")
+                h, fell = (v[m][np.isfinite(v[m])] for v in (now.height, -now.rise))
+                if last.obj.height_m < 2 * BARE_M or len(h) < 0.4 * m.sum():       # 薄的看高度分不清，手臂旁边常常没有深度：看图案
+                    others = np.logical_or.reduce([t.obj.mask_high for t in there if t is not last] or [np.zeros_like(m)])
+                    if now.still_at(last.obj.mask_high, others):
+                        return Glance(False, False, "原来的地方还有东西")
+                    if last.obj.height_m >= 2 * BARE_M:      # 下面还有没有东西看不出来：先当它还占着那里
+                        changed, blind = "原来的地方没有深度", last.obj.points_left
+                elif float((np.abs(h) < max(BARE_M, 0.3 * last.obj.height_m)).mean()) < 0.7:
+                    if len(fell) < 0.4 * m.sum() or float((fell > max(BARE_M, 0.3 * float(last.obj.high[2] - last.obj.low[2]))).mean()) < 0.7:
+                        return Glance(False, False, "原来的地方还有东西")
+                    changed = "下面还有东西"                # 整片都矮下去一截：拿走了，原来压在下面的露了出来
             gone_masks.append(last.obj.mask_high)
             there.remove(last)
         everything = np.logical_or.reduce([t.obj.mask_high for t in self.things] or [np.zeros(view.depth_m.shape, bool)])
         extra = now.new_things(board & ~cv2.dilate(everything.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool))
         if extra > NEW_PX:
-            return Glance(False, True, "木板上多出了东西")
-        shift = np.zeros(3)
+            changed = "木板上多出了东西"
+        shift, veiled = np.zeros(3), False
         near = [t for t in there if up is None or t is up or _gap(t.obj, up.obj) < NEARBY_M]
         for t in sorted(near, key=lambda t: t is not up):
+            if changed and plan is None:
+                break
             others = np.logical_or.reduce([x.obj.mask_high for x in there if x is not t] + gone_masks + [np.zeros(view.depth_m.shape, bool)])
             look = now.look(t.obj.mask_high, others)
             if look.seen <= (0.75 if t.cut and last is None else SOME):          # 手臂边上只露出一小条的，看不准
                 if t is up and last is not None and _gap(t.obj, last.obj) < CLOSE_M:
-                    return Glance(False, True, "手臂挡住了下一个物体")
+                    if plan is None:
+                        return Glance(False, True, "手臂挡住了下一个物体")
+                    veiled = True
                 continue                             # 看不见，但离刚抓的那个远，不会被碰到
             px = float(np.hypot(*look.shift_px))
             if not look.same or (px > SAME_PX * 2 and t is not up):
-                return Glance(False, True, "有物体被碰动了")
-            if t is up and px > SAME_PX:
+                t.moved, changed = plan is not None, "有物体被碰动了"
+                if t is up:
+                    return Glance(False, True, changed)
+            elif t is up and px > SAME_PX:
                 shift = self._on_board(view, t, look.shift_px)
                 if float(np.linalg.norm(shift)) > MAX_MOVED_M / 2:
                     return Glance(False, True, "下一个物体被碰动了")
-        return Glance(True, True, shift_m=shift)
+        if changed and (plan is None or not self.planner.still_free(plan, np.vstack([blind, self._fresh(view, now, gone_masks, board)]))):
+            return Glance(False, True, changed)
+        return Glance(True, True, changed, shift_m=shift, veiled=veiled)
+
+    def _fresh(self, view: CameraView, now: After, gone_masks: list[np.ndarray], board: np.ndarray) -> np.ndarray:
+        """认物体的那张照片里没有、现在冒出来的点（left_base）：挪过来的、多出来的，还有原来压在下面、这会儿露出来的。"""
+        under = np.logical_or.reduce(gone_masks) & (now.height > BARE_M + 0.003)
+        new = big_enough(((now.rise > NEW_M) | under) & board & ~now.hidden, FRESH_PX)
+        ys, xs = np.nonzero(new & np.isfinite(view.depth_m))
+        z = view.depth_m[ys, xs]
+        p = np.column_stack([(xs - view.cx) * z / view.fx, (ys - view.cy) * z / view.fy, z])
+        p = p[one_per_cell(p, 0.004)] if len(p) else p
+        return apply(self.cfg.T_left_board @ view.T_left_cam, p)
 
     def _on_board(self, view: CameraView, t: Thing, px: np.ndarray) -> np.ndarray:
         """图上挪了 px 像素，在 left_base 里是水平方向的多少米（按物体顶面的高度算）。"""

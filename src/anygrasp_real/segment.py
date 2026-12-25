@@ -262,6 +262,7 @@ def sam_outlines(view: CameraView, cfg: BenchConfig, blocked: np.ndarray, step_p
 
 
 SHADOW_PX = 61              # 高的东西的影子，离它不会超过这么宽的一圈（30 像素，约 3 厘米）
+EDGE_COLOR, EDGE_M = 4.0, 0.004      # 边界两侧的颜色、高度都差不到这么多，就没有边（真机：东西的边颜色至少差 11；影子不到 2.5，高度也差不到 3 毫米）
 
 
 @dataclasses.dataclass
@@ -321,6 +322,17 @@ def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], heig
     return Candidates([o for o in own if not is_board(o)], lab, board, wood)
 
 
+def has_edge(mask: np.ndarray, lab: np.ndarray, height: np.ndarray, blocked: np.ndarray) -> bool:
+    """轮廓有没有真正的边：至少有一段，里外的颜色或者高度明显不同。影子、深度模糊鼓起来的一块是慢慢过渡的，没有边。"""
+    v, u = np.nonzero(mask)
+    box = (slice(max(0, v.min() - 6), v.max() + 7), slice(max(0, u.min() - 6), u.max() + 7))
+    m, x = mask[box], np.dstack([lab[box], np.nan_to_num(height[box]) * (EDGE_COLOR / EDGE_M)]).astype(np.float32)
+    out = ~m & ~blocked[box]
+    mean = lambda on: cv2.blur(x * on[..., None], (9, 9)) / np.maximum(cv2.blur(on.astype(np.float32), (9, 9)), 1e-3)[..., None]        # noqa: E731
+    step = (mean(m) - mean(out))[m & ~(cv2.erode(np.pad(m, 1).astype(np.uint8), np.ones((3, 3), np.uint8))[1:-1, 1:-1] > 0) & (cv2.blur(out.astype(np.float32), (9, 9)) > 0.05)]
+    return not len(step) or max(np.percentile(np.linalg.norm(step[:, :3], axis=1), 80), np.percentile(step[:, 3], 80)) >= EDGE_COLOR
+
+
 def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
     """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。height: (H, W) 高出板面的高度（米），没有深度处为 NaN。"""
     c = candidates(view, cfg, outlines, height, blocked)
@@ -329,7 +341,7 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
     masks = np.stack([o.mask for o in c.outlines])
     p = outline_net()(describe(masks, *(np.array([getattr(o, f) for o in c.outlines], dtype=np.float32) for f in ("score", "stable", "votes")), height, c.lab, blocked, c.board, c.wood))
     flat = masks[:, ::2, ::2].reshape(len(masks), -1).astype(np.float32)
-    return [masks[i] for i in choose(p, np.maximum(flat.sum(1), 1.0), flat @ flat.T)]
+    return [masks[i] for i in choose(p, np.maximum(flat.sum(1), 1.0), flat @ flat.T) if has_edge(masks[i], c.lab, height, blocked)]
 
 
 def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:

@@ -28,6 +28,7 @@ SURE_SCORE = 0.70          # 图案有这么像，高度说它不在了也不信
 FOLLOW_SCORE, FOLLOW_PX = 0.85, 9.0      # 旁边不远处图案又对上了，而且对得这么好：跟着挪过去抓
 FLAT_M = 0.012             # 比这矮的，深度相机分不清还在不在，只看图案
 REACH_PX = 14              # 往四周找多远
+SAME_COLOR = 12.0          # 颜色只差这么一点，说不准换没换东西
 
 
 @dataclasses.dataclass
@@ -95,10 +96,30 @@ def unmoving(rise: np.ndarray, before: np.ndarray | None, zone: np.ndarray) -> b
     return bool(tall.any()) and float((np.abs(now - was)[tall] > 0.02).mean()) < 0.05
 
 
+def _patches(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(每个像素属于第几片, 每片有多少像素)，第 0 片是空的。先去掉细条：物体边缘的深度本来就会晃。"""
+    _, label, stats, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)))
+    size = stats[:, cv2.CC_STAT_AREA]
+    size[0] = 0
+    return label, size
+
+
 def _biggest(m: np.ndarray) -> int:
-    """最大的一片有多少像素（先去掉细条：物体边缘的深度本来就会晃）。"""
-    m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    return int(max([0, *cv2.connectedComponentsWithStats(m)[2][1:, cv2.CC_STAT_AREA]]))
+    """最大的一片有多少像素。"""
+    return int(_patches(m)[1].max())
+
+
+def big_enough(m: np.ndarray, px: int) -> np.ndarray:
+    """只留下不少于 px 个像素的片。"""
+    label, size = _patches(m)
+    return (size >= px)[label]
+
+
+def _joined_to(arm: np.ndarray, m: np.ndarray, through: np.ndarray) -> np.ndarray:
+    """m 里经过 through 能和手臂连上的部分。"""
+    label = cv2.connectedComponents((arm | through).astype(np.uint8))[1]
+    mine = np.unique(label[arm])
+    return m & np.isin(label, mine[mine > 0])
 
 
 class Before:
@@ -127,14 +148,23 @@ class Before:
 
 class After:
     def __init__(self, before: Before, view: CameraView, arm: np.ndarray) -> None:
-        self.before, self.height = before, before._height(view)
+        self.before, self.view, self.height = before, view, before._height(view)
         self.pattern = _pattern(cv2.cvtColor(view.rgb_bgr, cv2.COLOR_BGR2GRAY))
         self.rise = self.height - before.height
-        # 和手臂连着的、一下子近了很多的地方，也是手臂（线缆、边缘的拖影）
-        near = (self.rise > 0.05) & ~arm
-        n, label = cv2.connectedComponents((near | arm).astype(np.uint8))
-        mine = np.unique(label[arm])
-        self.hidden = _grow(arm | (near & np.isin(label, mine[mine > 0])), 4) | before.hidden
+        # 和手臂连着的、一下子近了很多的地方，也是手臂（边缘的拖影、线缆）。手臂旁边的深度会缺一块，线缆常常隔着这一块
+        near, high = (self.rise > 0.05) & ~arm, (self.rise > 0.02) & ~arm
+        lost = np.isnan(self.height) & np.isfinite(before.height) & ~arm
+        thin = high & (cv2.morphologyEx(high.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (WIDE_PX, WIDE_PX))) == 0)
+        self.hidden = _grow(arm | _joined_to(arm, near, near) | _joined_to(arm, thin, thin | lost), 4) | before.hidden
+
+    def still_at(self, mask: np.ndarray, others: np.ndarray) -> bool:
+        """只看图案和颜色，mask 里原来的东西是不是还在（薄得看高度分不清，或者那里没有深度时用）。"""
+        look = self.look(mask, others)
+        if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4:
+            return True
+        core = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        at = core & ~self.hidden if (core & ~self.hidden).any() else mask
+        return float(np.linalg.norm(np.median(self.view.rgb_bgr[at], axis=0) - np.median(self.before.view.rgb_bgr[at], axis=0))) < SAME_COLOR
 
     def look(self, mask: np.ndarray, others: np.ndarray) -> Moved:
         """before 里占着 mask 这些像素的物体，现在怎么样了。others: 别的物体（包括刚拿走的）占的像素，不拿来比。"""
