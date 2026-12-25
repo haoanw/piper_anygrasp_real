@@ -16,7 +16,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
-from .board import Place, find_board
+from .board import Place, find_board, still_there
 from .cameras import CameraView
 from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, Before
 from .collision import CollisionChecker, close_to
@@ -199,6 +199,7 @@ class Brain:
     def __init__(self, cfg: BenchConfig) -> None:
         self.cfg = cfg = dataclasses.replace(cfg)    # 自己留一份：木板挪了地方，改的是这份
         self.place = Place()                         # 木板比标定时挪了多少
+        self._pads: Place | None = None              # 上次照着圆钉量到的，木板没动就不用再找
         self.kin = PiperKinematics(cfg.left_arm)
         self.checker = CollisionChecker(cfg, self.kin)
         self.planner = PickToBasketPlanner(cfg, self.kin, self.checker)
@@ -248,9 +249,13 @@ class Brain:
     def _find_board(self, view: CameraView, q: np.ndarray, opening_m: float) -> np.ndarray | None:
         """木板在桌上可以挪动，先看它现在在哪。挪了就返回旧的木板坐标系到新的变换；差得不多、或者看不清，就还按原来的，返回 None。"""
         T = np.linalg.inv(self.cfg.T_left_nominal)
-        pts, _ = dataclasses.replace(view, T_left_cam=T @ view.T_left_cam).unproject(z_min=0.14, z_max=1.50, in_left_base=True)
+        view = dataclasses.replace(view, T_left_cam=T @ view.T_left_cam)
+        if self._pads is not None and still_there(view, self._pads, self.cfg):
+            return None
+        pts, _ = view.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
         pts = pts[np.abs(pts[:, 2]) < 0.06][::2]
-        seen = find_board(pts[~close_to(apply(T, self.checker.all_arm_cloud(q, opening_m)), pts, 0.04)], self.cfg)
+        seen = find_board(view, pts[~close_to(apply(T, self.checker.all_arm_cloud(q, opening_m)), pts, 0.04)], self.cfg)
+        self._pads = seen if seen is not None and seen.exact else None
         if seen is None or seen.near(self.place):
             return None
         before, self.place = self.cfg.T_left_board, Place() if seen.near(Place()) else seen

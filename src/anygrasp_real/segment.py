@@ -274,18 +274,26 @@ class Candidates:
     wood: np.ndarray           # 木板的颜色
 
 
+def over_board(view: CameraView, cfg: BenchConfig, height: np.ndarray) -> np.ndarray:
+    """(H, W) 每个像素看到的那一点，是不是真在木板上方。站在远边的高东西，照片里会伸出木板的轮廓，按照片算就漏掉了。"""
+    vv, uu = np.mgrid[0 : height.shape[0], 0 : height.shape[1]]
+    ray = np.stack([(uu - view.cx) / view.fx, (vv - view.cy) / view.fy, np.ones(height.shape)], axis=-1) @ view.T_left_cam[:3, :3].T
+    o = view.T_left_cam[:3, 3]
+    return in_board((o + ((np.nan_to_num(height) - o[2]) / ray[..., 2])[..., None] * ray).reshape(-1, 3), cfg).reshape(height.shape)
+
+
 def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> Candidates:
     """去掉木纹、边框、影子、手臂，剩下的可能是物体、物体的零件，也可能是挨在一起的一堆。"""
     H, W = height.shape
     grow = lambda m, k: cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0      # noqa: E731
     board = polygon_mask((H, W), roi_polygon(view, cfg, 0.0))
     inner = cv2.erode(board.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
-    seen, h = np.isfinite(height), np.nan_to_num(height)
+    seen, h, above = np.isfinite(height), np.nan_to_num(height), over_board(view, cfg, height)
     lab = cv2.cvtColor(view.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
 
     def in_reach(o: Outline) -> bool:
         """不是手臂，也确实在木板上。散成几片、中间隔着的又不是更高的东西，也不会是一个物体。"""
-        if (o.mask & blocked).sum() > 0.25 * o.area or (o.mask & inner).sum() < 0.3 * o.area:
+        if (o.mask & blocked).sum() > 0.25 * o.area or (o.mask & (inner | above)).sum() < 0.3 * o.area:
             return False
         over = seen & (h > np.median(h[o.mask]) + 0.004)
         return apart(o.mask, blocked | over) < 0.1

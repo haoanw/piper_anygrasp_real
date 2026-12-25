@@ -206,9 +206,11 @@ class PickPipeline:
                 self.log(f"这张照片不可靠，重拍一次：{exc}")
                 self._wait_a_bit(arm, 0.5)
         if stage.board != self.board:
+            (dx, dy, turn), was = stage.board, self.board
             self.board = stage.board
-            self.cfg.place_board(*stage.board)
-            self.log(f"木板比标定时挪了 {np.hypot(*stage.board[:2]) * 100:.0f} 厘米、转了 {abs(np.degrees(stage.board[2])):.0f}°，按现在的位置找东西。" if any(stage.board) else "木板回到标定时的位置了。")
+            self.cfg.place_board(dx, dy, turn)
+            if np.hypot(dx - was[0], dy - was[1]) > 0.01 or abs(turn - was[2]) > np.radians(2.0):
+                self.log(f"木板比标定时挪了 {np.hypot(dx, dy) * 100:.0f} 厘米、转了 {abs(np.degrees(turn)):.0f}°，按现在的位置找东西。" if any(stage.board) else "木板回到标定时的位置了。")
         there = [o for o in stage.objects if o["state"] == "free"]
         self.log(f"识别完成（{stage.info['seconds']:.1f}s），木板上：{'、'.join(o['name'] for o in there) or '没有可抓的物体'}。")
         for o in stage.objects:
