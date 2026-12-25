@@ -553,12 +553,12 @@ class PickPipeline:
             self.log("没看清夹爪，按标定的位置伸下去。")
         else:
             off = float(np.linalg.norm(seen.extra))
-            text = f"照片里夹爪比计算的偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°"
+            text = f"照片里夹爪比{'平时多' if usual.any() else '计算的'}偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°"
             if seen.small:
                 want = seen.undo(want)
                 self.log(f"{text}，伸下去时补上。" + ("⚠️ 偏得比平时多，建议重新标定。" if off > USUAL_M else ""))
             else:
-                self.log(f"⚠️ {text}，太多了，没有补。标定可能变了（相机被碰过，或者螺丝松了），请检查。")
+                self.log(f"⚠️ {text}，太多了，没有照它补。可能认错了边缘；连着几次都这样，就是相机被碰过或者螺丝松了，请检查。")
                 seen = None
         if seen is None or not seen.clear:
             want[:, :3, 3] -= usual

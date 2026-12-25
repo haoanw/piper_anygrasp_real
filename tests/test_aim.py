@@ -75,6 +75,14 @@ def test_the_photo_still_corrects_sideways():
     np.testing.assert_allclose(went_to(pipe, arm), -(usual + side), atol=0.0018)
 
 
+def test_a_photo_that_disagrees_a_lot_is_not_believed():
+    pipe, arm = pipeline(0.005, np.zeros(3))
+    usual, s = pipe._usual_off(arm.q), sight(pipe, arm)
+    side = np.cross(s, UP)
+    pipe, arm = pipeline(0.005, usual + 0.012 * side / np.linalg.norm(side))
+    np.testing.assert_allclose(went_to(pipe, arm), -usual, atol=1e-4)                  # 只补平时的，不跟着照片跑
+
+
 def test_nothing_measured_nothing_seen_keeps_the_plan():
     pipe, arm = pipeline(0.0, np.zeros(3), photo=False)
     np.testing.assert_allclose(went_to(pipe, arm), np.zeros(3), atol=1e-12)

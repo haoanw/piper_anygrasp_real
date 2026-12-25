@@ -26,6 +26,7 @@ MIN_POINTS = 25            # 至少对上这么多个轮廓点才算数
 MAX_MISS_PX = 1.3          # 对好以后轮廓和边缘还差这么多，说明没对准
 MAX_SHIFT_M = np.array([0.020, 0.020, 0.012])      # 差得比这还多就不敢补了
 USUAL_M = 0.010            # 标定误差一般不超过这么多
+ODD_M = 0.008              # 平时偏多少量过以后，比平时多偏了这么多，多半是贴到了旁边东西的边缘上
 COVER_PX = 5               # 手腕相机挡住的地方，连同它的边缘，都不拿来对
 STEPS = [14, 11, 9, 7, 6, 5, 5, 5]                 # 每一轮在轮廓两边找多远（像素）
 
@@ -63,7 +64,9 @@ class Seen:
     @property
     def small(self) -> bool:
         """差得不太离谱，可以补。"""
-        return bool((np.abs(self.extra) <= MAX_SHIFT_M).all())
+        if self.usual.any():
+            return float(np.linalg.norm(self.extra)) <= ODD_M
+        return bool((np.abs(self.shift) <= MAX_SHIFT_M).all())
 
 
 def toward_cameras(cameras: list[np.ndarray], at: np.ndarray) -> np.ndarray:
