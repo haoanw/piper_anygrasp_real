@@ -23,7 +23,7 @@ from .collision import CollisionChecker, close_to
 from .config import BenchConfig, apply
 from .grasp import Proposals, propose_grasps
 from .kinematics import PiperKinematics
-from .perception import DetectedObject, ScenePerception, perceive_scene, retarget, without
+from .perception import DetectedObject, ScenePerception, patched, perceive_scene, retarget, without
 from .planner import FailedGrasp, PickToBasketPlanner, PlannedPickAndPlace, explain_failure
 from .segment import check_light, polygon_mask, roi_polygon
 from .visualize import render_overview
@@ -148,6 +148,12 @@ def _same_size(a: DetectedObject, b: DetectedObject) -> bool:
     return bool(np.all(np.abs(x - y) <= 0.012 + 0.30 * np.maximum(x, y)))
 
 
+def _could_be(a: DetectedObject, b: DetectedObject) -> bool:
+    """b 会不会是 a 倒了、翻了身，或者多露出、少露出一块：最薄的那边不会差太多，也不会突然长出一大截。"""
+    x, y = _sizes(a), _sizes(b)
+    return bool(y[0] >= 0.25 * x[0] - 0.002 and y[2] <= 1.5 * x[2] + 0.015)
+
+
 def _apart(a: DetectedObject, b: DetectedObject) -> float:
     return float(np.linalg.norm(((a.low + a.high) / 2.0 - (b.low + b.high) / 2.0)[:2]))
 
@@ -220,28 +226,36 @@ class Brain:
         return warm_up_sam()
 
     # ---------------------------------------------------------------- 认物体
-    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool | None] | None = None, idle: bool = False) -> Stage:
+    def see(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool | None] | None = None, idle: bool = False, at_basket: bool = False) -> Stage:
         """认一遍木板上的全部物体，和原来的对上号。画面不可靠时抛 SensingError。
 
+        at_basket: 手臂还停在竹篮上方，没有转开。竹篮和被手臂挡住的地方沿用上一次看到的。
         tried: 刚抓过的 (编号, 手指的读数是不是一直说夹着东西；None 是手指合得太拢，读数分不出来)。idle: 不在抓的时候看的，东西挪了地方就是人挪的。
         """
         t0, self.pretend = time.monotonic(), False
-        self._find_board(views["cam_high"], q, opening_m)
-        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam)
+        moved = self._find_board(views["cam_high"], q, opening_m)
+        old = self.scene if at_basket else None
+        if old is not None and moved is not None and old.space is not None:
+            old = dataclasses.replace(old, space=old.space.moved(moved))
+        scene = perceive_scene(self.cfg, views, self.checker, q, opening_m, prompt=prompt, use_sam=use_sam, basket=old.basket if old is not None else None)
+        if old is not None:
+            scene = patched(self.cfg, scene, old)
         self.number += 1
         self.scene, self.views, self._ahead, self._taken = scene, views, None, 0
         self.before = Before(scene.views_board["cam_high"], scene.board_fits["cam_high"], scene.robot_mask_high)
         return self._stage(q, t0, *self._who_is_who([*scene.objects, *scene.skipped], tried, idle), prompt)
 
-    def _find_board(self, view: CameraView, q: np.ndarray, opening_m: float) -> None:
-        """木板在桌上可以挪动，先看它现在在哪。差得不多就还按原来的，免得来回抖；看不清也按原来的。"""
+    def _find_board(self, view: CameraView, q: np.ndarray, opening_m: float) -> np.ndarray | None:
+        """木板在桌上可以挪动，先看它现在在哪。挪了就返回旧的木板坐标系到新的变换；差得不多、或者看不清，就还按原来的，返回 None。"""
         T = np.linalg.inv(self.cfg.T_left_nominal)
         pts, _ = dataclasses.replace(view, T_left_cam=T @ view.T_left_cam).unproject(z_min=0.14, z_max=1.50, in_left_base=True)
         pts = pts[np.abs(pts[:, 2]) < 0.06][::2]
         seen = find_board(pts[~close_to(apply(T, self.checker.all_arm_cloud(q, opening_m)), pts, 0.04)], self.cfg)
-        if seen is not None and not seen.near(self.place):
-            self.place = Place() if seen.near(Place()) else seen
-            self.cfg.place_board(self.place.dx, self.place.dy, self.place.turn)
+        if seen is None or seen.near(self.place):
+            return None
+        before, self.place = self.cfg.T_left_board, Place() if seen.near(Place()) else seen
+        self.cfg.place_board(self.place.dx, self.place.dy, self.place.turn)
+        return self.cfg.T_board_left @ before
 
     def imagine(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, boxes: list[tuple[float, ...]]) -> Stage:
         """空跑用：要抓的换成假想的盒子（木板坐标 x、y、朝向、长、宽、高），避障还是按真的点云。黑着灯也行。"""
@@ -342,19 +356,22 @@ class Brain:
                 whole.also.append(t.id)
                 rest.remove(t)
         pair([*rest, *away], lambda t, o: _apart(t.obj, o) + looks(t, o) / 500 if _apart(t.obj, o) < 0.15 and _same_size(t.obj, o) and looks(t, o) < 60 else None)
+        if last is None or tried[1]:               # 堆在一起时，抓走一个，旁边的会翻个身、多露出一块，大小对不上了：离得不远、颜色一样就算
+            pair([*rest, *away], lambda t, o: _apart(t.obj, o) + looks(t, o) / 400 if _apart(t.obj, o) < 0.08 and _could_be(t.obj, o) and looks(t, o) < SAME_COLOR else None)
 
         fate = "gone"
         if last is not None:
             reach = float(np.linalg.norm((last.obj.high - last.obj.low)[:2])) / 2.0 + 0.04
             area = lambda o: float(np.prod((o.high - o.low)[:2]))        # noqa: E731
-            here = [o for o in found if _covers(o, last.obj) > 0.25]
+            here = [o for o in found if _covers(o, last.obj) > 0.25 and (tried[1] or _could_be(last.obj, o))]
             alike = [o for o in found if _same_size(last.obj, o) and looks(last, o) < 60]
             if tried[1] or (tried[1] is None and not alike):           # 一直夹着，或者分不出来、但别处没有和它一样的：只看原来的地方空了没有
                 same = [o for o in here if _covers(o, last.obj) > 0.6 and _same_size(last.obj, o)]
                 fate = "left" if same else "part" if here else "gone"
                 again = max(same or here, key=lambda o: _covers(o, last.obj), default=None)
             else:                  # 没夹住：可能倒了、滚开了，找大小一样的，或者原地附近多出来的；滚到画面边上只露出一块的，大小对不上，看颜色
-                same = alike or here or [o for o in found if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)] or [o for o in found if looks(last, o) < SAME_COLOR]
+                near = [o for o in found if _could_be(last.obj, o)]
+                same = alike or here or [o for o in near if _apart(last.obj, o) < reach and area(o) > 0.2 * area(last.obj)] or [o for o in near if looks(last, o) < SAME_COLOR]
                 again = min(same, key=lambda o: _apart(last.obj, o), default=None)
                 if again is None:      # 滑下来压在别的物体上，会被当成那一个。看大小更像谁；被压住的先记着，露出来了再认
                     was, off = {t.id: t for t in old}, lambda a, b: float(np.abs(_sizes(a) - _sizes(b)).sum())
@@ -364,10 +381,13 @@ class Brain:
                         kept.remove(t)
                         found.append(again)
                         rest.append(was[t.id])
-                new = [o for o in found if (_sizes(o) <= 0.012 + 1.3 * _sizes(last.obj)).all()]
+                new = [o for o in near if (_sizes(o) <= 0.012 + 1.3 * _sizes(last.obj)).all()]
                 if again is None and len(new) == 1:        # 样子变了，可是只多出来这一个，就是它
                     again = new[0]
-                fate = "left" if again is not None else "new" if new else "gone"
+                whole = next((x for x in kept if _covers(x.obj, last.obj) > 0.5), None) if again is None and not new else None
+                if whole is not None:                      # 滚到别的东西边上，看成一整个了：抓那一整个
+                    whole.also.append(last.id)
+                fate = "left" if again is not None or whole is not None else "new" if new else "gone"
             if again is not None:
                 if fate == "part":
                     last.failed, last.tries = [], 0

@@ -41,6 +41,7 @@ TURN_BACK = 0.35                # 路走了不到这么多就掉了，不用再�
 APPROACH_MPS = 0.16             # 速度 100% 时，伸下去的指尖最快这么快
 RELEASE_M, FREE_M = 0.024, 0.009       # 松手时比夹着张开这么多；张开到这么多，东西就算松开了
 STEADY_RAD = 0.01               # 离目标不到这么多（0.6°，手上约 5 mm），拍的照片就不糊，也对得上读到的关节角
+ASIDE = 0.35                    # 停在竹篮上方时，手臂挡住木板的不到这么多，就原地重新认，不用转开
 SHADED = 0.003                  # 手臂挡住了木板的这么多，就算有地方没看到
 MAY_HOLD = "夹爪里可能还夹着东西。先点「左臂回原位」，用手接住，再点「松开夹爪」"
 FULL_FRAMES, QUICK_FRAMES = 6, 2       # 认物体的照片用几帧深度取中值；只是看一眼用几帧
@@ -184,8 +185,8 @@ class PickPipeline:
             self._saver.submit(fn, *args, **kw)
 
     # ---------------------------------------------------------------- 认物体
-    def see(self, arm: Arm | None = None, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool] | None = None, idle: bool = False) -> Stage:
-        """拍照，认出木板上的全部物体。画面不可靠时重拍一次，再不行就抛 SensingError。"""
+    def see(self, arm: Arm | None = None, *, prompt: str = "", use_sam: bool = True, tried: tuple[int, bool | None] | None = None, idle: bool = False, at_basket: bool = False) -> Stage:
+        """拍照，认出木板上的全部物体。画面不可靠时重拍一次，再不行就抛 SensingError。at_basket: 手还停在竹篮上方，不转开。"""
         for last in (False, True):
             self._check_stop()
             self.step("capture", "running")
@@ -196,7 +197,7 @@ class PickPipeline:
             self.step("capture", "done")
             self.step("perceive", "running")
             try:
-                stage: Stage = self._wait(self.mind.ask("see", views, q, opening, prompt=prompt, use_sam=use_sam, tried=tried, idle=idle), arm)
+                stage: Stage = self._wait(self.mind.ask("see", views, q, opening, prompt=prompt, use_sam=use_sam, tried=tried, idle=idle, at_basket=at_basket), arm)
                 break
             except SensingError as exc:
                 self.step("perceive", "error")
@@ -653,46 +654,9 @@ class PickPipeline:
             self.publish(picks=wanted, placed=res.placed, seconds=res.seconds, done=number if all_of_it else None)
             self.log(f"第 {res.attempts} 次抓取成功：照片确认物体已经离开木板。")
 
-        while True:                        # 每认一遍木板，就从这里重新开始
-            self.step("grasp", "running")
-            nxt: Next = self._wait(self.mind.ask("next", [arm.target()], wanted), arm)
-            self.step("grasp", "done" if nxt.plan is not None or not nxt.why else "error")
-            self.step("plan", "done" if nxt.plan is not None else "idle")
-            if self.enough():
-                res.message = "按你说的停下了"
-                return res
-            if nxt.plan is None:
-                self.publish(why=nxt.why, notes=nxt.notes)
-                left = [o for o in stage.objects if o["state"] != "done" and (wanted is None or o["id"] in wanted)]
-                res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or nxt.notes.get(o['id']) or '没有走得通的路线'}" for o in left]
-                res.message = "剩下的抓不了" if left else "木板上没有能抓的物体了" if wanted is None else f"能抓的都抓完了，选的里有 {len(wanted)} 个找不到了" if wanted else "选的都抓完了"
-                return res
-            last = tried = None
-            while nxt is not None and nxt.plan is not None and res.attempts < max_attempts:         # 流水线：一个接一个，不回来
-                self._check_stop()
-                res.attempts += 1
-                plan, number, others, run_dir = nxt.plan, nxt.id, nxt.others, self.new_run_dir()
-                self.publish(now=number)
-                self.log(f"第 {res.attempts} 次，抓{nxt.text}")
-                rest = [i for i in wanted if i != number] if wanted is not None else None
-                last = self._pick(arm, nxt, rest, last, run_dir, only_one or self.enough() or res.attempts >= max_attempts)
-                self._note(run_dir, nxt, last, arm)
-                look, nxt = last.glance, last.following
-                if look is None or not look.gone:
-                    tried = (number, last.carried if last.sure or not last.carried else None)          # 说不准抓没抓到，重新认一遍再说
-                else:
-                    placed(number)
-                if last.carried and not last.sure:
-                    self.log("手指几乎合到底了，光看读数分不出夹没夹住，重新认一遍。")
-                if look is not None and look.hand:
-                    self._wait_for_hand(arm)
-                elif look is not None and not look.ok:
-                    self.log(f"松手时看了一眼：{look.why}，重新认一遍。")
-                if self.enough():
-                    break
-            self._to_look(arm, plan, last)
-            stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried)
-            res.looks += 1
+        def account(stage: Stage, tried: tuple[int, bool | None] | None, last: Got | None, plan: PlannedPickAndPlace | None) -> None:
+            """重新认过以后对账：放进竹篮几个，不见了几个，还要抓哪些。"""
+            nonlocal wanted, here, told
             here = set(stage.renumber(list(here)))
             wanted = stage.renumber(wanted) if wanted is not None else None
             if stage.back:                         # 手臂挡着没看到、只凭手指的读数算抓走了的，其实还在
@@ -718,10 +682,78 @@ class PickPipeline:
                 split = [o["id"] for o in stage.objects if o["part_of"] in wanted and o["state"] == "free"]
                 wanted += split
                 here.update(split)
+
+        last: Got | None = None
+        plan: PlannedPickAndPlace | None = None
+        stay, again_at = False, 0            # 手还停在竹篮上方没转开；上次给跳过的物体重新机会时，已经放进去几个
+        while True:                          # 每认一遍木板，就从这里重新开始
+            self.step("grasp", "running")
+            nxt: Next = self._wait(self.mind.ask("next", [plan.drop, plan.above_basket] if stay else [arm.target()], wanted), arm)
+            self.step("grasp", "done" if nxt.plan is not None or not nxt.why else "error")
+            self.step("plan", "done" if nxt.plan is not None else "idle")
+            if nxt.plan is None and stay:          # 手臂挡着一块，那里可能还有：转开看一遍全的
+                self._to_look(arm, plan, last)
+                stage, stay, last = self.see(arm, prompt=prompt, use_sam=use_sam), False, None
+                res.looks += 1
+                account(stage, None, None, None)
+                continue
+            if nxt.plan is None and nxt.notes and res.placed > again_at and not self.enough() and res.attempts < max_attempts:
+                self.log(f"前面跳过的 {len(nxt.notes)} 个，旁边空出来了，再试一轮。")
+                again_at = res.placed
+                self.mind.ask("again")
+                continue
+            if self.enough():
+                if stay:
+                    self._to_look(arm, plan, last)
+                res.message = "按你说的停下了"
+                return res
+            if nxt.plan is None:
+                self.publish(why=nxt.why, notes=nxt.notes)
+                left = [o for o in stage.objects if o["state"] != "done" and (wanted is None or o["id"] in wanted)]
+                res.left = [f"{o['name']}：{nxt.why.get(o['id']) or o['why'] or nxt.notes.get(o['id']) or '没有走得通的路线'}" for o in left]
+                res.message = "剩下的抓不了" if left else "木板上没有能抓的物体了" if wanted is None else f"能抓的都抓完了，选的里有 {len(wanted)} 个找不到了" if wanted else "选的都抓完了"
+                return res
+            last, tried = last if stay else None, None
+            while nxt is not None and nxt.plan is not None and res.attempts < max_attempts:         # 流水线：一个接一个，不回来
+                self._check_stop()
+                res.attempts += 1
+                plan, number, others, run_dir = nxt.plan, nxt.id, nxt.others, self.new_run_dir()
+                self.publish(now=number)
+                self.log(f"第 {res.attempts} 次，抓{nxt.text}")
+                rest = [i for i in wanted if i != number] if wanted is not None else None
+                last = self._pick(arm, nxt, rest, last, run_dir, only_one or self.enough() or res.attempts >= max_attempts)
+                self._note(run_dir, nxt, last, arm)
+                look, nxt = last.glance, last.following
+                if look is None or not look.gone:
+                    tried = (number, last.carried if last.sure or not last.carried else None)          # 说不准抓没抓到，重新认一遍再说
+                else:
+                    placed(number)
+                if last.carried and not last.sure:
+                    self.log("手指几乎合到底了，光看读数分不出夹没夹住，重新认一遍。")
+                if look is not None and look.hand:
+                    self._wait_for_hand(arm)
+                elif look is not None and not look.ok:
+                    self.log(f"松手时看了一眼：{look.why}，重新认一遍。")
+                if self.enough():
+                    break
+            stay = last.at_basket and plan.hides < ASIDE and not self.enough() and not only_one and res.attempts < max_attempts
+            if stay:                               # 手就停在竹篮上方，不转开，原地重新认
+                try:
+                    stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried, at_basket=True)
+                except SensingError as exc:
+                    self.log(f"在这里看不清（{exc}），转开再看。")
+                    stay = False
+            if not stay:
+                self._to_look(arm, plan, last)
+                stage = self.see(arm, prompt=prompt, use_sam=use_sam, tried=tried)
+            res.looks += 1
+            account(stage, tried, last, plan)
             if only_one and res.placed + res.lost:
                 res.message = "已放进竹篮" if res.placed else "物体不在木板上，也没确认放进竹篮"
                 return res
             if self.enough() or res.attempts >= max_attempts:
+                if stay:
+                    self._to_look(arm, plan, last)
                 res.message = "按你说的，抓完手上这个就停了" if self.enough() else f"已经抓了 {max_attempts} 次，先停下"
                 return res
 

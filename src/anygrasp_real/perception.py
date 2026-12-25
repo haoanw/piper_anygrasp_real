@@ -544,6 +544,23 @@ def without(cfg: BenchConfig, scene: ScenePerception, obj: DetectedObject) -> Sc
     )
 
 
+def patched(cfg: BenchConfig, now: ScenePerception, old: ScenePerception) -> ScenePerception:
+    """手臂停在竹篮上方拍的：木板以外的（竹篮、咖啡机），还有这会儿被手臂挡住的地方，沿用上一次看到的。"""
+    view, arm = now.views_board["cam_high"], now.robot_mask_high
+
+    def look_at(pts_left: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        pts = apply(cfg.T_board_left, pts_left)
+        uv, hidden = np.round(view.project(pts)).astype(np.int32), np.zeros(len(pts), dtype=bool)
+        ok = (uv[:, 0] >= 0) & (uv[:, 0] < arm.shape[1]) & (uv[:, 1] >= 0) & (uv[:, 1] < arm.shape[0])
+        hidden[ok] = arm[uv[ok, 1], uv[ok, 0]]
+        return in_board(pts, cfg, 0.03), hidden
+
+    (on, hid), (on_old, hid_old) = look_at(now.scene_points_left), look_at(old.scene_points_left)
+    space = SeenSpace()
+    space.views = [*now.space.views, *((v, fit, np.where(arm, depth, np.nan), margin) for v, fit, depth, margin in old.space.views if v.name == "cam_high")]
+    return dataclasses.replace(now, scene_points_left=np.vstack([now.scene_points_left[on & ~hid], old.scene_points_left[~on_old | hid_old]]), basket=old.basket, space=space)
+
+
 def perceive_scene(
     cfg: BenchConfig,
     views: dict[str, CameraView],
@@ -554,8 +571,9 @@ def perceive_scene(
     prompt: str = "",
     use_sam: bool = True,
     dark: bool = False,
+    basket: BasketAnalysis | None = None,
 ) -> ScenePerception:
-    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。dark: 黑着灯也不管，只看点云。
+    """融合 cam_high + cam_low 实时 RGB-D，检测黄色木板上全部物体并分析右边竹篮。dark: 黑着灯也不管，只看点云。basket: 手臂正停在竹篮上方，看不清竹篮，用上一次量的。
 
     画面不可靠时抛 SensingError（手臂挡住木板、深度缺失、篮子上方有人手），由调用方重拍或提示。
     """
@@ -604,9 +622,9 @@ def perceive_scene(
     scene_pts = apply(cfg.T_left_board, np.vstack([pts_h, pts_l]))
     lo, hi = np.array([-0.05, -0.60, -0.04]), np.array([0.75, 0.25, 0.47])
     scene_pts = scene_pts[np.all((scene_pts > lo) & (scene_pts < hi), axis=1)]
-    basket = analyze_basket(cfg, scene_pts)
+    known, basket = basket, basket or analyze_basket(cfg, scene_pts)
     limit = float(cfg.basket["handle_z_m"]) + 0.06
-    if basket.handle_max_z_m > limit:
+    if known is None and basket.handle_max_z_m > limit:
         raise SensingError(
             f"竹篮上方有东西。可能是手或者手臂，拿开以后会自动再看（高 {basket.handle_max_z_m * 100:.0f}cm，提手平时约 25cm）"
         )

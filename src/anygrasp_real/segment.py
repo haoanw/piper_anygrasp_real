@@ -573,6 +573,12 @@ class SeenSpace:
             out.views.append((view, fit, depth, margin))
         return out
 
+    def moved(self, T: np.ndarray) -> "SeenSpace":
+        """木板坐标系变了以后（T: 旧的 → 新的），换到新的坐标系里。"""
+        out = SeenSpace()
+        out.views = [(dataclasses.replace(view, T_left_cam=T @ view.T_left_cam), fit, depth, margin) for view, fit, depth, margin in self.views]
+        return out
+
     def unknown(self, pts: np.ndarray) -> np.ndarray:
         free = np.zeros(len(pts), dtype=bool)
         for view, fit, depth, margin in self.views:
