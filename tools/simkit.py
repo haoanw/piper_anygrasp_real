@@ -873,6 +873,32 @@ class World:
         T[:3, :3], T[:3, 3] = self.d.xmat[b].reshape(3, 3), self.d.xpos[b]
         return T
 
+    def shove(self, xy: np.ndarray, rng: np.random.Generator) -> bool:
+        """有人把离 xy 最近的那个东西贴着板面挪开 3~9 厘米、转个方向，不压到别的东西。没地方放就不挪，返回挪了没有。"""
+        there = [j for j, w in enumerate(self.where) if w == "board"]
+        size, mid = {}, {}
+        for j in there:
+            v, T = np.concatenate([p.vertices for p in self.parts[j]]), self.pose(j)
+            c = v.mean(0)
+            size[j], mid[j] = float(np.linalg.norm((v - c) @ T[:3, :3].T[:, :2], axis=1).max()), (T[:3, :3] @ c + T[:3, 3])[:2]
+        j = min(there, key=lambda i: float(np.linalg.norm(mid[i] - xy)), default=None)
+        if j is None:
+            return False
+        for _ in range(60):
+            far, way, turn = rng.uniform(0.03, 0.09), rng.uniform(0, 2 * np.pi), rng.uniform(-np.pi, np.pi)
+            to = mid[j] + far * np.array([np.cos(way), np.sin(way)])
+            clear = all(np.linalg.norm(to - mid[i]) > size[i] + size[j] + 0.005 for i in there if i != j)
+            if not clear or not on_board(self.cfg, np.append(to, 0.02)):
+                continue
+            T, R = self.pose(j), np.array([[np.cos(turn), -np.sin(turn), 0.0], [np.sin(turn), np.cos(turn), 0.0], [0.0, 0.0, 1.0]])
+            pivot = np.append(mid[j], 0.0)
+            p, q = R @ (T[:3, 3] - pivot) + np.append(to, 0.0), _quat(R @ T[:3, :3])
+            self.d.qpos[self.adr[j] : self.adr[j] + 3], self.d.qpos[self.adr[j] + 3 : self.adr[j] + 7] = p, q
+            self.d.qvel[self.dof[j] : self.dof[j] + 6] = 0.0
+            mujoco.mj_forward(self.m, self.d)
+            return True
+        return False
+
     def on_board(self) -> list[tuple[list[trimesh.Trimesh], np.ndarray]]:
         return [(self.parts[j], self.pose(j)) for j, w in enumerate(self.where) if w == "board"]
 

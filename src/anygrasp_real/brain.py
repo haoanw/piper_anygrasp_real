@@ -23,7 +23,7 @@ from scipy.spatial import cKDTree
 
 from .board import Place, find_board, still_there
 from .cameras import CameraView
-from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before
+from .changes import BIG_M, BIG_PX, MAX_MOVED_M, NEW_PX, SAME_PX, After, Before, arm_pixels, slid
 from .collision import CollisionChecker, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .grasp import Proposals, propose_grasps, solid_of
@@ -42,7 +42,6 @@ BARE_M = 0.005             # 比板面高不到这么多，就是空的
 HIDDEN = 0.25              # 松手时手臂会挡住物体的这么多，就没法当场确认它动没动
 NEARBY_M = 0.10            # 离下一个要抓的物体这么近的东西，也要确认没动过
 CLOSE_M = 0.03             # 离刚抓走的物体这么近，就可能被带着动了，得看见了才算没动
-ARM_DOTS_M = 0.014         # 手臂表面的点大约隔这么远
 SOME = 0.40                # 至少看得见这么多，才判断得了动没动
 ARM_EDGE_PX = 12           # 轮廓离手臂的边这么近，就可能有一部分被手臂挡着
 MOVED_M = 0.02             # 人把物体挪了这么远，以前没抓起来的就不算数了
@@ -102,6 +101,8 @@ class Stage:
     seen_from: np.ndarray | None = None      # 拍照时手臂的关节角
     missing: list[int] = dataclasses.field(default_factory=list)   # 没抓走，却不在木板上了的
     board: tuple[float, float, float] = (0.0, 0.0, 0.0)            # 木板比标定时挪了多少：dx、dy（米）、转角（弧度）
+    before: Before | None = None       # 认物体的那张照片，伸下去之前再拿来比一次；空跑时没有
+    taken_up: np.ndarray | None = None       # (H, W) bool，那张照片里被物体占着的像素
 
     def renumber(self, ids: list[int]) -> list[int]:
         """手臂挡着时被看成好几块的，换成现在的编号，顺序不变。"""
@@ -344,7 +345,9 @@ class Brain:
         }
         board = polygon_mask(scene.robot_mask_high.shape, roi_polygon(scene.views_board["cam_high"], self.cfg, 0.0))
         hidden = float((scene.robot_mask_high & board).sum() / max(int(board.sum()), 1))
-        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing, (self.place.dx, self.place.dy, self.place.turn))
+        place, before = (self.place.dx, self.place.dy, self.place.turn), None if self.pretend else self.before
+        everything = np.logical_or.reduce([t.obj.mask_high for t in self.things] or [np.zeros_like(scene.robot_mask_high)])
+        return Stage(self.number, self.listed(), info, fate, back, hidden, np.array(q), missing, place, before, everything)
 
     def _basket_outline(self, scene: ScenePerception) -> list[list[int]] | None:
         """竹篮连提手在俯视画面里的轮廓，网页上照它把竹篮抠出来。"""
@@ -578,20 +581,7 @@ class Brain:
 
     def _hidden_from(self, q: np.ndarray, opening_m: float = 0.08) -> np.ndarray:
         """手臂在 q 时挡住的像素。"""
-        view = self.scene.views_board["cam_high"]
-        (H, W), pad = view.depth_m.shape, 40
-        p = apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m))
-        z = (p - view.T_left_cam[:3, 3]) @ view.T_left_cam[:3, 2]
-        p, z = p[z > 0.05], z[z > 0.05]
-        uv = np.round(view.project(p)).astype(np.int32) + pad
-        inside = (uv[:, 0] >= 0) & (uv[:, 0] < W + 2 * pad) & (uv[:, 1] >= 0) & (uv[:, 1] < H + 2 * pad)
-        m = np.zeros((H + 2 * pad, W + 2 * pad), np.uint8)
-        for near, far in ((0.05, 0.22), (0.22, 0.32), (0.32, 0.50), (0.50, 9.0)):       # 离相机越近，点和点之间在画面上隔得越开
-            at, one = uv[inside & (z >= near) & (z < far)], np.zeros_like(m)
-            one[at[:, 1], at[:, 0]] = 1
-            gap = max(13, int(view.fx * ARM_DOTS_M / max(near, 0.15))) | 1
-            m |= cv2.morphologyEx(one, cv2.MORPH_CLOSE, np.ones((gap, gap), np.uint8))
-        return cv2.dilate(m[pad:-pad, pad:-pad], np.ones((9, 9), np.uint8)) > 0
+        return arm_pixels(self.scene.views_board["cam_high"], apply(self.cfg.T_board_left, self.checker.all_arm_cloud(q, opening_m)))
 
     # ---------------------------------------------------------------- 再看一眼
     def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None, firm: bool = True) -> Glance:
@@ -664,14 +654,7 @@ class Brain:
 
     def _on_board(self, view: CameraView, t: Thing, px: np.ndarray) -> np.ndarray:
         """图上挪了 px 像素，在 left_base 里是水平方向的多少米（按物体顶面的高度算）。"""
-        def at(u: float, v: float) -> np.ndarray:
-            ray = view.T_left_cam[:3, :3] @ [(u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0]
-            o = view.T_left_cam[:3, 3]
-            return o + ray * (t.obj.height_m - o[2]) / ray[2]
-
-        ys, xs = np.nonzero(t.obj.mask_high)
-        c = np.array([xs.mean(), ys.mean()])
-        return self.cfg.T_left_board[:3, :3] @ (at(*(c + px)) - at(*c))
+        return self.cfg.T_left_board[:3, :3] @ slid(view, t.obj.mask_high, t.obj.height_m, px)
 
     # ---------------------------------------------------------------- 记事
     def again(self) -> None:
