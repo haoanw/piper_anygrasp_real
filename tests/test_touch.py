@@ -22,6 +22,7 @@ class Floor(Moves):
 
     def __init__(self, pipe, high) -> None:
         super().__init__()
+        self.shut = 0.0                     # 手指最多合到这个读数
         self.pipe, self.high, self.q, self.w, self.lowest = pipe, high, CFG.left_arm.look.copy(), 0.095, 1.0
         self._last_cmd, self._grip_target_m = self.q.copy(), 0.095
 
@@ -42,7 +43,7 @@ class Floor(Moves):
 
     def _tick(self, q):
         self._last_cmd = np.array(q)
-        self.w += float(np.clip(self._grip_target_m - self.w, -0.003, 0.003))
+        self.w += float(np.clip(max(self._grip_target_m, self.shut) - self.w, -0.003, 0.003))
         x, y = self.pipe._tip(q)[:2]
         if self.pipe._fingertip_height(q) + self.high(x, y) >= 0.0:
             self.q = self._last_cmd
@@ -96,3 +97,12 @@ def test_spots_follow_the_board(tmp_path, monkeypatch):
     assert abs(out.lift_m - 0.006) < 0.0012 and all(x0 < x < x1 and y0 < y < y1 for x, y, _ in out.spots)
     spots = np.array(out.spots)[:, :2]
     assert min(np.linalg.norm(a - b) for i, a in enumerate(spots) for b in spots[:i]) > 0.08       # 三个点离得够开
+
+
+def test_does_not_press_down_with_something_in_the_hand(tmp_path, monkeypatch):
+    pipe, arm, _ = measure(lambda x, y: 0.0, tmp_path, monkeypatch)
+    arm.shut = 0.020
+    with pytest.raises(RobotError, match="夹着东西"):
+        pipe.level()
+    np.testing.assert_allclose(arm.q, CFG.left_arm.look, atol=1e-6)
+    assert arm.w < 0.021 and not (tmp_path / "touch.json").exists()                     # 没往下伸，也没松手

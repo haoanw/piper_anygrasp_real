@@ -75,6 +75,8 @@ class GraspController:
         self._eye = threading.Lock()                      # 谁在用相机认木板：抓取任务，或者没事时的自动看
         self._asked = time.monotonic()                    # 网页上次来问状态的时刻
         self._board = ""                                  # 木板现在怎么了：空的是正常；hand 上面有手；blind 看不清，后面跟着原因
+        self._changed, self._calm = 0, 0.0                # 没在抓的时候：连着几眼说变了；老是白认的话，隔多久才认一遍
+        self._last_pose, self._reached = None, False      # 上一眼时手臂在哪；上次认完以后有没有手伸进来过
         self._boot = f"{int(time.time())}"                # 物体的编号只在后台这次开着的时候有效
         self._stage: Stage | None = None                  # 最近一次认出来的东西
         self._look_id = ""                                # 它是哪张照片
@@ -281,7 +283,6 @@ class GraspController:
     # ---- 没在抓的时候，自己看着木板 ----
     def _watch_board(self) -> None:
         """东西放好、手拿开以后，自动认一遍，网页上直接就能选。不动手臂。"""
-        self._changed, self._calm, self._last_pose = 0, 0.0, None
         wait = PEEK_S
         while not self._closing.wait(wait):
             wait = PEEK_S
@@ -309,9 +310,9 @@ class GraspController:
         if shown is not None and not aside:
             look = self.mind.ask("glance", self.cameras.snap(QUICK_FRAMES).result()["cam_high"], *now).result()
             if look.hand:
-                self._board, self._changed = "hand", 0
+                self._board, self._changed, self._reached = "hand", 0, True
                 return
-            if look.ok:
+            if look.ok and not self._reached:             # 有手伸进来过就要重新认：放上一张薄的、拿走一片，这一眼看不出来
                 self._calm = 0.0
                 self._clear_sight()
                 return
@@ -321,6 +322,7 @@ class GraspController:
             self._calm = min(CALM_S, 2.0 * self._calm + 0.8)
         views = self.cameras.snap(FULL_FRAMES).result()
         self._publish(stage=self.mind.ask("see", views, *now, idle=True).result(), photo=views["cam_high"].rgb_bgr)
+        self._reached = False
         self._clear_sight()
 
     def _clear_sight(self) -> None:
@@ -420,7 +422,8 @@ class GraspController:
                 self.dry.measure(speed, count)
             finally:
                 self._publish(placed=0, lost=0)
-                self._dry = False
+                with self._lock:
+                    self._dry, self._stage = False, None              # 刚才网页上是假想的盒子，马上重新认真的
 
         return self._start_job("looping", job)
 

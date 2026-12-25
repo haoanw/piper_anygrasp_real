@@ -168,7 +168,8 @@ class Moves:
         self._holding = False
         target = float(np.clip(width_m, 0.0, 0.098))
         if abs(target - self._grip_target_m) > 1e-5:
-            self._grip_target_m, self._grip_age_s = target, 0.0
+            self._grip_age_s = 0.0
+        self._grip_target_m = target         # 差得再少也照办：停在离 0 差一丝的地方，“收到底了没有”就永远等不到
 
     def blocked(self, seen: list[float]) -> bool | None:
         """往里收的手指怎么样了。seen: 从开始收到现在的每个读数。收到目标了是 False；没到就停了、有东西挡着是 True；还在动是 None。"""

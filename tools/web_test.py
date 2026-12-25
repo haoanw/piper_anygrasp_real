@@ -91,7 +91,6 @@ def main() -> None:
     arm.stop_event = ctrl._stop_event
     arm.q = arm.q_seen = ASLEEP.copy()                     # 从断电趴着开始
     arm._sent = [arm.q.copy()] * len(arm._sent)
-    ctrl._changed, ctrl._calm, ctrl._last_pose = 0, 0.0, None
     ctrl.pipe.save_photos = False
     Handler.ctrl = ctrl
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

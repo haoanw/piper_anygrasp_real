@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party")]
 
+from anygrasp_real.brain import Glance  # noqa: E402
 from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.motion import rounded, timed  # noqa: E402
 from anygrasp_real.kinematics import PiperKinematics, TIP_Z_M  # noqa: E402
@@ -126,3 +127,29 @@ def test_fingers_that_cannot_open_give_up_once_then_ask_for_help():
     assert not got.carried and got.touched_m is None and "张不开" in got.note
     with pytest.raises(RobotError, match="夹爪张不开"):
         pipe._grasp(hand, plan, None, None)
+
+
+@pytest.mark.parametrize("hair", [0.0, 1e-9, 5e-6, 9e-6])
+def test_checking_the_hand_always_ends(hair):
+    hand = Hand(lambda t: 0.0)
+    hand._grip_target_m = 0.008 + hair                       # 每次往里收 4 mm，正好剩下一丝
+    begin = hand.t
+    assert not hand.still_holding() and hand.t - begin < 1.0
+
+
+# ---------------------------------------------------------------- 松手
+@pytest.mark.parametrize("held, wide, proof, sure", [
+    (0.0058, 0.0545, Glance(True, True), True), (0.0036, 0.0706, Glance(False, False, "原来的地方还有东西"), False),      # 今晚真机上的软玩具
+    (0.0016, 0.0300, Glance(True, True), False), (0.0401, 0.0490, Glance(True, True), True), (0.0800, 0.0840, Glance(True, True), True),
+])
+def test_lets_go_as_wide_as_the_thing_really_is(held, wide, proof, sure, tmp_path):
+    asked, hand = [], Hand(lambda t: held)
+    hand.w = held
+    pipe = PickPipeline(CFG, snap=lambda n: {"cam_high": None}, mind=SimpleNamespace(ask=lambda what, *a: (asked.append((*a, hand.w)), proof)[1]), read_pose=None, new_run_dir=None)
+    pipe._wait, pipe._save, pipe._carry, pipe._marks = lambda x, arm=None: x, lambda *a, **k: None, lambda *a: (True, False), [("", 0.0)]
+    plan = SimpleNamespace(candidate=SimpleNamespace(width_m=wide), drop=GRASP)
+    hand.size = lambda t: 0.0                                # 松开以后不挡手指
+    got = pipe._deliver(hand, SimpleNamespace(plan=plan, id=7), held, None, tmp_path)
+    assert hand.w >= min(max(held + 0.009, wide), 0.095) - 0.002 and hand._grip_target_m >= min(wide + 0.010, 0.095) - 1e-9      # 张得比它本来还宽，才算松开了
+    assert got.carried and got.sure == sure
+    assert (got.glance is None) == (held < 0.003) and all(firm == (held >= 0.008) for *_, firm, _ in asked)
