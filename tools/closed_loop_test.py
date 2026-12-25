@@ -3,7 +3,7 @@
 用法：python tools/closed_loop_test.py <第几份>/<共几份> <输出 jsonl> [single|many|flow|crowded|heap|edge]
 single 是一个物体，many 是散开的 2~4 个，flow 是散开的 5~8 个，crowded 是紧挨着的 5~8 个，heap 是倒成一堆、互相压着的 5~8 个（整堆都拍得到），
 edge 也是一堆，但随便倒在哪，可能有一部分在画面外。
-PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，不让程序自己挑先抓哪个。
+PICKS=1 时像人在网页上点选一样，按随便的顺序一个个指定，不让程序自己挑先抓哪个。PICKS=half 时只点一半，看另一半有没有被碰动、带走。
 每做完一个场景写一行；超过 BENCH_SECONDS（默认 55 秒）就不再开新场景。SPEED 是速度百分比，默认 50。
 仿真里有自己的时钟：手臂走路、手指张合、拍照、后台计算都要花时间，所以"几秒一个"和真机差不多。
 默认用渲染时的真实轮廓代替 SAM（不占显卡）；SAM=1 时用真正的 SAM。
@@ -282,11 +282,17 @@ class Bench:
         phases: list[dict] = []
         note = pipe._note
         pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))
-        t0, trouble, stage, picks = time.time(), "", None, None
+        middle = lambda: [apply(world.pose(j), np.concatenate([q.vertices for q in p]).mean(0)[None])[0, :2] for j, p in enumerate(world.parts)]        # noqa: E731
+        t0, trouble, stage, picks, meant, begin = time.time(), "", None, None, [], middle()
         try:
-            if os.environ.get("PICKS") == "1":            # 像人在网页上点选一样：先看一眼，再按随便的顺序全点上
+            if how := os.environ.get("PICKS"):            # 像人在网页上点选一样：先看一眼，再按随便的顺序点。1 是全点上，half 是只点一半，另一半不该动
                 stage = pipe.see(arm)
-                picks = [int(i) for i in rng.permutation([o["id"] for o in stage.objects if o["state"] == "free"])]
+                free = [o for o in stage.objects if o["state"] == "free"]
+                free = [free[i] for i in rng.permutation(len(free))][: None if how == "1" else max(1, len(free) // 2)]
+                picks = [int(o["id"]) for o in free]
+                for o in free:                            # 点的是仿真里的第几个
+                    inside = cv2.fillPoly(np.zeros((480, 640), np.uint8), [np.array(o["outline"], np.int32)], 1) > 0
+                    meant += [int(j) for j, m in camera.masks.items() if m.sum() and (m & inside).sum() > 0.5 * m.sum()]
             res = pipe.run(picks=picks, known=stage, max_attempts=4 * len(items) + 2, speed_percent=int(os.environ.get("SPEED", "50")))
         except (SensingError, RobotError) as exc:
             res, trouble = None, str(exc)
@@ -299,6 +305,7 @@ class Bench:
             "chosen": None if picks is None else len(picks), "attempts": res.attempts if res else 0, "placed": res.placed if res else 0, "lost": res.lost if res else 0, "left": res.left if res else [], "trouble": trouble,
             "clock": round(arm.clock, 1), "each": round(res.seconds, 2) if res else None, "looks": res.looks if res else 0, "phases": phases, "seconds": round(time.time() - t0, 1), "log": lines, "dir": str(runs),
             "meddled": sum(moved),
+            "meant": meant, "shift": [round(1000 * float(np.linalg.norm(b - a))) if w == "board" else None for a, b, w in zip(begin, middle(), world.where)],      # 点了哪几个；每个东西挪了多少毫米，离开木板的是 null
         }
 
 
