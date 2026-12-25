@@ -23,6 +23,7 @@ from ..brain import Stage
 from ..config import load_bench_config
 from ..mind import OtherProcess
 from ..dryrun import DryRun
+from ..touch import Level, Touch
 from ..pipeline import FULL_FRAMES, QUICK_FRAMES, SHADED, Arm, PickPipeline
 from ..robot_left import OperatorStopped, RobotError, SafeLeftArm
 from ..segment import SensingError
@@ -100,7 +101,8 @@ class GraspController:
             stopped=self._stop_event.is_set,
             enough=self._ending.is_set,
         )
-        self.pipe, self.dry = PickPipeline(self.cfg, **doing), DryRun(self.cfg, **doing)
+        self.pipe, self.dry, self.touch = PickPipeline(self.cfg, **doing), DryRun(self.cfg, **doing), Touch(self.cfg, **doing)
+        self.pipe.lift_m = self.dry.lift_m = Level.load()
         self._log("准备好了。")
         self._watcher = threading.Thread(target=self._watch_board, name="board-watch", daemon=True)
         if watch:
@@ -422,6 +424,18 @@ class GraspController:
 
         return self._start_job("looping", job)
 
+    def start_touch(self) -> tuple[bool, str]:
+        """在空木板上轻点几下，量指尖的真实高度。左臂会动。"""
+        if (bad := self.watcher.trouble()) is not None:
+            return False, f"{bad['title']}。{bad['todo']}"
+
+        def job() -> None:
+            self._begin()
+            self._log("量手的高度：左臂合着手指，在空木板上轻点几下。")
+            self.pipe.lift_m = self.dry.lift_m = self.touch.level().lift_m
+
+        return self._start_job("parking", job)
+
     def start_park(self, speed: int) -> tuple[bool, str]:
         if (bad := self.watcher.trouble()) is not None:
             return False, f"{bad['title']}。{bad['todo']}"
@@ -543,6 +557,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/run":
             picks = [int(v) for v in body.get("picks") or []]
             ok, msg = self.ctrl.start_run(picks or None, str(body.get("look", "")), speed, prompt=prompt, use_sam=use_sam)
+            self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
+        elif path == "/api/touch":
+            ok, msg = self.ctrl.start_touch()
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
         elif path == "/api/dry":
             ok, msg = self.ctrl.start_dry(speed, int(np.clip(int(body.get("count", 5)), 1, 5)))

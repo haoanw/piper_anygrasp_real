@@ -1,0 +1,86 @@
+"""离线验证：在空木板上轻点几下，量出指尖实际比关节角算出来的高多少；没碰到、差得离谱时不采用。"""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party")]
+
+from anygrasp_real import touch  # noqa: E402
+from anygrasp_real.config import load_bench_config  # noqa: E402
+from anygrasp_real.robot_left import Moves, RobotError  # noqa: E402
+
+CFG = load_bench_config()
+
+
+class Floor(Moves):
+    """指尖碰到木板就下不去的假手臂。high(x, y): 指尖实际比算出来的高多少。"""
+
+    def __init__(self, pipe, high) -> None:
+        super().__init__()
+        self.pipe, self.high, self.q, self.w, self.lowest = pipe, high, CFG.left_arm.look.copy(), 0.095, 1.0
+        self._last_cmd, self._grip_target_m = self.q.copy(), 0.095
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        pass
+
+    def read(self):
+        return self.q.copy(), self.w
+
+    def _check_stop(self) -> None:
+        pass
+
+    def hold_here(self) -> None:
+        self._last_cmd = self.q.copy()
+
+    def _tick(self, q):
+        self._last_cmd = np.array(q)
+        self.w += float(np.clip(self._grip_target_m - self.w, -0.003, 0.003))
+        x, y = self.pipe._tip(q)[:2]
+        if self.pipe._fingertip_height(q) + self.high(x, y) >= 0.0:
+            self.q = self._last_cmd
+        self.lowest = min(self.lowest, self.pipe._fingertip_height(self.q) + self.high(x, y))
+        return self.read()
+
+
+def measure(high, tmp_path, monkeypatch, things=()):
+    said: list[str] = []
+    monkeypatch.setattr(touch, "FILE", tmp_path / "touch.json")
+    monkeypatch.setattr(touch, "surroundings", lambda *a: np.array([[0.0, 0.6, 0.3], *things], dtype=np.float64))
+    pipe = touch.Touch(CFG, snap=lambda n: None, mind=SimpleNamespace(ask=None), read_pose=lambda: (CFG.left_arm.look, 0.095), new_run_dir=None, log=said.append)
+    arm = Floor(pipe, high)
+    pipe.open_arm, pipe._wait = lambda speed: arm, lambda x, arm=None: x
+    return pipe, arm, said
+
+
+@pytest.mark.parametrize("lift", [0.0, 0.008, -0.004])
+def test_measures_the_real_height(lift, tmp_path, monkeypatch):
+    pipe, arm, said = measure(lambda x, y: lift, tmp_path, monkeypatch)
+    out = pipe.level()
+    assert abs(out.lift_m - lift) < 0.0012 and len(out.spots) == touch.ENOUGH and abs(touch.Level.load(tmp_path / "touch.json") - out.lift_m) < 1e-9
+    np.testing.assert_allclose(arm.q, CFG.left_arm.look, atol=1e-6)                    # 点完回到拍照位，手指张开
+    assert arm.w > 0.09 and arm.lowest > -1e-9
+
+
+def test_keeps_away_from_things_on_the_board(tmp_path, monkeypatch):
+    spot = np.array([[*touch.SPOTS[0], 0.03]])
+    block = np.repeat(touch.apply(CFG.T_left_board, spot), 20, axis=0) + np.random.default_rng(0).normal(0, 0.004, (20, 3))
+    pipe, arm, said = measure(lambda x, y: 0.005, tmp_path, monkeypatch, things=block)
+    assert touch.SPOTS[0] not in [s[:2] for s in pipe.level().spots]
+
+
+def test_uneven_or_missing_board_is_not_used(tmp_path, monkeypatch):
+    pipe, *_ = measure(lambda x, y: 0.0 if x > 0.30 else 0.012, tmp_path, monkeypatch)
+    with pytest.raises(RobotError, match="差得太多"):
+        pipe.level()
+    pipe, arm, _ = measure(lambda x, y: 1.0, tmp_path, monkeypatch)                     # 一直没碰到：到最低处就停，不会一直往下
+    with pytest.raises(RobotError, match="不够"):
+        pipe.level()
+    assert arm.lowest > 1.0 - touch.BELOW_M - 0.002 and touch.Level.load(tmp_path / "touch.json") == 0.0
