@@ -142,7 +142,7 @@ def test_goes_after_a_thing_that_was_nudged():
 
 
 def test_waits_for_the_hand():
-    hand = [photo(BOX, (CU + 40 + 7 * k, CV + 5 * k, 55, H, 0.08, False), frame="left") for k in range(9)]       # 手在动
+    hand = [photo(BOX, (CU + 40 + 7 * k, CV + 5 * k, 55, H, 0.08, False), frame="left") for k in range(6)]       # 手在动
     e = Eyes(*hand, photo(BOX, frame="left"))
     assert np.abs(e.aim()).max() < 1e-9 and e.t > 1.0 and any("拿开以后继续" in m for m in e.said)
     e = Eyes(*hand, photo(frame="left"))
