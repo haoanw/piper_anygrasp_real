@@ -18,7 +18,7 @@ from .collision import Cloud
 from .config import apply
 from .kinematics import TIP_Z_M
 from .perception import surroundings
-from .pipeline import FULL_FRAMES, PickPipeline
+from .pipeline import EMPTY_M, FULL_FRAMES, PickPipeline
 from .robot_left import RobotError, pace
 
 FILE = RUNS_DIR / "touch.json"
@@ -64,6 +64,8 @@ class Touch(PickPipeline):
             cloud = surroundings(self.cfg, self.checker, self._wait(self.snap(FULL_FRAMES), arm), q, w)
             arm.fingers(0.0)
             arm.rest(0.9)
+            if arm.read()[1] >= EMPTY_M:
+                raise RobotError("手指合不到底，中间可能夹着东西。拿掉以后再量")
             found: list[tuple[float, float, float]] = []
             for x, y, down in self._spots(cloud):
                 if len(found) == ENOUGH:

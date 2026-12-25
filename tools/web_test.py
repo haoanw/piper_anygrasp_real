@@ -91,7 +91,6 @@ def main() -> None:
     arm.stop_event = ctrl._stop_event
     arm.q = arm.q_seen = ASLEEP.copy()                     # 从断电趴着开始
     arm._sent = [arm.q.copy()] * len(arm._sent)
-    ctrl._changed, ctrl._calm, ctrl._last_pose = 0, 0.0, None
     ctrl.pipe.save_photos = False
     Handler.ctrl = ctrl
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -210,12 +209,16 @@ def main() -> None:
 
     call("/api/run", {"speed": 50, "look": s["stage"]["look"]})
     s = wait(lambda s: s["steps"][5]["status"] == "running")
+    carrying = s["busy"]                                   # 剩下的都夹不起来时，走不到搬运这一步，急停这一项就测不到
     time.sleep(0.15)
     call("/api/stop", {})
     s = wait()
     firm, up = world.touching(), s["arm"]["pose"] == "away"
-    held = firm or 8 < s["arm"]["gripper_mm"] < 87         # 停住那一刻正好滑脱、手指还没合拢的，也说可能夹着东西
-    check(f"搬运途中急停：停在半空（{'夹着东西' if held else '手里是空的'}）", up and bool(s["error"]))
+    held = firm or ctrl.pipe.may_hold(*arm.read())         # 手停在半空、手指没全张开的，也说可能夹着东西
+    if carrying:
+        check(f"搬运途中急停：停在半空（{'夹着东西' if held else '手里是空的'}）", up and bool(s["error"]))
+    else:
+        print("      （这个场景剩下的都夹不起来，没走到搬运，急停这一项没测到）")
     if held:
         q1 = arm.q.copy()
         call("/api/run", {"speed": 50})

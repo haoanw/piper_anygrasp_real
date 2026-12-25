@@ -33,13 +33,15 @@ AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那�
 FINGER_X_M = (-0.011, 0.011)    # 指尖的两条棱（link6 的 X 方向）
 TOUCH_DOWN_M = 0.001            # 计划里指尖离板面不到这么高，就是要贴着板面抓
 ON_BOARD_M = 0.012              # 手指被顶住时指尖离板面不到这么高，顶着的就是木板
-EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里就是空的（空手合到底读数是 1.5~4.5 mm）
+EMPTY_M = 0.008                 # 合到底时的读数小于这么多，手里可能是空的（空手合到底见过 0~4.5 mm），也可能是夹扁了的软东西（见过 2~8 mm）
+SOFT_M = 0.003                  # 在这两个数中间的，由松手时的照片说了算；比这还小的，重新认一遍
 SLIP_M, SLIP_MPS = 0.012, 0.020 # 搬的时候手指比刚夹住时又窄了这么多，而且收得这么快：东西正在滑出去
 DOUBT_M = 0.006                 # 到了篮子上方，手指窄了这么多，就再合一下，确认手里还有没有东西
 INSIDE_M = 0.015                # 半路滑掉的东西，估计的落点在篮口里面、离边至少这么远，就是掉进竹篮了
 TURN_BACK = 0.35                # 路走了不到这么多就掉了，不用再去篮子，直接回去重新看
 APPROACH_MPS = 0.16             # 速度 100% 时，伸下去的指尖最快这么快
 RELEASE_M, FREE_M = 0.024, 0.009       # 松手时比夹着张开这么多；张开到这么多，东西就算松开了
+LOOSE_M = 0.010                 # 夹扁的软东西一松就弹回原来那么宽，要比它本来的宽度再张开这么多，不然还卡在手指中间，会被带走
 STEADY_RAD = 0.01               # 离目标不到这么多（0.6°，手上约 5 mm），拍的照片就不糊，也对得上读到的关节角
 ASIDE = 0.35                    # 停在竹篮上方时，手臂挡住木板的不到这么多，就原地重新认，不用转开
 SHADED = 0.003                  # 手臂挡住了木板的这么多，就算有地方没看到
@@ -291,10 +293,11 @@ class PickPipeline:
         """沿折线走，路上确认没有东西挂在手指上，再张开到 width_m。
 
         held_m: 刚松开的东西夹着时手指的读数，0 是没夹过东西；None 是不用确认。走过第 clear_at 个点、手指周围空了以后合一下，合不拢就是还挂着。
+                夹扁到只剩几毫米的，合一下也看不出来，直接张开。
         back_to_drop: 挂着的话退回起点再松一次；不能退就停下来等人拿掉。
         """
         path = rounded(points, corners)
-        if held_m is None:
+        if held_m is None or 0.0 < held_m < EMPTY_M:
             arm.fingers(width_m)
             arm.move(path, self.speed, self.accel)
             return
@@ -493,22 +496,24 @@ class PickPipeline:
             return Got(False, "抬起时滑掉了", touched)
         self.step("lift", "error" if lost else "done")
         self.step("drop", "running")
-        w = arm.read()[1]
-        got = Got(not lost, "搬运途中掉了" if lost else "已在竹篮里松手", min(touched, w), at_basket=True, sure=min(touched, w) >= EMPTY_M)
-        release = min(float(self.cfg.safety["gripper_open_m"]), w + RELEASE_M)
+        w, wide = arm.read()[1], float(plan.candidate.width_m)
+        held = min(touched, w)
+        got = Got(not lost, "搬运途中掉了" if lost else "已在竹篮里松手", held, at_basket=True, sure=held >= EMPTY_M)
+        release = min(float(self.cfg.safety["gripper_open_m"]), max(w + RELEASE_M, wide + LOOSE_M))
         if not lost:
             arm.fingers(release)
         arm.settle(STEADY_RAD, 0.4)              # 指令走完了，手臂还要一会儿才真正停下；手指正好趁这时候张开
         photo = self.snap(QUICK_FRAMES)
         q, opening = arm.read()
         if not lost:
-            arm.spread(release, enough_m=w + FREE_M)
-        if not lost and got.sure:
+            arm.spread(release, enough_m=max(w + FREE_M, wide))
+        if not lost and held >= SOFT_M:
             try:
                 views = self._wait(photo, arm)
                 self._save(save_snapshot, {"cam_high": views["cam_high"]}, run_dir / "drop", small=True)
-                look = self.mind.ask("glance", views["cam_high"], q, opening, nxt.id)
+                look = self.mind.ask("glance", views["cam_high"], q, opening, nxt.id, None, got.sure)
                 got.glance = self._wait(look, arm)
+                got.sure = got.sure or got.glance.gone
             except OperatorStopped:
                 raise
             except Exception as exc:                       # 相机没出图：转开手臂重新认一遍就是
@@ -738,10 +743,10 @@ class PickPipeline:
                 else:
                     placed(number)
                 if last.carried and not last.sure:
-                    self.log("手指几乎合到底了，光看读数分不出夹没夹住，重新认一遍。")
+                    self.log(f"手指几乎合到底了，分不出夹没夹住{f'（{look.why}）' if look is not None and look.why else ''}，重新认一遍。")
                 if look is not None and look.hand:
                     self._wait_for_hand(arm)
-                elif look is not None and not look.ok:
+                elif look is not None and not look.ok and last.sure:
                     self.log(f"松手时看了一眼：{look.why}，重新认一遍。")
                 if self.enough():
                     break

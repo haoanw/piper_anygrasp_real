@@ -44,7 +44,7 @@ COAST = 0.6                 # 急停时手臂还落后指令一截，停在这�
 GRIP_LAG_M = 0.0015         # 合爪时读数比目标大这么多，说明手指碰到了东西（咖啡程序在这只夹爪上验证过）
 SQUEEZE_M, SQUEEZE_S = 0.005, 0.15           # 碰到以后再收这么多，把东西夹紧，等这么久
 QUICK_M = 0.006             # 合爪的第一下收到比预计宽度窄这么多
-CREEP_MPS = 0.040           # 第一下没碰到东西，再往里收时每秒收这么多
+CREEP_MPS = 0.080           # 第一下没碰到东西，再往里收时每秒收这么多（真机手指最快 0.12~0.15）
 FINGER_START_S, STALL_S = 0.30, 0.10         # 手指收到指令最晚多久开始动（真机约 0.1 秒，动起来 120~150 mm/s）；动起来以后，这么久不动就是停下了
 
 
@@ -168,7 +168,8 @@ class Moves:
         self._holding = False
         target = float(np.clip(width_m, 0.0, 0.098))
         if abs(target - self._grip_target_m) > 1e-5:
-            self._grip_target_m, self._grip_age_s = target, 0.0
+            self._grip_age_s = 0.0
+        self._grip_target_m = target         # 差得再少也照办：停在离 0 差一丝的地方，“收到底了没有”就永远等不到
 
     def blocked(self, seen: list[float]) -> bool | None:
         """往里收的手指怎么样了。seen: 从开始收到现在的每个读数。收到目标了是 False；没到就停了、有东西挡着是 True；还在动是 None。"""

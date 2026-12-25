@@ -594,16 +594,21 @@ class Brain:
         return cv2.dilate(m[pad:-pad, pad:-pad], np.ones((9, 9), np.uint8)) > 0
 
     # ---------------------------------------------------------------- 再看一眼
-    def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None) -> Glance:
-        """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。"""
-        if self.pretend and taken is not None:       # 照样比一遍，只为了花掉一样的时间
-            look = self._compare(view, q, opening_m, taken, upcoming)
-            t = next((t for t in self.things if t.id == taken and not t.gone), None)
-            if t is not None:
-                self._take(t)
-            return look if look.hand else Glance(True, True)
-        check_light(view)
-        return self._compare(view, q, opening_m, taken, upcoming)
+    def glance(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None = None, upcoming: int | None = None, firm: bool = True) -> Glance:
+        """不重新认，只和认物体的那张比：taken 是不是已经不在了，upcoming（不给就是提前算好的下一个）和它旁边的东西动没动，有没有多出什么。
+
+        firm: 光凭手指的读数就能肯定夹着它。不能的话，照片得清清楚楚才算抓走了：看得见原来的地方、那里空了、别的都没动。
+        """
+        last = next((t for t in self.things if t.id == taken and not t.gone), None)
+        act = self.pretend and taken is not None     # 照样比一遍，只为了花掉一样的时间
+        if not act:
+            check_light(view)
+        look = self._compare(view, q, opening_m, taken, upcoming)
+        if not firm and not act and not (look.ok and last is not None and last.sure and last.obj.height_m >= 2 * BARE_M):
+            return dataclasses.replace(look, ok=False, gone=False, why=look.why or "照片里看不清原来的地方")
+        if last is not None and (look.gone or act):
+            self._take(last)
+        return look if look.hand or not act else Glance(True, True)
 
     def _compare(self, view: CameraView, q: np.ndarray, opening_m: float, taken: int | None, upcoming: int | None) -> Glance:
         upcoming = self._coming if upcoming is None and taken is not None else upcoming
@@ -633,7 +638,6 @@ class Brain:
                     low = 0.0 if look.score > 0.5 and float(np.hypot(*look.shift_px)) < 4 else 1.0
                 if low < 0.7:
                     return Glance(False, False, "原来的地方还有东西")
-            self._take(last)
             gone_masks.append(last.obj.mask_high)
             there.remove(last)
         everything = np.logical_or.reduce([t.obj.mask_high for t in self.things] or [np.zeros(view.depth_m.shape, bool)])

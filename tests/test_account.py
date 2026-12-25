@@ -9,7 +9,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party")]
 
-from anygrasp_real.brain import Glance, Next, Stage  # noqa: E402
+from anygrasp_real import brain  # noqa: E402
+from anygrasp_real.brain import Brain, Glance, Next, Stage  # noqa: E402
 from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.pipeline import Got, PickPipeline  # noqa: E402
 
@@ -67,6 +68,10 @@ def test_nearly_closed_fingers_do_not_count_until_seen_again():
     placed, lost, said = run([(1, DOUBT, ()), (1, HELD, ())], [stage(1), stage(1, fate="left"), stage()], [1])         # 其实只是推开了
     assert (placed, lost) == (1, 0) and any("还在木板上" in m for m in said)
     assert run([(1, DOUBT, ())], [stage(1), stage(fate="gone")], [1])[:2] == (1, 0)                                    # 是薄片，真的拿走了
+    unclear = Got(True, "", 0.006, True, sure=False, glance=Glance(False, False, "有物体被碰动了"))                    # 软玩具夹扁了，照片也没看清
+    placed, lost, said = run([(1, unclear, ()), (1, HELD, ())], [stage(1), stage(1, fate="left"), stage()], [1])
+    assert (placed, lost) == (1, 0) and sum("有物体被碰动了" in m for m in said) == 1
+    assert run([(1, unclear, ())], [stage(1), stage(fate="gone")], [1])[:2] == (1, 0)
 
 
 def test_slipped_on_the_way():
@@ -119,3 +124,22 @@ def test_arm_in_the_way_turns_aside():
 def test_skipped_ones_get_another_round_when_something_was_taken_away():
     placed, lost, said = run([(1, HELD, ()), None, None, (2, HELD, ())], [stage(1, 2), stage(2), stage()], [1, 2])          # 搬的时候算过一次、认完又算一次，都说没有能抓的
     assert (placed, lost, said[-1]) == (2, 0, "选的都抓完了") and any("再试一轮" in m for m in said)
+
+
+def test_the_photo_must_be_clear_when_the_fingers_cannot_tell(monkeypatch):
+    monkeypatch.setattr(brain, "check_light", lambda view: None)
+    more, still = Glance(False, True, "木板上多出了东西"), Glance(False, False, "原来的地方还有东西")
+
+    def look(found: Glance, firm: bool, seen: bool = True, height: float = 0.05) -> tuple[bool, bool, bool]:
+        b = Brain.__new__(Brain)
+        t = SimpleNamespace(id=1, gone=False, sure=seen, obj=SimpleNamespace(height_m=height))
+        b.pretend, b.things, b.scene, b._ahead, b._taken, b._compare, b._after = False, [t], "before", [], 0, lambda *a: found, lambda scene, t: SimpleNamespace(result=lambda: "after")
+        got = b.glance(None, None, 0.05, 1, None, firm)
+        assert (t.gone, b.scene, b._taken) == ((True, "after", 1) if got.gone else (False, "before", 0))              # 说拿走了才改记录
+        return got.ok, got.gone, bool(got.why)
+
+    assert look(OK, True) == look(OK, False) == (True, True, False)
+    assert look(OK, True, seen=False) == (True, True, False) and look(OK, False, seen=False) == (False, False, True)  # 手臂挡住了原来的地方：读数清楚才信
+    assert look(OK, True, height=0.004) == (True, True, False) and look(OK, False, height=0.004) == (False, False, True)
+    assert look(more, True) == (False, True, True) and look(more, False) == (False, False, True)                      # 多出来的可能就是它
+    assert look(still, True) == look(still, False) == (False, False, True)
