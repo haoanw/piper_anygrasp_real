@@ -135,6 +135,7 @@ class Glance:
     why: str = ""                      # 有什么变了；ok 也可能有，只是不碍着下一个
     shift_m: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(3))      # 下一个物体挪了多少（left_base）
     hand: bool = False                 # 有又高又大的东西伸进来了，多半是人手
+    veiled: bool = False               # 下一个挨着刚抓的，又被手臂挡住了，看不出动没动：伸下去之前要看见它没动才行
 
 
 def _cut_hint(o: DetectedObject) -> str:
@@ -639,7 +640,7 @@ class Brain:
         extra = now.new_things(board & ~cv2.dilate(everything.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool))
         if extra > NEW_PX:
             changed = "木板上多出了东西"
-        shift = np.zeros(3)
+        shift, veiled = np.zeros(3), False
         near = [t for t in there if up is None or t is up or _gap(t.obj, up.obj) < NEARBY_M]
         for t in sorted(near, key=lambda t: t is not up):
             if changed and plan is None:
@@ -648,7 +649,9 @@ class Brain:
             look = now.look(t.obj.mask_high, others)
             if look.seen <= (0.75 if t.cut and last is None else SOME):          # 手臂边上只露出一小条的，看不准
                 if t is up and last is not None and _gap(t.obj, last.obj) < CLOSE_M:
-                    return Glance(False, True, "手臂挡住了下一个物体")
+                    if plan is None:
+                        return Glance(False, True, "手臂挡住了下一个物体")
+                    veiled = True
                 continue                             # 看不见，但离刚抓的那个远，不会被碰到
             px = float(np.hypot(*look.shift_px))
             if not look.same or (px > SAME_PX * 2 and t is not up):
@@ -661,7 +664,7 @@ class Brain:
                     return Glance(False, True, "下一个物体被碰动了")
         if changed and (plan is None or not self.planner.still_free(plan, np.vstack([blind, self._fresh(view, now, gone_masks, board)]))):
             return Glance(False, True, changed)
-        return Glance(True, True, changed, shift_m=shift)
+        return Glance(True, True, changed, shift_m=shift, veiled=veiled)
 
     def _fresh(self, view: CameraView, now: After, gone_masks: list[np.ndarray], board: np.ndarray) -> np.ndarray:
         """认物体的那张照片里没有、现在冒出来的点（left_base）：挪过来的、多出来的，还有原来压在下面、这会儿露出来的。"""

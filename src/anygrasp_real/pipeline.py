@@ -466,12 +466,12 @@ class PickPipeline:
         self._jammed = False
         self._mark(arm, "go")
         arm.settle()
-        shift = last.glance.shift_m if last is not None and last.glance is not None else np.zeros(3)
-        aimed = self._aim(arm, plan, shift, run_dir, glimpse)
+        look = last.glance if last is not None and last.glance is not None else Glance(True, True)
+        aimed = self._aim(arm, plan, look.shift_m, run_dir, glimpse, look.veiled)
         self._mark(arm, "aim")
         if aimed is None:
             self.step("approach", "error")
-            return Got(False, "它已经不在原来的地方", away=True)
+            return Got(False, "没看见它还在原来的地方（被拿走、碰动了，或者一直被挡着）", away=True)
         plan.approach_path, plan.lift_path = aimed
         down = rounded([arm.target(), *plan.approach_path], 0.02)
         short = arm.approach(down, self._tip_speed(down, APPROACH_MPS * self.share), self.accel)
@@ -581,10 +581,10 @@ class PickPipeline:
             self._mark(arm, "wait")
         return got
 
-    def _aim(self, arm: Arm, plan: PlannedPickAndPlace, shift: np.ndarray, run_dir: Path, glimpse: Glimpse | None = None) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+    def _aim(self, arm: Arm, plan: PlannedPickAndPlace, shift: np.ndarray, run_dir: Path, glimpse: Glimpse | None = None, veiled: bool = False) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
         """停在物体上方时看一眼。夹爪的实际位置和计算的差多少，伸下去和抬起时就补多少，看不清就按原计划走。物体已经不在原处，就返回 None。
 
-        shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。glimpse: 路上看的那一眼。
+        shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。glimpse: 路上看的那一眼。veiled: 它可能被碰动了，得看见它没动才伸下去。
         """
         q, w = arm.read()
         usual, seen, since = self._usual_off(q), None, None
@@ -609,6 +609,7 @@ class PickPipeline:
                 where = "gone"
             elif where == "hidden" and glimpse is not None:
                 where, moved = glimpse.result()
+                where = "gone" if where == "hidden" and veiled else where
             if where == "gone" and self._doubts < DOUBTS:
                 self._doubts += 1
                 return None
@@ -641,15 +642,15 @@ class PickPipeline:
         return moved[:n], moved[n:]
 
     def _before_covered(self, plan: PlannedPickAndPlace, path: np.ndarray) -> float:
-        """手臂沿 path 伸过去，路上什么时候拍（出发后几秒）：它就要挡住物体之前。一直不挡、一开始就挡着，都不用拍，返回无穷大。"""
+        """手臂沿 path 伸过去，路上什么时候拍（出发后几秒）：最后一次挡住物体之前。到了也不挡、一路都挡着，都不用拍，返回无穷大。"""
         before = self._stage.before if self._stage is not None else None
         if before is None:
             return float("inf")
-        way, last = timed(path, self.speed, self.accel), None
-        for t in np.linspace(0.0, way.seconds, 12):
-            if self._arm_in(before.view, 0.08, way.at(t), blur=True)[plan.obj.mask_high].mean() > COVERED:
-                return float("inf") if last is None else max(0.0, last - AHEAD_S)
-            last = t
+        way = timed(path, self.speed, self.accel)
+        times = np.linspace(0.0, way.seconds, 12)
+        for k in range(len(times) - 1, -1, -1):
+            if self._arm_in(before.view, 0.08, way.at(times[k]), blur=True)[plan.obj.mask_high].mean() <= COVERED:
+                return float("inf") if k == len(times) - 1 else max(0.0, times[k] - AHEAD_S)
         return float("inf")
 
     def _arm_in(self, view: CameraView, opening_m: float, *qs: np.ndarray, blur: bool = False) -> np.ndarray:
@@ -856,7 +857,7 @@ class PickPipeline:
                 look, nxt = last.glance, last.following
                 if last.away:                  # 没有真的抓，不算一次
                     tried, res.attempts = None, res.attempts - 1
-                    self.log(f"{last.note}了（被拿走，或者碰动了），没有往下伸，重新认一遍。")
+                    self.log(f"{last.note}，没有往下伸，重新认一遍。")
                 elif look is None or not look.gone:
                     tried = (number, last.carried if last.sure or not last.carried else None)          # 说不准抓没抓到，重新认一遍再说
                 else:

@@ -102,6 +102,16 @@ def test_a_moved_neighbour_does_not_stop_the_next_one():
     assert not look.ok and look.gone                                                              # 挪的正是下一个
 
 
+def test_a_hidden_next_one_has_to_be_seen_before_going_down():
+    close = (CU + 28, CV - 15, 30, 30, 0.0, 0.03, 3)
+    look = glance([TOP, close, FAR], [close, FAR], arm=place(close))[0]
+    assert look.ok and look.veiled                                                                # 挨着刚抓的，可能被带着动了：先往那边走，看清楚了再伸下去
+    assert not glance([TOP, close, FAR], [close, FAR], arm=place(close), ahead=False)[0].ok
+    away = (CU - 15, CV - 95, 30, 30, 0.0, 0.03, 3)
+    assert not glance([TOP, away, NEXT], [away, NEXT], arm=place(away))[0].veiled                 # 离得远，碰不到
+    assert not glance([TOP, close, FAR], [close, FAR])[0].veiled
+
+
 def test_small_flickers_of_the_depth_are_nothing_new():
     speck, crumb = (CU, CV + 60, 5, 5, 0.0, 0.02, 5), (CU, CV + 60, 14, 14, 0.0, 0.02, 5)
     look, asked, _ = glance([TOP, NEXT, FAR], [NEXT, FAR, speck])
