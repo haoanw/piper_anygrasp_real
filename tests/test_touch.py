@@ -51,11 +51,16 @@ class Floor(Moves):
         return self.read()
 
 
-def measure(high, tmp_path, monkeypatch, things=()):
+def camera(y_max):
+    """俯拍的假相机：木板坐标 y 比 y_max 大的地方在画面左边以外。"""
+    return SimpleNamespace(depth_m=np.zeros((480, 640)), project=lambda p: np.column_stack([1000.0 * (y_max - touch.apply(CFG.T_board_left, p)[:, 1]), np.full(len(p), 240.0)]))
+
+
+def measure(high, tmp_path, monkeypatch, things=(), y_max=0.3):
     said: list[str] = []
     monkeypatch.setattr(touch, "FILE", tmp_path / "touch.json")
     monkeypatch.setattr(touch, "surroundings", lambda *a: np.array([[0.0, 0.6, 0.3], *things], dtype=np.float64))
-    pipe = touch.Touch(CFG, snap=lambda n: None, mind=SimpleNamespace(ask=None), read_pose=lambda: (CFG.left_arm.look, 0.095), new_run_dir=None, log=said.append)
+    pipe = touch.Touch(CFG, snap=lambda n: {"cam_high": camera(y_max)}, mind=SimpleNamespace(ask=None), read_pose=lambda: (CFG.left_arm.look, 0.095), new_run_dir=None, log=said.append)
     arm = Floor(pipe, high)
     pipe.open_arm, pipe._wait, pipe.see = lambda speed: arm, lambda x, arm=None: x, lambda arm: None
     return pipe, arm, said
@@ -77,6 +82,12 @@ def test_keeps_away_from_things_on_the_board(tmp_path, monkeypatch):
     pipe, *_ = measure(lambda x, y: 0.005, tmp_path, monkeypatch, things=block)
     spots = np.array(pipe.level().spots)[:, :2]
     assert np.linalg.norm(spots - [x, y], axis=1).min() > touch.BARE_M - 0.015
+
+
+def test_only_presses_where_the_camera_sees(tmp_path, monkeypatch):
+    before = np.array(measure(lambda x, y: 0.005, tmp_path, monkeypatch)[0].level().spots)[:, 1]
+    spots = np.array(measure(lambda x, y: 0.005, tmp_path, monkeypatch, y_max=0.078)[0].level().spots)[:, 1]
+    assert before.max() + touch.BARE_M > 0.078 >= spots.max() + touch.BARE_M              # 木板左边 4 厘米拍不到：那边可能有东西，看不见
 
 
 def test_uneven_or_missing_board_is_not_used(tmp_path, monkeypatch):

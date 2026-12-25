@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import RUNS_DIR
+from .cameras import CameraView
 from .collision import Cloud
 from .config import apply
 from .kinematics import TIP_Z_M
@@ -67,13 +68,14 @@ class Touch(PickPipeline):
             self._to_look(arm)
             self.see(arm)                        # 木板可能挪过：先认准它在哪，点的位置跟着它走
             q, w = arm.read()
-            cloud = surroundings(self.cfg, self.checker, self._wait(self.snap(FULL_FRAMES), arm), q, w)
+            views = self._wait(self.snap(FULL_FRAMES), arm)
+            cloud = surroundings(self.cfg, self.checker, views, q, w)
             arm.fingers(0.0)
             arm.rest(0.9)
             if arm.read()[1] >= EMPTY_M:
                 raise RobotError("手指合不到底，中间可能夹着东西。拿掉以后再量")
             found: list[tuple[float, float, float]] = []
-            for x, y, down in self._spots(cloud):
+            for x, y, down in self._spots(cloud, views["cam_high"]):
                 if len(found) == ENOUGH:
                     break
                 arm.move(np.array([arm.target(), down[0]]), self.speed, self.accel, label="移到空着的地方上方")
@@ -102,17 +104,23 @@ class Touch(PickPipeline):
         self.log(f"量好了：指尖实际比算出来的{'高' if up else '低'} {abs(lift) * 1000:.1f}mm（{len(lifts)} 次：{far}），以后往下{'多' if up else '少'}伸这么多。")
         return out
 
-    def _spots(self, cloud: np.ndarray) -> list[tuple[float, float, np.ndarray]]:
-        """木板上空着、够得着的点（木板坐标 x、y，直着下去的路）。排在前面的几个彼此离得最远。"""
+    def _spots(self, cloud: np.ndarray, view: CameraView) -> list[tuple[float, float, np.ndarray]]:
+        """木板上空着、俯拍看得见、够得着的点（木板坐标 x、y，直着下去的路）。排在前面的几个彼此离得最远。"""
         (x0, x1), (y0, y1) = self.cfg.board["x_range_m"], self.cfg.board["y_range_m"]
         at, near = apply(self.cfg.T_board_left, cloud)[:, :2], Cloud(cloud)
         grid = [(float(x), float(y)) for x in np.arange(x0 + EDGE_M, x1 - EDGE_M + 1e-6, EVERY_M) for y in np.arange(y0 + EDGE_M, y1 - EDGE_M + 1e-6, EVERY_M)]
-        rest = [(x, y, way) for x, y in grid if (np.linalg.norm(at - [x, y], axis=1) < BARE_M).sum() <= 3 and (way := self._way_down(x, y, near)) is not None]
+        rest = [(x, y, way) for x, y in grid if (np.linalg.norm(at - [x, y], axis=1) < BARE_M).sum() <= 3 and self._in_sight(view, x, y) and (way := self._way_down(x, y, near)) is not None]
         out: list[tuple[float, float, np.ndarray]] = []
         while rest:
             others = [o[:2] for o in out] or [tuple(np.mean([r[:2] for r in rest], axis=0))]
             out.append(rest.pop(int(np.argmax([min(np.hypot(r[0] - a, r[1] - b) for a, b in others) for r in rest]))))
         return out
+
+    def _in_sight(self, view: CameraView, x: float, y: float) -> bool:
+        """周围 BARE_M 以内都拍到了没有。画面外可能放着东西，看不见，不往那边上点。"""
+        a = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+        uv = view.project(apply(self.cfg.T_left_board, np.column_stack([x + BARE_M * np.cos(a), y + BARE_M * np.sin(a), np.zeros(16)])))
+        return bool(((uv >= 0) & (uv < np.array(view.depth_m.shape[::-1]))).all())
 
     def _way_down(self, x: float, y: float, cloud: Cloud) -> np.ndarray | None:
         """手竖直朝下，从这个点上方直着下去的关节路径；先要能从拍照位直接转过去，全程不碰东西。"""

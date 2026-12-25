@@ -927,6 +927,19 @@ class World:
         hit = np.concatenate([g[self.finger_geom[g[:, 0]], 1], g[self.finger_geom[g[:, 1]], 0]]) if len(g) else np.zeros(0, int)
         return {int(j) for j in self.owner[hit] if j >= 0}
 
+    def make_room(self, T: np.ndarray, rng: np.random.Generator) -> None:
+        """手要从 T 开始：随机摆的东西要是正好在手里，物理一算就会被弹飞，先挪到木板上别的地方。"""
+        hand = (self.owner < 0) & (self.m.geom_bodyid > 0)              # 木板、桌面、竹篮都是 0 号
+        for _ in range(30):
+            self.place_hand(T)
+            g = np.asarray(self.d.contact.geom).reshape(-1, 2)[: self.d.ncon]
+            inside = [j for a, b in g for h, j in ((a, self.owner[b]), (b, self.owner[a])) if hand[h] and j >= 0]
+            if not inside:
+                return
+            v, P = np.concatenate([p.vertices for p in self.parts[inside[0]]]).mean(0), self.pose(inside[0])
+            self.shove((P[:3, :3] @ v + P[:3, 3])[:2], rng)
+        raise RuntimeError("木板上找不到地方，手里的东西挪不开")
+
     def place_hand(self, T: np.ndarray) -> None:
         d = self.d
         d.qpos[self.h : self.h + 3], d.qpos[self.h + 3 : self.h + 7] = T[:3, 3], _quat(T[:3, :3])
