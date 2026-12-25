@@ -223,6 +223,22 @@ def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -
     return f"made_{kind}", parts
 
 
+def desk_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
+    """个头和真机木板上的东西差不多的：遥控器、小罐子、充电头、黑盒子、鸡蛋、盘子。
+
+    2026-12-24 晚上真机抓过 81 次：高 7~86 mm，一半不到 33 mm；短边多在 30~75 mm，长边 35~175 mm。
+    """
+    while True:
+        name, parts = made_up_object(rng, ("box", "box", "box", "cylinder", "cylinder", "cylinder", "prism", "ellipsoid", "bottle", "tool", "flat"))
+        size = np.ptp(np.concatenate([p.vertices for p in parts]), axis=0)
+        a, b, c = np.sort(size)
+        if 0.007 < a < 0.055 and 0.022 < b < 0.080 and 0.035 < c < 0.175:
+            if (k := int(np.argmin(size))) != 2:          # 先放平：最矮的一面朝上
+                for p in parts:
+                    p.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [k == 1, k == 0, 0]))
+            return name, parts
+
+
 def random_object(rng: np.random.Generator, exam: bool = False) -> tuple[str, list[trimesh.Trimesh] | None]:
     """随机一个夹爪夹得下的物体：网上下载的占一半，本机模型库和程序生成的形状各占四分之一。exam=True 时只出考试用的物体。
 
