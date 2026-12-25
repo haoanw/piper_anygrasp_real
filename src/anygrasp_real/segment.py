@@ -275,6 +275,32 @@ class Candidates:
     wood: np.ndarray           # 木板的颜色
 
 
+CABLE_M, CABLE_PX, CABLE_LONG_PX = 0.05, 21, 80       # 手臂的线缆垂下来，也在板面上方这么高，比这细，看得见的一段比这长
+
+
+def hanging_cable(view: CameraView, cfg: BenchConfig, height: np.ndarray, blocked: np.ndarray) -> np.ndarray:
+    """(H, W) 手臂自己的线缆挡住的像素。它悬在木板上方：又细又长，两边都比它矮一大截，两头都连着手臂或者伸到木板外面（竖着的笔有一头立在木板上）。绝不能当成要抓的东西。"""
+    H, W = height.shape
+    h = np.where(blocked, 0.0, np.nan_to_num(height)).astype(np.float32)
+    high = (h > CABLE_M).astype(np.uint8)
+    thin = cv2.morphologyEx(high & ~cv2.morphologyEx(high, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CABLE_PX, CABLE_PX))), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    out, wide = np.zeros((H, W), dtype=bool), lambda m, k: cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0          # noqa: E731
+    board = polygon_mask((H, W), roi_polygon(view, cfg, 0.0), roi_polygon(view, cfg, 0.12))
+    ends = wide(blocked, 9) | ~wide(polygon_mask((H, W), roi_polygon(view, cfg, 0.0)), 41)
+    ends[:3] = ends[-3:] = ends[:, :3] = ends[:, -3:] = True
+    n, label, box, _ = cv2.connectedComponentsWithStats(thin)
+    for i in range(1, n):
+        x, y, w, d, area = box[i]
+        if np.hypot(w, d) < CABLE_LONG_PX or area > np.hypot(w, d) * CABLE_PX * 1.6:
+            continue
+        m = label == i
+        ring = wide(m, 17) & ~wide(m, 7) & ~blocked & np.isfinite(height)
+        mine = cv2.blur(h * m, (25, 25)) / np.maximum(cv2.blur(m.astype(np.float32), (25, 25)), 1e-3)
+        if (m & board).sum() > 0.25 * area and cv2.connectedComponents(wide(m & ends, 3).astype(np.uint8))[0] > 2 and ring.sum() > 100 and (h[ring] < mine[ring] - 0.04).mean() > 0.75:
+            out |= m
+    return wide(out, 7) if out.any() else out
+
+
 def over_board(view: CameraView, cfg: BenchConfig, height: np.ndarray) -> np.ndarray:
     """(H, W) 每个像素看到的那一点，是不是真在木板上方。站在远边的高东西，照片里会伸出木板的轮廓，按照片算就漏掉了。"""
     vv, uu = np.mgrid[0 : height.shape[0], 0 : height.shape[1]]

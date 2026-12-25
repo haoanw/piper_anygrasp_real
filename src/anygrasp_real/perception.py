@@ -19,7 +19,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from .cameras import CameraView
-from .collision import CollisionChecker, cells_of, close_to
+from .collision import CollisionChecker, cells_of, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .segment import (
     BoardFit,
@@ -33,6 +33,7 @@ from .segment import (
     distance_to_outline,
     fit_board_plane,
     grow_to_full_height,
+    hanging_cable,
     hidden_continuation,
     in_board,
     polygon_mask,
@@ -644,6 +645,11 @@ def perceive_scene(
 
     # 3. 每台相机各自按实测板面校准高度，再融合
     height = _height_map(v_high, fit_h)
+    cable = hanging_cable(v_high, cfg, height, blocked)
+    if cable.any():                  # 手臂的线缆垂在木板上方：和手臂一样，不是东西，也不是障碍物
+        on = cable[uv_h[:, 1], uv_h[:, 0]]
+        arm_cloud = np.vstack([arm_cloud, pts_h[on][one_per_cell(pts_h[on], 0.02)]])
+        blocked, pts_h, uv_h = blocked | cable, pts_h[~on], uv_h[~on]
     pts_h = register_to_board(pts_h, fit_h, cfg)
     pts_l = np.zeros((0, 3), dtype=np.float64)
     if v_low is not None:

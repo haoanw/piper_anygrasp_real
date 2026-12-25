@@ -17,6 +17,7 @@ from anygrasp_real.changes import Before  # noqa: E402
 from anygrasp_real.collision import CollisionChecker  # noqa: E402
 from anygrasp_real.config import apply, load_bench_config  # noqa: E402
 from anygrasp_real.kinematics import PiperKinematics  # noqa: E402
+from anygrasp_real import segment as S  # noqa: E402
 from anygrasp_real.segment import BoardFit  # noqa: E402
 
 CFG = load_bench_config()
@@ -129,3 +130,33 @@ def test_share_hidden_counts_only_what_is_left():
     k = len(ys) // 2
     under, away = place((xs[k] - 10, ys[k] - 10, 20, 20)), place((*np.array(np.nonzero(~arm[:, 40:200].any(0)))[:, 0] + 42, CV, 16, 16)[:4]) if (~arm[:, 40:200].any(0)).any() else NOBODY
     assert seen(under) > 0.8 and (not away.any() or seen(away) < 0.1) and 0.0 < P.BoardSight(CFG, check, view).hidden(q, 0.05)[0] < 1.0
+
+
+def test_the_arms_own_cable_is_not_a_thing():
+    view, none = dataclasses.replace(photo(), T_left_cam=T), np.zeros((H, W), bool)
+    corners = P.roi_polygon(view, CFG, 0.0)
+    (x0, y0), x1 = corners.min(0).astype(int), int(corners.max(0)[0])
+    ys, xs = np.mgrid[0:H, 0:W]
+    bow = np.abs(ys - (CV + 30 - 0.002 * (xs - CU) ** 2)) < 5                                      # 从木板左边外面一直横到右边外面
+    cable = np.where(bow & (xs > x0 - 60) & (xs < x1 + 60), 0.15, 0.0)
+    assert P.hanging_cable(view, CFG, cable, none)[bow & (xs > x0) & (xs < x1)].mean() > 0.95
+    on_top = np.where(np.abs(xs - CU) < 45, np.maximum(cable, 0.12 * (np.abs(ys - CV - 30) < 40)), cable)
+    assert P.hanging_cable(view, CFG, on_top, none).sum() < bow.sum()                              # 压在高东西上的那一段不算，也不能把东西抹掉
+    pen = np.where((np.abs(xs - CU) < 5) & (ys > y0 - 60) & (ys < CV), np.interp(ys, [y0 - 60, CV], [0.20, 0.02]), 0.0)
+    assert not P.hanging_cable(view, CFG, pen, none).any()                                         # 竖着的笔，有一头立在木板上
+    bridge = np.where((np.abs(ys - CV) < 5) & (np.abs(xs - CU) < 60), 0.08, 0.0)
+    assert not P.hanging_cable(view, CFG, bridge, none).any()                                      # 架在两样东西上的笔，两头都在木板上方
+    assert not P.hanging_cable(view, CFG, np.zeros((H, W)), none).any()
+
+
+def test_a_shadow_has_no_edge():
+    lab = np.full((H, W, 3), 70.0, np.float32)
+    ys, xs = np.mgrid[0:H, 0:W]
+    blob = np.hypot(xs - CU, ys - CV)
+    soft, hump, mark = lab.copy(), 0.005 * np.exp(-((blob / 14.0) ** 2)), blob < 10
+    soft[..., 0] -= 15.0 * np.exp(-((blob / 25.0) ** 2))
+    assert not S.has_edge(mark, soft, hump, np.zeros((H, W), bool))
+    paper = lab.copy()
+    paper[mark, 0] += 12.0
+    assert S.has_edge(mark, paper, np.zeros((H, W)), np.zeros((H, W), bool))
+    assert S.has_edge(mark, lab, np.where(mark, 0.012, 0.0), np.zeros((H, W), bool))               # 和木板一个颜色，但是有厚度

@@ -47,7 +47,10 @@ def overlap(a: list[np.ndarray], b: list[np.ndarray]) -> np.ndarray:
 
 def features(path: Path) -> tuple | None:
     view, out, height, blocked, truth = load(path)
-    c = S.candidates(view, load_bench_config(), out, height, blocked)
+    cfg = load_bench_config()
+    if "board" in (z := np.load(path)):          # 真机照片：木板当时挪到了哪里
+        cfg.place_board(*z["board"][:3])
+    c = S.candidates(view, cfg, out, height, blocked)
     if not c.outlines:
         return None
     masks = np.stack([o.mask for o in c.outlines])
