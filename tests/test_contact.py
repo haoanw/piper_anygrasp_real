@@ -9,6 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party")]
 
+from anygrasp_real.config import load_bench_config  # noqa: E402
 from anygrasp_real.motion import timed  # noqa: E402
 from anygrasp_real.robot_left import HZ, LOADED, Moves, pace  # noqa: E402
 
@@ -79,3 +80,9 @@ def test_a_tiny_move_ends_soon(percent, far):
     speed, accel = pace(percent)
     motion = timed(np.array([np.zeros(6), [far, 0, 0, 0, 0, -far / 2]]), speed, accel)
     assert motion.seconds < 0.5 and np.allclose(motion.at(motion.seconds), [far, 0, 0, 0, 0, -far / 2], atol=1e-9)
+
+
+def test_the_wrist_is_never_asked_to_turn_further_than_it_can():
+    """2026-12-24 23:42 真机上误停过：要第 6 关节转到 176°，它转到 172° 就到头了，差的 4° 被当成碰到了东西。"""
+    rig = load_bench_config().left_arm
+    assert np.degrees(rig.plan_upper[5]) < 171 and np.degrees(rig.plan_lower[5]) > -171
