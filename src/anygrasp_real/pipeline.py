@@ -17,10 +17,10 @@ from typing import Any, ContextManager, Protocol
 import numpy as np
 
 from .brain import TRIES_PER_OBJECT, Glance, Next, Stage
-from .cameras import save_snapshot
+from .cameras import TOP_CAMERAS, save_snapshot
 from .collision import Cloud, CollisionChecker
 from .config import BenchConfig
-from .gripper_view import USUAL_M, GripperView
+from .gripper_view import USUAL_M, GripperView, toward_cameras
 from .kinematics import TIP_Z_M, PiperKinematics
 from .mind import Later
 from .motion import rounded, timed
@@ -536,7 +536,7 @@ class PickPipeline:
         shift: 认出来以后物体又被碰得挪了多少（left_base），一起补上。
         """
         q, w = arm.read()
-        shift = shift - self.lift_m * self.cfg.T_left_board[:3, 2]          # 指尖实际比算出来的高，就往下多伸这么多
+        usual = self._usual_off(q)
         path = [*plan.approach_path, *plan.lift_path]
         want = np.array([self.kin.fk_link6(p) for p in path])
         want[:, :3, 3] += shift
@@ -544,7 +544,7 @@ class PickPipeline:
         try:
             views = self._wait(self.snap(QUICK_FRAMES), arm)
             self._save(save_snapshot, views, run_dir / "aim", small=True)
-            seen = self.gripper_view.look(views, q, w)
+            seen = self.gripper_view.look(views, q, w, usual)
         except OperatorStopped:
             raise
         except Exception as exc:        # 相机没出图不耽误抓，手臂不能因此停在半路
@@ -552,7 +552,7 @@ class PickPipeline:
         if seen is None or not seen.clear:
             self.log("没看清夹爪，按标定的位置伸下去。")
         else:
-            off = float(np.linalg.norm(seen.shift))
+            off = float(np.linalg.norm(seen.extra))
             text = f"照片里夹爪比计算的偏 {off * 1000:.1f}mm、{abs(np.degrees(seen.yaw)):.1f}°"
             if seen.small:
                 want = seen.undo(want)
@@ -560,11 +560,18 @@ class PickPipeline:
             else:
                 self.log(f"⚠️ {text}，太多了，没有补。标定可能变了（相机被碰过，或者螺丝松了），请检查。")
                 seen = None
-        if (seen is None or not seen.clear) and not shift.any():
-            return plan.approach_path, plan.lift_path
+        if seen is None or not seen.clear:
+            want[:, :3, 3] -= usual
+            if not shift.any() and not usual.any():
+                return plan.approach_path, plan.lift_path
         moved = [self.kin.nudge(p, T) for p, T in zip(path, want)]
         n = len(plan.approach_path)
         return moved[:n], moved[n:]
+
+    def _usual_off(self, q: np.ndarray) -> np.ndarray:
+        """手平时就比算出来的偏多少（left_base）。量过的只有高低（lift_m），但照片里左右看不出偏，所以是沿着相机的视线偏的。"""
+        sight = toward_cameras([self.cfg.T_left_from_cam(n)[:3, 3] for n in TOP_CAMERAS], self._tip(q))
+        return sight * self.lift_m / float(sight @ self.cfg.T_left_board[:3, 2])
 
     def _tip_speed(self, path: np.ndarray, mps: float) -> np.ndarray:
         """沿 path 走时指尖不超过 mps，路径上每个点的关节限速。"""

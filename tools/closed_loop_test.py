@@ -221,6 +221,7 @@ class Bench:
             self.cfg = dataclasses.replace(self.cfg, left_arm=dataclasses.replace(self.cfg.left_arm, look_joint1_deg=None))
         self.seed, self.offset = int(os.environ.get("SEED", "0")), float(os.environ.get("READING_OFFSET_MM", "0")) / 1000.0
         self.calib = float(os.environ.get("CALIB_MM", "3")) / 3.0
+        self.bias = np.array([float(x) for x in os.environ.get("CALIB_BIAS_MM", "0,0,0").split(",")]) / 1000.0     # 每个场景都一样的偏差（木板坐标系，真手减算出来的）
 
     def scene(self, k: int, kind: str):
         """返回 (物体列表, 仿真世界, 手臂, 随机数发生器, 物理参数)。"""
@@ -236,7 +237,7 @@ class Bench:
         yaw, err = rng.normal(0, np.radians(1.5)) * self.calib, np.eye(4)
         err[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
         centre = np.append(np.mean([cfg.board["x_range_m"], cfg.board["y_range_m"]], axis=1), 0.0)
-        err[:3, 3] = centre - err[:3, :3] @ centre + rng.normal(0, [0.003, 0.003, 0.002]) * self.calib
+        err[:3, 3] = centre - err[:3, :3] @ centre + rng.normal(0, [0.003, 0.003, 0.002]) * self.calib + self.bias
         return items, world, K.SimArm(cfg, K.PiperKinematics(cfg.left_arm), world, err, self.offset), rng, phys
 
     def run(self, k: int, kind: str) -> dict:
@@ -256,6 +257,7 @@ class Bench:
         camera = Photographer(self, world, arm, rng, mind.brain.checker)
         pipe = PickPipeline(cfg, snap=camera.snap, mind=mind, read_pose=arm.read, open_arm=lambda speed: arm, new_run_dir=new_dir,
                             log=lambda m: lines.append(f"{arm.clock:6.1f} {m}"), save_photos=False)
+        pipe.lift_m = float(os.environ.get("LIFT_MM", "0")) / 1000.0
         phases: list[dict] = []
         note = pipe._note
         pipe._note = lambda *a: (note(*a), phases.append({k: round(t - b, 2) for (_, b), (k, t) in zip(pipe._marks[:-1], pipe._marks[1:])}))

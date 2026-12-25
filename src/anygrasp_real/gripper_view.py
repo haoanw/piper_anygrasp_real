@@ -1,7 +1,8 @@
 """伸下去之前看一眼：照片里的夹爪，和按关节角算出来的位置差多少。
 
 手臂和相机的标定总有几毫米误差，螺丝松了、相机被碰了还会变。夹爪停在物体上方时，把夹爪模型的轮廓对到两台相机照片里的边缘上
-（黑色夹爪、浅色木板，边缘很清楚），量出差多少，伸下去时补掉。两台相机装得近，沿视线方向量不准，那个方向基本不补。
+（黑色夹爪、浅色木板，边缘很清楚），量出差多少，伸下去时补掉。两台相机装得近，沿视线方向从照片里量不准（真机上一张和一张能差 8 mm），
+那个方向用轻点木板量出来的（touch.py），量过以后就不听照片的。
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from .kinematics import TIP_Z_M, PiperKinematics
 
 PRIOR = np.array([0.004, 0.004, 0.003, 0.025])     # 标定误差大概这么大：平移（米）和绕竖直轴的转角（弧度）。看不清的方向就按没有误差算
 FAT_PX = 1.0               # 照片里的轮廓会整体胀一点或缩一点（虚焦、阴影），大概这么多；每台相机当一个未知数一起估计
+ALONG_M = 0.0015           # 沿视线方向平时偏多少量过以后，每次最多再差这么多
 WORTH = 20.0               # 轮廓点彼此不独立，一台相机最多当这么多个独立的点
 MIN_POINTS = 25            # 至少对上这么多个轮廓点才算数
 MAX_MISS_PX = 1.3          # 对好以后轮廓和边缘还差这么多，说明没对准
@@ -39,6 +41,12 @@ class Seen:
     miss_px: float             # 贴好以后，轮廓和边缘还差多少
     points: int
     fit: float                 # 看得见的轮廓有多少贴在边缘上，1 是全部贴紧
+    usual: np.ndarray          # 平时就偏这么多（量过的）
+
+    @property
+    def extra(self) -> np.ndarray:
+        """比平时多偏了多少。"""
+        return self.shift - self.usual
 
     def undo(self, T: np.ndarray) -> np.ndarray:
         """想让手实际到达 T（N,4,4），应该让它去哪。"""
@@ -55,7 +63,14 @@ class Seen:
     @property
     def small(self) -> bool:
         """差得不太离谱，可以补。"""
-        return bool((np.abs(self.shift) <= MAX_SHIFT_M).all())
+        return bool((np.abs(self.extra) <= MAX_SHIFT_M).all())
+
+
+def toward_cameras(cameras: list[np.ndarray], at: np.ndarray) -> np.ndarray:
+    """从 at 往两台相机看过去的方向（取中间，单位向量）。cameras: 相机的位置，和 at 在同一个坐标系里。"""
+    d = np.array(cameras) - at
+    s = (d / np.linalg.norm(d, axis=1, keepdims=True)).sum(0)
+    return s / np.linalg.norm(s)
 
 
 def _turn(a: float) -> np.ndarray:
@@ -117,10 +132,10 @@ class GripperView:
         inside = (uv > 8).all(1) & (uv < np.array(gray.shape[::-1]) - 9).all(1)
         return t[k], np.isfinite(cost.max(1)) & (np.abs(t[k]) <= reach) & inside
 
-    def _settle(self, work: list, pivot: np.ndarray, x: np.ndarray, reaches: list[int]) -> tuple[np.ndarray, np.ndarray, float, int, float]:
-        """从 x（平移 3 个数 + 转角）开始，一轮轮把轮廓贴到边缘上。返回 (x, 信息矩阵, 对准误差, 对上几个点, 贴合程度)。"""
+    def _settle(self, work: list, pivot: np.ndarray, x: np.ndarray, reaches: list[int], usual: np.ndarray, sure: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, int, float]:
+        """从 x（平移 3 个数 + 转角）开始，一轮轮把轮廓贴到边缘上。usual: 平时是多少，sure: 对它有多肯定（信息矩阵）。返回 (x, 信息矩阵, 对准误差, 对上几个点, 贴合程度)。"""
         for reach in reaches:
-            A, b, miss, points, fit, total = np.diag(1.0 / PRIOR**2), -x / PRIOR**2, [0.0], 0, 0.0, 0
+            A, b, miss, points, fit, total = sure.copy(), sure @ (usual - x), [0.0], 0, 0.0, 0
             for view, gray, world, n in work:
                 arm = (world - pivot) @ _turn(x[3]).T
                 now = arm + pivot + x[:3]
@@ -144,10 +159,15 @@ class GripperView:
             x = x + np.linalg.solve(A, b)
         return x, A, max(miss), points, fit / max(total, 1)
 
-    def look(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float) -> Seen | None:
-        """views 的相机位姿要在 left_base 里。看不清时返回 None。"""
+    def look(self, views: dict[str, CameraView], q: np.ndarray, opening_m: float, usual_m: np.ndarray | None = None) -> Seen | None:
+        """views 的相机位姿要在 left_base 里。usual_m: 平时就偏多少（量过的话）。看不清时返回 None。"""
         T = self.kin.fk_link6(q)
         pivot = T[:3, 3] + TIP_Z_M * T[:3, 2]
+        usual, sure = np.zeros(4), np.diag(1.0 / PRIOR**2)
+        if usual_m is not None and np.any(usual_m):
+            usual[:3] = usual_m
+            sight = toward_cameras([v.T_left_cam[:3, 3] for v in views.values()], pivot)
+            sure[:3, :3] += np.outer(sight, sight) / ALONG_M**2
         grays = [cv2.GaussianBlur(cv2.cvtColor(v.rgb_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 1.0) for v in views.values()]
 
         def outlines(x: np.ndarray) -> list:
@@ -158,14 +178,14 @@ class GripperView:
             got = [(v, g, *self._outline(v, moved, opening_m)) for v, g in zip(views.values(), grays)]
             return [(v, g, (w - pivot - x[:3]) @ turn + pivot, n) for v, g, w, n in got if len(w) >= 12]
 
-        work = outlines(np.zeros(4))
+        work = outlines(usual)
         if not work:
             return None
         # 从几个不同的位置开始贴，免得贴到旁边的边缘上去
         y, along = T[:3, 1], np.cross(T[:3, 1], [0.0, 0.0, 1.0])
         starts = [np.zeros(4), *(np.r_[k * v, 0.0] for v in (y, along) for k in (0.006, -0.006)), np.array([0, 0, 0, 0.03]), np.array([0, 0, 0, -0.03])]
-        tries = [self._settle(work, pivot, s, STEPS) for s in starts]
-        best = max(tries, key=lambda r: r[4] - 0.02 * float(((r[0] / PRIOR) ** 2).sum()))[0]
+        tries = [self._settle(work, pivot, usual + s, STEPS, usual, sure) for s in starts]
+        best = max(tries, key=lambda r: r[4] - 0.02 * float((r[0] - usual) @ sure @ (r[0] - usual)))[0]
         work = outlines(best) or work
-        x, A, miss, points, fit = self._settle(work, pivot, best, STEPS[-3:])
-        return Seen(x[:3], float(x[3]), pivot, np.sqrt(np.diag(np.linalg.inv(A))), miss, points, fit)
+        x, A, miss, points, fit = self._settle(work, pivot, best, STEPS[-3:], usual, sure)
+        return Seen(x[:3], float(x[3]), pivot, np.sqrt(np.diag(np.linalg.inv(A))), miss, points, fit, usual[:3])
