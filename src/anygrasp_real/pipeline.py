@@ -26,7 +26,7 @@ from .mind import Later
 from .motion import rounded, timed
 from .perception import surroundings
 from .planner import PickToBasketPlanner, PlannedPickAndPlace
-from .robot_left import HZ, STOPPED, OperatorStopped, RobotError, pace
+from .robot_left import HZ, LOADED, STOPPED, OperatorStopped, RobotError, pace
 from .segment import SensingError, check_light
 
 AT_POSE_RAD = 0.08              # 离停靠位、拍照位这么近就算在那里
@@ -454,7 +454,7 @@ class PickPipeline:
         gone = lambda: not arm.still_holding() or arm.read()[1] < min(EMPTY_M, touched - 0.003)        # noqa: E731
         while True:
             begin = len(arm.trace)
-            arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮")
+            arm.move(path, self.speed, self.accel, during=watch, label="搬向竹篮", weight=LOADED)
             if not early:
                 break
             if gone():

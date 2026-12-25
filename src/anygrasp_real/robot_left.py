@@ -30,8 +30,9 @@ for _p in (str(ROBOSYN_DIR), str(THIRD_PARTY_DIR)):
 HZ = 50.0
 TOP_SPEED, TOP_ACCEL = 2.2, 5.0     # 速度调到 100% 时，每个关节最快 2.2 rad/s（126°/s，固件上限 180°/s）、5 rad/s²
 MAX_STEP_RAD = 0.055        # 相邻两个控制周期的目标最多差这么多（100% 速度时是 0.044）
-DELAY_S = 0.20              # 手臂总是落后指令 0.05~0.19 秒，越快越多。所以不看落后多少，看实测位置离开"最近这么久的指令走过的范围"多远：
-                            # 真机量过（2026-12-24，16 次，最快 2.2 rad/s），没碰到东西时离开不到 0.1°
+DELAY_S = (0.24,) * 3 + (0.32,) * 3       # 手臂总是落后指令，越快、夹的东西越重就落后越久。所以不看落后多少，看每个关节离开"最近这么久的指令走过的范围"多远：
+                            # 真机量过（2026-12-24，26 次，空手和夹着东西，最快 2.2 rad/s），没碰到东西时离开不到 0.5°。手腕三个关节带着东西反转时跟得最慢
+LOADED = (1.0, 1.0, 1.0, 1.3, 1.3, 1.5)  # 夹着东西时，手腕三个关节慢这么多倍：真机上夹着黑色零件，第 6 关节只有 3.3 rad/s² 的加速度，要求 5 就跟不上
 OFF_RAD = 0.07              # 走路时离开这么多（4°），就是被挡住了，马上停
 FINE_TOL_RAD = 0.003        # 停稳的判据：误差不到 0.2°
 QUIET_RAD, QUIET_S = 0.0005, 0.10            # 或者这么久几乎不动了
@@ -100,7 +101,7 @@ class Moves:
         return self._last_cmd.copy() if self._last_cmd is not None else self.read()[0]
 
     # ---- 手臂 ----
-    def glide(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, tol_rad: float = OFF_RAD) -> float:
+    def glide(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, tol_rad: float = OFF_RAD, weight: tuple[float, ...] | float = 1.0) -> float:
         """从现在的位置不停顿地走完 path（密集的关节路径点）。返回 0；被挡住、落后太多时停在原地，返回落后多少（rad）。
 
         during(走了几秒, 手指读数, 还剩几秒)：每个控制周期叫一次，用来在路上张合手指、提前拍照。它返回 True，就沿着路线刹停。
@@ -108,9 +109,10 @@ class Moves:
         path, here = np.asarray(path, dtype=np.float64), self.target()
         if float(np.abs(path[0] - here).max()) > 1e-4:
             path = np.vstack([here, path])
-        motion = timed(path, speed if np.ndim(speed) == 0 or len(speed) == len(path) else np.r_[speed[0], speed], accel)
+        motion = timed(path, speed if np.ndim(speed) == 0 or len(speed) == len(path) else np.r_[speed[0], speed], accel, weight=weight)
         t, rate, stop = 0.0, 1.0, False
-        asked = collections.deque([here] * (round(DELAY_S * HZ) + 1), maxlen=round(DELAY_S * HZ) + 1)        # 最近的指令
+        n = [round(s * HZ) + 1 for s in DELAY_S]
+        asked = collections.deque([here] * max(n), maxlen=max(n))        # 最近的指令
         while t < motion.seconds - 1e-6 and rate > 0.0:
             rate = max(0.0, rate - 1.0 / HZ / BRAKE_S) if stop else 1.0
             t = min(t + rate / HZ, motion.seconds)
@@ -119,16 +121,16 @@ class Moves:
             asked.append(q)
             lag, band = float(np.abs(q_meas - q).max()), np.array(asked)
             self.worst_lag = max(self.worst_lag, lag)
-            if float(np.maximum(band.min(0) - q_meas, q_meas - band.max(0)).max()) > tol_rad:
+            if max(max(band[-k:, j].min() - q_meas[j], q_meas[j] - band[-k:, j].max()) for j, k in enumerate(n)) > tol_rad:
                 self.hold_here()
                 return lag
             if during is not None and during(t, w, motion.seconds - t):
                 stop = True
         return 0.0
 
-    def move(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, label: str = "") -> None:
+    def move(self, path: np.ndarray, speed: float | np.ndarray, accel: float, *, during: Callable[[float, float, float], object] | None = None, label: str = "", weight: tuple[float, ...] | float = 1.0) -> None:
         """同 glide，被挡住就报错。"""
-        lag = self.glide(path, speed, accel, during=during)
+        lag = self.glide(path, speed, accel, during=during, weight=weight)
         if lag:
             raise RobotError(f"左臂可能碰到了东西。已经停住，看看它碰着什么，拿开以后点「左臂回原位」（{label or '移动'}的时候差了 {np.degrees(lag):.0f}°）")
 
