@@ -25,9 +25,12 @@ def stage(*ids: int, fate: str = "", back=(), missing=(), also=None, part_of=Non
     return Stage(1, objects, {"seconds": 0.0}, fate, list(back), 0.0, None, list(missing))
 
 
-def run(steps: list, stages: list[Stage], picks: list[int] | None = None):
-    """steps: 依次抓 (编号, 经过, 一起抓的另外几个)。stages: 依次认出来的木板。"""
-    steps, stages, said, numbers = list(steps), list(stages), [], {}
+def run(steps: list, stages: list[Stage], picks: list[int] | None = None, hides: float = 1.0, turns: list | None = None):
+    """steps: 依次抓 (编号, 经过, 一起抓的另外几个)；None 是没有能抓的了、但有试够了先跳过的。stages: 依次认出来的木板。
+
+    hides: 停在竹篮上方时手臂挡住木板的多少。turns: 记下每次认之前转没转开。
+    """
+    steps, stages, said, numbers, turns = list(steps), list(stages), [], {}, turns if turns is not None else []
 
     def ask(what, *a):
         if what == "missed":
@@ -35,17 +38,18 @@ def run(steps: list, stages: list[Stage], picks: list[int] | None = None):
         return upcoming() if what == "next" else None
 
     def upcoming() -> Next:
-        if not steps:
-            return Next(None, "", None, {}, {}, "", {})
-        return Next(steps[0][0], "", SimpleNamespace(), {}, {}, "", {}, list(steps[0][2]))
+        if not steps or steps[0] is None:
+            return Next(None, "", None, {}, {9: "试了 3 次没抓起来"} if steps and steps.pop(0) is None else {}, "", {})
+        return Next(steps[0][0], "", SimpleNamespace(hides=hides, drop=None, above_basket=None), {}, {}, "", {}, list(steps[0][2]))
 
     def pick(arm, nxt, *a) -> Got:
         got = steps.pop(0)[1]
         return Got(got.carried, got.note, got.touched_m, got.at_basket, got.sure, got.glance, upcoming() if got.glance is not None and got.glance.ok else None)
 
     pipe = PickPipeline(CFG, snap=None, mind=SimpleNamespace(ask=ask), read_pose=None, new_run_dir=lambda: None, log=said.append)
-    pipe._wait, pipe._pick, pipe.see = lambda x, arm=None: x, pick, lambda arm, **k: stages.pop(0)
-    pipe._to_look = pipe._note = lambda *a: None
+    pipe._wait, pipe._pick, pipe._note = lambda x, arm=None: x, pick, lambda *a: None
+    pipe.see = lambda arm, at_basket=False, **k: (turns.append("原地" if at_basket else "转开"), stages.pop(0))[1]
+    pipe._to_look = lambda *a: None
     pipe._unchanged = lambda *a: False
     pipe.publish = lambda **k: numbers.update(k)
     clock = iter(np.arange(1000.0))
@@ -90,3 +94,23 @@ def test_numbers_that_changed_are_followed():
     assert run([(1, SLIPPED, ()), (1, HELD, ())], [stage(1, 2, 3), whole, stage(missing=[2])], [1, 3])[:2] == (1, 1)
     split = stage(1, 4, fate="left", part_of={4: 1})                                  # 1 其实是两个，分出来的叫 4
     assert run([(1, SLIPPED, ()), (1, HELD, ())], [stage(1), split, stage(missing=[4])], [1])[:2] == (1, 1)
+
+
+def test_looks_again_right_there_and_turns_aside_only_at_the_end():
+    got, turns = Got(True, "", 0.04, True, glance=HIDDEN), []
+    placed, lost, said = run([(1, got, ()), (2, got, ()), (3, HELD, ())], [stage(1, 2, 3), stage(2, 3), stage(3), stage(), stage()], [1, 2, 3], hides=0.2, turns=turns)
+    assert (placed, lost, said[-1]) == (3, 0, "选的都抓完了") and turns == ["转开", "原地", "原地", "原地", "转开"]
+
+
+def test_arm_in_the_way_turns_aside():
+    turns = []
+    run([(1, Got(True, "", 0.04, True, glance=HIDDEN), ()), (2, HELD, ())], [stage(1, 2), stage(2), stage()], [1, 2], hides=0.6, turns=turns)
+    assert turns == ["转开"] * 3
+    turns.clear()                                                       # 抬起时就掉了，手还在木板上方
+    run([(1, Got(False, "抬起时滑掉了", 0.04), ()), (1, HELD, ())], [stage(1), stage(1, fate="left"), stage(), stage()], [1], hides=0.2, turns=turns)
+    assert turns == ["转开", "转开", "原地", "转开"]
+
+
+def test_skipped_ones_get_another_round_when_something_was_taken_away():
+    placed, lost, said = run([(1, HELD, ()), None, None, (2, HELD, ())], [stage(1, 2), stage(2), stage()], [1, 2])          # 搬的时候算过一次、认完又算一次，都说没有能抓的
+    assert (placed, lost, said[-1]) == (2, 0, "选的都抓完了") and any("再试一轮" in m for m in said)

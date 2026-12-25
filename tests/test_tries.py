@@ -136,3 +136,29 @@ def test_landed_on_top_of_another():
     assert now["id"] == one["id"] and bench.fate == "left" and not bench.missing
     (now,) = bench.look(thing_at(0.31, 0.20, size=0.3), tried=(one["id"], True))         # 大的拿走了，小的露出来，还是原来的编号
     assert now["id"] == two["id"] and bench.fate == "gone" and not bench.missing
+
+
+def strip(x: float, y: float) -> DetectedObject:
+    """木板边框、影子那样的一长条，只有 3 毫米高。"""
+    pts = RNG.uniform([-0.073, -0.0085, 0.0], [0.073, 0.0085, 0.003], (800, 3)) + [x, y, 0.0]
+    mask = np.zeros((480, 640), bool)
+    u, v = int(x * 1000), int(y * 1000)
+    mask[v - 9 : v + 9, u - 73 : u + 73] = True
+    return DetectedObject(0, "", 1.0, pts, mask, (u - 73, v - 9, u + 73, v + 9), np.eye(4))
+
+
+def test_a_flat_strip_is_not_the_thing_that_got_away():
+    """2026-12-24 22:48 真机上认错过：选的金属筒没夹住，把木板边框的一条影子当成了它，就不再重试了。"""
+    bench = Bench()
+    (one,) = bench.look(thing_at(0.20, 0.20))
+    bench.look(strip(0.22, 0.22), tried=(one["id"], False))
+    assert bench.fate == "gone" and one["id"] in bench.missing
+    now = {o["mm"][2] > 10: o["id"] for o in bench.look(strip(0.22, 0.22), thing_at(0.26, 0.24))}          # 再看一眼又认出来了：还是它
+    assert now[True] == one["id"]
+
+
+def test_rolled_against_another_and_seen_as_one():
+    bench = Bench()
+    one, two = bench.look(thing_at(0.20, 0.20, size=0.5), thing_at(0.26, 0.20))
+    (whole,) = bench.look(thing_at(0.24, 0.20, size=1.6), tried=(one["id"], False))
+    assert bench.fate == "left" and one["id"] in [whole["id"], *whole["also"]] and two["id"] in [whole["id"], *whole["also"]]
