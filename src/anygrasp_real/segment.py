@@ -362,15 +362,15 @@ def candidates(view: CameraView, cfg: BenchConfig, outlines: list[Outline], heig
     return Candidates([o for o in own if not is_board(o)], lab, board, wood)
 
 
-def has_edge(mask: np.ndarray, lab: np.ndarray, height: np.ndarray, blocked: np.ndarray) -> bool:
-    """轮廓有没有真正的边：至少有一段，里外的颜色或者高度明显不同。影子、深度模糊鼓起来的一块是慢慢过渡的，没有边。"""
+def has_edge(mask: np.ndarray, lab: np.ndarray, height: np.ndarray, blocked: np.ndarray, rise: float = EDGE_M) -> bool:
+    """轮廓有没有真正的边：至少有一段，里外的颜色明显不同，或者里面高出 rise。影子、深度模糊鼓起来的一块是慢慢过渡的，没有边。"""
     v, u = np.nonzero(mask)
     box = (slice(max(0, v.min() - 6), v.max() + 7), slice(max(0, u.min() - 6), u.max() + 7))
     m, x = mask[box], np.dstack([lab[box], np.nan_to_num(height[box]) * (EDGE_COLOR / EDGE_M)]).astype(np.float32)
     out = ~m & ~blocked[box]
     mean = lambda on: cv2.blur(x * on[..., None], (9, 9)) / np.maximum(cv2.blur(on.astype(np.float32), (9, 9)), 1e-3)[..., None]        # noqa: E731
     step = (mean(m) - mean(out))[m & ~(cv2.erode(np.pad(m, 1).astype(np.uint8), np.ones((3, 3), np.uint8))[1:-1, 1:-1] > 0) & (cv2.blur(out.astype(np.float32), (9, 9)) > 0.05)]
-    return not len(step) or max(np.percentile(np.linalg.norm(step[:, :3], axis=1), 80), np.percentile(step[:, 3], 80)) >= EDGE_COLOR
+    return not len(step) or max(np.percentile(np.linalg.norm(step[:, :3], axis=1), 80), np.percentile(step[:, 3], 80) * EDGE_M / rise) >= EDGE_COLOR
 
 
 def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:

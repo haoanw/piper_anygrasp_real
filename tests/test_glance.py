@@ -160,3 +160,13 @@ def test_a_shadow_has_no_edge():
     paper[mark, 0] += 12.0
     assert S.has_edge(mark, paper, np.zeros((H, W)), np.zeros((H, W), bool))
     assert S.has_edge(mark, lab, np.where(mark, 0.012, 0.0), np.zeros((H, W), bool))               # 和木板一个颜色，但是有厚度
+
+
+def test_old_depth_left_behind_is_not_a_thing():
+    """刚拿走的东西，相机里还留着它的深度：颜色是木板的，边上也不陡。SAM 没看见的东西，边上要高出自己高度的一大截才算。"""
+    lab, none = np.full((H, W, 3), 70.0, np.float32), np.zeros((H, W), bool)
+    ys, xs = np.mgrid[0:H, 0:W]
+    away = np.hypot(xs - CU, ys - CV)
+    left = 0.033 * np.exp(-((away / 16.0) ** 2))
+    assert not S.has_edge(away < 17, lab, left, none, rise=0.4 * 0.033)
+    assert S.has_edge(away < 17, lab, np.where(away < 17, 0.033, 0.0), none, rise=0.4 * 0.033)

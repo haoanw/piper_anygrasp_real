@@ -3,6 +3,7 @@
 数据是仿真照片：每张里有 SAM 的全部答案和每个物体的真实轮廓，见 load()。只用 CPU。
   python tools/train_outlines.py prep <npz 的目录> <输出 npz> [几个进程]     算好每个候选轮廓的特征和正确答案
   python tools/train_outlines.py fit <特征 npz ...>                          训练，存到 src/anygrasp_real/outline_net.npz
+  python tools/train_outlines.py join <输出> <网络> <网络> ...                几次训练的合成一个，一起投票
   python tools/train_outlines.py test <npz 的目录> [几个进程]                 挑一遍，和真实轮廓比
 """
 
@@ -150,6 +151,13 @@ def fit(paths: list[str], count: int = 4) -> None:
         print(f"{Path(name).stem} {len(keep)} 张：最好 %.3f %.2f；门槛/面积次方 → 对的比例、每张多几个：{line}" % right(sub, np.clip((sub["iou"] - 0.55) / 0.30, 0.0, 1.0)))
 
 
+def join(out: str, paths: list[str]) -> None:
+    """几次训练的合成一个：单独一次差几个多半是运气，一起投票更稳。"""
+    nets = [{k.split("/", 1)[1]: z[k] for k in z.files if k.startswith(f"{i}/")} for z in map(np.load, paths) for i in range(int(z["count"]))]
+    np.savez_compressed(out, count=len(nets), **{f"{i}/{k}": v for i, net in enumerate(nets) for k, v in net.items()})
+    print(f"{out}: {len(nets)} 个")
+
+
 def check(path: Path) -> tuple[list, int]:
     view, out, height, blocked, truth = load(path)
     got = S.split_objects(view, load_bench_config(), out, height, blocked)
@@ -173,5 +181,7 @@ if __name__ == "__main__":
         prepare(rest[0], rest[1], int(rest[2]) if len(rest) > 2 else 8)
     elif job == "fit":
         fit(rest)
+    elif job == "join":
+        join(rest[0], rest[1:])
     else:
         test(rest[0], int(rest[1]) if len(rest) > 1 else 8)

@@ -156,7 +156,7 @@ def outline_net() -> OutlineNet:
     return OutlineNet()
 
 
-LEAST = 0.30                # 比这还不像一个物体的不要
+LEAST = 0.25                # 比这还不像一个物体的不要
 CLASH = 0.25                # 两个轮廓重叠超过小的那个的这么多，只能留一个
 
 

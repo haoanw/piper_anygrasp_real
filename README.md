@@ -5,7 +5,7 @@
 ## 它是怎么抓的
 1. **拍照**：左臂在旁边的拍照位，俯视相机（`cam_high`、`cam_low`）拍彩色图和深度图。
 2. **找木板**：照着四个角的圆钉对准木板现在的位置（误差 2 毫米内），木板挪了一点、转了一点、掉了头都不用改设置。
-3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，一个小网络（`outline_net.py`）从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、垂在木板上方的手臂线缆不算东西。
+3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，一个小网络（`outline_net.py`）从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、从洞里看见的木板、木板边上的假深度、垂在木板上方的手臂线缆都不算东西。
 4. **想抓法**：在物体的立体形状上枚举几百到几千种抓法（方向、倾角、位置、深浅），去掉放不下手指、手臂够不着的。
 5. **挑抓法**：打分网络看两指之间和周围的形状，预测每种抓法的成功率。它是在物理仿真里试抓几万次训练出来的。
 6. **规划**：没被压着的先抓，从成功率最高的开始，找一条全程不碰东西的路：伸下去、抬起、绕过提手、放进篮子。
@@ -151,7 +151,6 @@
 | `src/anygrasp_real/board.py` | 木板现在在哪 |
 | `src/anygrasp_real/perception.py`、`segment.py`、`lens.py` | 找物体、修正深度、镜头畸变 |
 | `src/anygrasp_real/outline_net.py` + `.npz` | 从 SAM 的轮廓里挑出正好是一样东西的，纯 numpy，不占显卡 |
-| `src/anygrasp_real/touch.py` | 轻点木板，量指尖实际比算出来的高多少 |
 | `src/anygrasp_real/sampler.py`、`grasp.py` | 枚举抓法、排序；可以掺入 Contact-GraspNet 提的抓法 |
 | `src/anygrasp_real/grasp_net.py` + `.npz` | 打分网络，纯 numpy，不占显卡 |
 | `src/anygrasp_real/planner.py`、`collision.py`、`kinematics.py` | 走法、避障、逆运动学 |
@@ -186,7 +185,9 @@ for k in 0 1 2; do .venv/bin/python tools/train_quality.py fit $k & done; wait
 ```bash
 .venv/bin/python tools/train_outlines.py prep <仿真照片的目录> runs/seg_sim.npz
 .venv/bin/python tools/train_outlines.py prep <真机照片的目录> runs/seg_real.npz
-OUT=runs/new_net.npz .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*4"
+OUT=runs/net_1.npz .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*4"
+OUT=runs/net_2.npz GROWN=0.1 .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*10"
+.venv/bin/python tools/train_outlines.py join src/anygrasp_real/outline_net.npz runs/net_1.npz runs/net_2.npz
 ```
 
 仿真用的物体（谷歌扫描的 1030 件日用品，约 160 MB）这样下载：

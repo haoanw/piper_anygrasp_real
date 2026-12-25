@@ -23,6 +23,7 @@ from .collision import CollisionChecker, cells_of, close_to, one_per_cell
 from .config import BenchConfig, apply
 from .segment import (
     BoardFit,
+    EDGE_M,
     SeenSpace,
     SensingError,
     background_height,
@@ -34,6 +35,7 @@ from .segment import (
     fit_board_plane,
     grow_to_full_height,
     hanging_cable,
+    has_edge,
     hidden_continuation,
     in_board,
     polygon_mask,
@@ -472,6 +474,10 @@ def _find_objects(
         m = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)), np.ones((3, 3), np.uint8)) > 0
         m &= ~blocked
         if (m & ~near_arm).sum() < 40:
+            continue
+        # SAM 在这里什么都没看见。木板边上的假深度、刚拿走的东西在相机里留下的旧深度，颜色都和木板一样，边上也不陡
+        lab = cv2.cvtColor(v_high.rgb_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
+        if not has_edge(m, lab, raw, blocked, rise=max(EDGE_M, 0.4 * float(np.percentile(p[:, 2], 90)))):
             continue
         objects.append(_make_object(cfg, p, m))
 
