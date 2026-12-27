@@ -5,7 +5,7 @@
 ## 它是怎么抓的
 1. **拍照**：左臂在旁边的拍照位，俯视相机（`cam_high`、`cam_low`）拍彩色图和深度图。
 2. **找木板**：照着四个角的圆钉对准木板现在的位置（误差 2 毫米内），木板挪了一点、转了一点、掉了头都不用改设置。
-3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，一个小网络（`outline_net.py`）从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、从洞里看见的木板、木板边上的假深度、垂在木板上方的手臂线缆都不算东西。
+3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，两种小网络（`outline_net.py`）一起投票，从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、从洞里看见的木板、木板边上的假深度、垂在木板上方的手臂线缆都不算东西。
 4. **想抓法**：在物体的立体形状上枚举几百到几千种抓法（方向、倾角、位置、深浅），去掉放不下手指、手臂够不着的。
 5. **挑抓法**：打分网络看两指之间和周围的形状，预测每种抓法的成功率。它是在物理仿真里试抓几万次训练出来的。
 6. **规划**：没被压着的先抓，从成功率最高的开始，找一条全程不碰东西的路：伸下去、抬起、绕过提手、放进篮子。
@@ -78,11 +78,13 @@
 
 | 打分 | 次数 | 真的抓成 |
 |---|---|---|
-| 80 分以上 | 37 | 34（92%） |
-| 50~80 分 | 18 | 11（61%） |
-| 50 分以下 | 19 | 5（26%） |
+| 80 分以上 | 34 | 31（91%） |
+| 50~80 分 | 18 | 12（67%） |
+| 50 分以下 | 22 | 7（32%） |
 
-同样这些东西，现在的版本自己选的抓法平均 91 分。**补上高度以后真机还没有考过**，要重新统计。
+和 28ba6aa 的打分网络比，在这 74 次上没有更准，也没有更差（排对先后的本事 AUC 0.83 → 0.82，差别在误差里）。
+
+同样这些东西，现在的版本自己选的抓法平均 88 分。**补上高度以后真机还没有考过**，要重新统计。
 
 ## 成绩（物理仿真，物体都没参与过训练）
 整套流程（拍照、选抓法、规划、抓、放、核对、重试），2026-12-23 用全新的随机摆法考的：
@@ -115,6 +117,26 @@
 | 27 堆，个头照着真机抓过的来，带真手的偏差 | 装着的旧版 c366719 | 182 | 178（98%） | 2 | 2 | 10.3 秒 |
 | 27 堆，同上 | 新版 c4235c5 | 182 | 178（98%） | 4 | 0 | 9.2 秒 |
 
+堆成一堆，用真正的 SAM 认轮廓（仿真，2026-12-27，5~8 个一堆，同样的 81 堆新旧两版各考一遍；55 堆里一半是斜面、尖头、几块拼成的怪东西，26 堆是普通东西）：
+
+| 版本 | 物体数 | 进篮子 | 掉在旁边 | 留在木板上 | 每个试几次 | 平均每个物体 |
+|---|---|---|---|---|---|---|
+| 28ba6aa | 530 | 484（91%） | 24 | 22 | 1.47 | 12.7 秒 |
+| 现在（两个网络都重新训练过） | 530 | 497（94%） | 17 | 16 | 1.33 | 11.6 秒 |
+
+这些差别不算稳：多进篮子的 2.5 个百分点可能是碰巧（95% 的范围 −0.4 ~ +5.7），每个物体少试 0.10 次（−0.19 ~ −0.01）。另一份独立的考试（同一天，51 场 338 个普通东西，成堆、紧挨着、伸出画面，轮廓直接给对的）里看不到差别：进篮子 312 对 313，每个试 1.10 对 1.11 次，9.7 对 9.6 秒。实在的进步是下面的认轮廓。
+
+认轮廓，在没训练过的照片上（真机照片分三批，轮流拿一批当考题，用其余的训练）：
+
+| 考试 | 物体数 | 以前的做法 | 加上互相参考的网络 | SAM 自己的上限 |
+|---|---|---|---|---|
+| 真机照片 142 张 | 532 | 79% | 84% | 94% |
+| 仿真照片 327 张 | 1424 | 73% | 78% | 87% |
+
+真机抓过的 81 张照片逐张对照：60 张认得一样，21 张不同，大多变好。变差的是同一堆的 3 张（12-24 23:49，遥控器压着带支架的相机）：以前相机的黑色部分单独算一个，现在有一块算进了遥控器。
+
+真机照片里很多是同样的东西反复出现，实际没有 532 样。再加仿真照片，只有仿真的考分还在涨，真机的不涨了；要再往上，得有更多真机照片。
+
 “平均每个物体”把开头认物体、最后核对和没抓成重来的时间都算进去了。散开摆时约 18%、挤着摆时约 31% 的抓取会半路滑掉（大多在刚抬起来的时候），掉在木板上的会重新抓。
 
 真机空跑（2026-12-24，左臂真的动，抓的是假想的盒子，不夹东西），从一个物体到下一个物体的时间：
@@ -140,6 +162,7 @@
 
 - 原版 GraspNet 提的抓法约八成是这只手臂够不着的，微调主要改掉了这一点。只调了输出层（CPU）；整个网络一起调要用显卡，没有做。
 - 打分网络用 60、180、599 种物体训练，在没见过的物体上都是约 90%，**再加物体种类已经没有用**。剩下的失败主要是物体没拍全。
+- 2026-12-27 又加了 12 万次试抓，一半是斜面、尖头、拼起来的东西，还有靠着木板边的。斜面东西上，它说九成以上把握的，真抓住的从 87% 升到 95%，不会再对着一抬就滑的楔子反复试。只抓一次的成功率没有变化（同样 608 个物体各抓 5 遍，差 −0.5 ± 0.7 个百分点）：更大的网络、更久的训练、斜着手去贴斜面，都试过，没有用。
 - 伸手前看一眼夹爪，值得：标定误差加倍时，同样的摆法开和关对比，第一次就抓成的比例，普通物体 93% → 98%（97 个），薄片 79% → 90%（92 个）。误差只有平时的约 3 mm 时看不出差别。
 
 仿真里加了标定误差（约 3 mm、1.5°）、随机的摩擦、重量和夹持力，照片按真实相机的毛病做旧。**但仿真不等于真机**，上真机后要重新统计。
@@ -155,7 +178,7 @@
 | `src/anygrasp_real/motion.py` | 把路径点变成不停顿的运动 |
 | `src/anygrasp_real/board.py` | 木板现在在哪 |
 | `src/anygrasp_real/perception.py`、`segment.py`、`lens.py` | 找物体、修正深度、镜头畸变 |
-| `src/anygrasp_real/outline_net.py` + `.npz` | 从 SAM 的轮廓里挑出正好是一样东西的，纯 numpy，不占显卡 |
+| `src/anygrasp_real/outline_net.py` + `.npz`、`scene_net.npz` | 从 SAM 的轮廓里挑出正好是一样东西的。两种网络一起投票：一种每个轮廓各看各的（纯 numpy），一种让同一张照片里的轮廓互相参考（torch，跟 SAM 用同一块显卡，几十毫秒） |
 | `src/anygrasp_real/sampler.py`、`grasp.py` | 枚举抓法、排序；可以掺入 Contact-GraspNet 提的抓法 |
 | `src/anygrasp_real/grasp_net.py` + `.npz` | 打分网络，纯 numpy，不占显卡 |
 | `src/anygrasp_real/planner.py`、`collision.py`、`kinematics.py` | 走法、避障、逆运动学 |
@@ -167,7 +190,7 @@
 | 命令 | 用途 |
 |---|---|
 | `tools/closed_loop_test.py` | 整套流程的仿真考试；`heap` 是堆成一堆，各种考法写在文件开头 |
-| `tools/train_outlines.py` | 训练挑轮廓的网络 |
+| `tools/train_outlines.py`、`train_scene.py` | 训练挑轮廓的两种网络 |
 | `tools/compare_graspers.py` | 同一批物体上比较几种选抓法的办法 |
 | `tools/collect_grasps.py`、`train_quality.py` | 仿真试抓攒数据、训练打分网络 |
 | `tools/graspnet_data.py`、`finetune_graspnet.py` | 仿真试抓攒数据、微调 Contact-GraspNet |
@@ -177,7 +200,7 @@
 | `tools/rehearsal.py 1 --auto 50 --asleep` | 彩排：全用真的代码，只把相机和 CAN 换成仿真，按真实时间从断电趴着抓到木板清空；`--stop 100` 试急停 |
 | `.venv/bin/python -m pytest -q tests` | 起身、回原位、急停、重试、记账、碰撞的单元测试，几秒钟 |
 
-重新训练打分网络（只用 CPU）：
+重新训练打分网络。采集只用 CPU；训练 CPU、显卡都行（`DEVICE=cuda`，8 GB 够用）。`SHAPES=sloped` 时一半是斜面、尖头、几块拼成的东西，还会堆在木板边上；不同几次采集的数据分别 `prep`，训练时用 `EXTRA="目录 目录"` 接在一起：
 ```bash
 for k in $(seq 0 21); do nice -n 19 .venv/bin/python tools/collect_grasps.py $k/22 runs/grasps/new_$k.pkl 1200 2 & done; wait
 .venv/bin/python tools/train_quality.py prep runs/grasps/new_*.pkl
@@ -193,6 +216,15 @@ for k in 0 1 2; do .venv/bin/python tools/train_quality.py fit $k & done; wait
 OUT=runs/net_1.npz .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*4"
 OUT=runs/net_2.npz GROWN=0.1 .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*10"
 .venv/bin/python tools/train_outlines.py join src/anygrasp_real/outline_net.npz runs/net_1.npz runs/net_2.npz
+```
+
+第二种（轮廓互相参考的）要用显卡，8 GB 就够，每个网络 5 分钟左右。照片还是上面那些：
+```bash
+for s in sim real; do .venv/bin/python tools/train_scene.py prep <照片的目录> runs/scene_$s.npz; done
+DEVICE=cuda COLOR=1 SEED=1 .venv/bin/python tools/train_scene.py fit runs/scene_color.npz runs/scene_sim.npz "runs/scene_real.npz*4"
+DEVICE=cuda COLOR=0 SEED=2 .venv/bin/python tools/train_scene.py fit runs/scene_plain.npz runs/scene_sim.npz "runs/scene_real.npz*4"
+.venv/bin/python tools/train_scene.py join src/anygrasp_real/scene_net.npz runs/scene_color.npz runs/scene_plain.npz
+.venv/bin/python tools/train_scene.py exam src/anygrasp_real/scene_net.npz <没训练过的照片算好的 npz>
 ```
 
 仿真用的物体（谷歌扫描的 1030 件日用品，约 160 MB）这样下载：

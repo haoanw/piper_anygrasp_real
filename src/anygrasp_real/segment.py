@@ -14,7 +14,7 @@ import numpy as np
 
 from .cameras import CameraView
 from .config import BenchConfig
-from .outline_net import apart, choose, describe, outline_net
+from .outline_net import apart, choose, describe, whole
 
 
 class SensingError(RuntimeError):
@@ -379,9 +379,9 @@ def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], h
     if not c.outlines:
         return []
     masks = np.stack([o.mask for o in c.outlines])
-    p = outline_net()(describe(masks, *(np.array([getattr(o, f) for o in c.outlines], dtype=np.float32) for f in ("score", "stable", "votes")), height, c.lab, blocked, c.board, c.wood))
-    flat = masks[:, ::2, ::2].reshape(len(masks), -1).astype(np.float32)
-    return [masks[i] for i in choose(p, np.maximum(flat.sum(1), 1.0), flat @ flat.T) if has_edge(masks[i], c.lab, height, blocked)]
+    x = describe(masks, *(np.array([getattr(o, f) for o in c.outlines], dtype=np.float32) for f in ("score", "stable", "votes")), height, c.lab, blocked, c.board, c.wood)
+    p, area, inter = whole(masks, x, height, np.isfinite(height) & ~blocked, c.lab, "cuda" if "cuda" in _sam_loaded else "cpu")
+    return [masks[i] for i in choose(p, area, inter) if has_edge(masks[i], c.lab, height, blocked)]
 
 
 def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:
