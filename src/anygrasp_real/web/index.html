@@ -452,7 +452,7 @@ function situation() {
   if (tried && tried === free.length) return { title: `还剩 ${tried} 个没抓起来`, hint: `${tried > 1 ? "都" : ""}${free[0].note}。${up}`, act: go, word: "再试一次" };
   if (free.length) return { title: free.length > 1 ? "想抓哪个，点哪个" : "木板上有 1 个东西", hint: `${half || (free.length > 1 ? "按你点的顺序抓；不点就全部抓走。" : "")}${tried ? `有 ${tried} 个刚才没抓起来，会再试。` : ""}${dark ? `虚线的 ${dark} 个抓不了，点它看原因。` : ""}${up}`, act: go };
   if (cant.length) return { title: "剩下的抓不了", hint: `${cant[0].why || "没找到能走通的抓法"}。${cant.length > 1 ? "点别的看它的原因。" : ""}` };
-  return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}`, link: s.lift?.touched || up ? "" : "measure" };
+  return { title: "把东西放到木板上", hint: `手拿开以后会自动认出来。${up}` };
 }
 
 const ACTS = {
@@ -465,7 +465,6 @@ const ACTS = {
 };
 const measure = () => { measureUntil = Date.now() + 20000; sureUntil = 0; if (view) show(view); draw(); };
 const LINKS = {
-  measure: ["手的高度还没量过，点这里量一下", measure],
   never: ["不量了", () => { measureUntil = 0; draw(); }],
   clear: ["改成全部抓", () => { picks = []; sureUntil = 0; draw(); }],
 };
