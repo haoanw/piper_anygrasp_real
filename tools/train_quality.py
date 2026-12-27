@@ -51,7 +51,7 @@ def _inputs(path: str) -> list[tuple]:
             context[:, 10] = 1.0
             y = np.column_stack([r["result"][:, 0] * (r["result"][:, 2] >= THIN_MM), np.full(len(R), np.nan), np.full(len(R), np.nan)])
         q8 = lambda a: np.round(a * 127).astype(np.int8)          # noqa: E731
-        out.append((r["obj"], q8(so.patch(R, tip)), q8(so.overview(R, tip)), context, r["feat"], r["score"], y.astype(np.float32), {"heap": 2, "crowded": 1}.get(r.get("kind"), 0) if new else -1, r["batch"] * 10**6 + r["k"] if new else -1))
+        out.append((r["obj"], q8(so.patch(R, tip)), q8(so.overview(R, tip)), context, r["feat"], r["score"], y.astype(np.float32), {"heap": 2, "crowded": 1, "rim": 3}.get(r.get("kind"), 0) if new else -1, r["batch"] * 10**6 + r["k"] if new else -1))
     return out
 
 
@@ -240,7 +240,9 @@ def main() -> None:
             if (folder / f"cv_{k}.npy").exists():
                 p[fold == k], have[fold == k] = np.load(folder / f"cv_{k}.npy"), True
         p = 1.0 / (1.0 + np.exp(-p))
-        for kind, title in ((2, "倒成一堆"), (1, "紧挨着"), (0, "单个")):
+        for kind, title in ((2, "倒成一堆"), (1, "紧挨着"), (0, "单个"), (3, "靠着木板边")):
+            if not (have & (d["kind"] == kind)).any():
+                continue
             report(d, p, np.flatnonzero(have & (d["kind"] == kind)), title)
     elif job == "curves":
         m = fit_curves(d, np.flatnonzero(d["kind"] >= 0))

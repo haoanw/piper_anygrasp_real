@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import os
 import zlib
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import cv2
 import mujoco
 import numpy as np
 import trimesh
-from scipy.spatial import cKDTree
+from scipy.spatial import HalfspaceIntersection, cKDTree
 
 from anygrasp_real import MODELS_DIR
 from anygrasp_real import perception as P
@@ -27,7 +28,7 @@ from anygrasp_real.perception import BasketAnalysis, analyze_basket
 from anygrasp_real.robot_left import HZ, STOPPED, Moves, OperatorStopped
 from anygrasp_real.segment import Outline, candidates, fit_board_plane, in_board
 
-LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")          # 真实快照，只读
+LIVE = Path(os.environ.get("SIM_LIVE", "/home/phl/workspace/piper_anygrasp_real/runs"))          # 真实快照，只读；在别的机器上跑仿真时用环境变量指过去
 BASE_PHOTO = "web_20261223_025257/snapshot"
 NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018_microphone 019_coaster 020_hammer 021_cup 023_tissue-box 024_scanner 030_drill
 032_screwdriver 033_fork 035_apple 039_mug 041_shoe 043_book 045_sand-clock 046_alarm-clock 047_mouse 048_stapler 049_shampoo 050_bell 052_dumbbell 055_small-speaker 057_toycar
@@ -35,7 +36,7 @@ NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018
 081_playingcards 082_smallshovel 085_gong 086_woodenblock 092_notebook 093_brush-pen 094_rest 095_glue 099_fan 100_seal 101_milk-tea 105_sauce-can 107_soap 109_hydrating-oil
 111_callbell 112_tea-box 113_coffee-box 114_bottle 115_perfume 116_keyboard 117_whiteboard-eraser 118_tooth-paste 119_mini-chalkboard 120_plant""".split()
 
-OBJ_DIR = Path("/home/phl/workspace/RoboTwin/assets/objects")
+OBJ_DIR = Path(os.environ.get("SIM_OBJECTS", "/home/phl/workspace/RoboTwin/assets/objects"))
 GSO_DIR = Path(__file__).resolve().parents[1] / "assets_web/gso/models"      # 谷歌扫描的 1030 件日用品，下载方法见 README
 CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
 MIN_HELD_M = 0.0015         # 手指合到这么近还"夹着"的不算抓住：和真机判断夹空的门槛（robot_left.GRIP_LAG_M）一样
@@ -223,6 +224,75 @@ def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -
     return f"made_{kind}", parts
 
 
+SLOPED = ("wedge", "wedge", "wedge", "ingot", "ingot", "cut", "cut", "cut", "dome", "dome", "pyramid", "cone", "gem", "banana", "mushroom", "carton", "wire", "wire", "frustum", "prism", "stone")
+
+
+def sloped_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
+    """斜面、尖顶、圆顶、削掉一角、弯的东西：两根平行的手指夹上去最容易打滑。
+
+    原来的训练数据里这种形状不到百分之五，打分网络把它们估得太高（躺倒的三棱柱估 91~100 分，横着夹 14 次全滑脱）。"""
+    u = lambda a, b: float(np.exp(rng.uniform(np.log(a), np.log(b))))       # noqa: E731
+    hull = trimesh.convex.convex_hull
+    kind = str(rng.choice(SLOPED))
+    if kind in ("frustum", "prism", "stone"):
+        name, parts = made_up_object(rng, (kind,))
+        return name, parts
+    if kind == "wedge":             # 躺着的三棱柱：屋顶、楔子、巧克力盒
+        b, length = u(0.018, 0.085), u(0.015, 0.14)
+        h, a = (0.866 * b, 0.5) if rng.random() < 0.35 else (u(0.012, 0.065), float(rng.choice([0.0, 0.5, rng.random()])))
+        parts = [hull(np.array([[x, y, z] for y in (0.0, length) for x, z in ((0.0, 0.0), (b, 0.0), (a * b, h))]))]
+    elif kind == "ingot":           # 上小下大的块：肥皂、金锭、底座
+        w, length, h = u(0.022, 0.085), u(0.03, 0.14), u(0.012, 0.07)
+        sx, sy, ox, oy = *rng.uniform(0.25, 0.92, 2), *rng.uniform(-0.3, 0.3, 2)
+        low = np.array([[x * w / 2, y * length / 2, 0.0] for x in (-1, 1) for y in (-1, 1)])
+        top = np.array([[(x * sx + ox * (1 - sx)) * w / 2, (y * sy + oy * (1 - sy)) * length / 2, h] for x in (-1, 1) for y in (-1, 1)])
+        parts = [hull(np.vstack([low, top]))]
+    elif kind == "cut":             # 盒子随便削掉几刀
+        half = np.array([u(0.02, 0.085), u(0.025, 0.14), u(0.015, 0.09)]) / 2.0
+        faces = [np.append(s * np.eye(3)[i], -half[i]) for i in range(3) for s in (-1, 1)]
+        for _ in range(int(rng.integers(1, 5))):
+            n = rng.normal(size=3)
+            n /= np.linalg.norm(n)
+            faces.append(np.append(n, -float(np.abs(n) @ half) * rng.uniform(0.35, 0.85)))
+        parts = [hull(HalfspaceIntersection(np.array(faces), np.zeros(3)).intersections)]
+    elif kind == "dome":            # 半个球、半个蛋、鼠标：下面平、上面圆
+        v = trimesh.creation.icosphere(subdivisions=2).vertices
+        parts = [hull(np.maximum(v, [-1.0, -1.0, 0.0]) * [u(0.012, 0.042), u(0.014, 0.065), u(0.010, 0.050)])]
+    elif kind == "pyramid":
+        n, r = int(rng.integers(3, 8)), u(0.012, 0.045)
+        a = (np.arange(n) + rng.uniform(-0.2, 0.2, n)) * 2 * np.pi / n
+        parts = [hull(np.vstack([np.column_stack([r * np.cos(a), r * np.sin(a), np.zeros(n)]), [[*(rng.uniform(-0.4, 0.4, 2) * r), u(0.012, 0.09)]]]))]
+    elif kind == "cone":            # 胡萝卜、路锥
+        parts = [_tube(u(0.010, 0.040), u(0.0006, 0.006), u(0.03, 0.16), 0.0)]
+    elif kind == "gem":             # 有棱有角的石头，比 stone 圆一些、大一些
+        v = rng.normal(size=(int(rng.integers(10, 40)), 3))
+        parts = [hull(v / np.linalg.norm(v, axis=1, keepdims=True) * [u(0.010, 0.042), u(0.012, 0.065), u(0.010, 0.042)])]
+    elif kind == "mushroom":
+        r, h, v = u(0.005, 0.015), u(0.012, 0.050), trimesh.creation.icosphere(subdivisions=2).vertices
+        cap = u(0.014, 0.040)
+        parts = [_tube(r, r * rng.uniform(0.8, 1.1), h, 0.0), hull(np.maximum(v, [-1.0, -1.0, 0.0]) * [cap, cap, u(0.008, 0.032)] + [0.0, 0.0, h])]
+    elif kind == "carton":          # 盒子上面一个屋顶：牛奶盒、小房子
+        w, length, h = u(0.022, 0.075), u(0.025, 0.09), u(0.015, 0.10)
+        ridge = [[x * w / 2, y * length / 2, h] for x in (-1, 1) for y in (-1, 1)] + [[0.0, y * length / 2, h + w * rng.uniform(0.25, 0.8)] for y in (-1, 1)]
+        parts = [_block([w, length, h], (0.0, 0.0, h / 2)), hull(np.array(ridge))]
+    else:                           # 弯的：香蕉（粗、两头细），线、眼镜腿、扳手（细）
+        fat = kind == "banana"
+        n = int(rng.integers(5, 9))
+        r = u(0.007, 0.018) if fat else u(0.0016, 0.005)
+        turn = np.full(n, rng.uniform(0.10, 0.38)) if fat else rng.normal(0.0, 0.45, n)
+        step = u(0.012, 0.022) if fat else u(0.012, 0.026)
+        way = np.cumsum(turn)
+        mid = np.vstack([np.zeros(2), np.cumsum(step * np.column_stack([np.cos(way), np.sin(way)]), axis=0)])
+        rad = r * (1.0 - 0.55 * np.abs(np.linspace(-1, 1, n + 1)) ** 2.5) if fat else np.full(n + 1, r)
+        way, a = np.append(way[0], way), np.arange(10) * 2 * np.pi / 10
+        rings = [np.column_stack([m[0] - q * np.sin(w) * np.cos(a), m[1] + q * np.cos(w) * np.cos(a), q * np.sin(a)]) for m, q, w in zip(mid, rad, way)]
+        parts = [hull(np.vstack([x, y])) for x, y in zip(rings, rings[1:])]
+    c = trimesh.util.concatenate(parts).bounds.mean(axis=0)
+    for m in parts:
+        m.apply_translation(-c)
+    return f"made_{kind}", parts
+
+
 def desk_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
     """个头和真机木板上的东西差不多的：遥控器、小罐子、充电头、黑盒子、鸡蛋、盘子。
 
@@ -244,6 +314,8 @@ def random_object(rng: np.random.Generator, exam: bool = False) -> tuple[str, li
 
     大小随机变 ±20%（考试时 ±10%）。中间那条边超过 85mm 的，平放时哪个方向都夹不下，缩小到夹得下为止；
     训练时留一成不缩，让网络也见过夹不住的，以及只能夹边沿的大碗、大盘。"""
+    if os.environ.get("SHAPES") == "sloped" and rng.random() < 0.5:         # 专门补斜面：一半是斜的，另一半照旧
+        return sloped_object(rng)
     train, test = web_names()
     u = rng.random()
     if exam:
@@ -270,6 +342,20 @@ def random_object(rng: np.random.Generator, exam: bool = False) -> tuple[str, li
 def random_spot(rng: np.random.Generator) -> np.ndarray:
     """木板上随机一个位置（木板坐标系，物体中心）。"""
     return rng.uniform([0.20, -0.08], [0.39, 0.09])
+
+
+def rim_spot(cfg: BenchConfig, rng: np.random.Generator, v: np.ndarray) -> np.ndarray | None:
+    """把放稳的物体挪到木板边上，返回水平挪多少；放不住时返回 None。v: 物体的顶点（木板坐标系）。
+
+    离边最近的那一侧，从伸出木板 20 mm 到离边 35 mm。木板左边（y 大的一侧）有一条拍不到，放得多一些：真机上常有东西在那里只露出半截。"""
+    (x0, x1), (y0, y1) = cfg.board["x_range_m"], cfg.board["y_range_m"]
+    lo, hi = np.array([x0, y0]) - RIM_M, np.array([x1, y1]) + RIM_M
+    a, b, mid = v[:, :2].min(0), v[:, :2].max(0), (v[:, :2].min(0) + v[:, :2].max(0)) / 2.0
+    side = int(rng.choice(4, p=[0.2, 0.2, 0.15, 0.45]))          # x 小、x 大、y 小、y 大
+    k, high, gap = side // 2, side % 2 == 1, rng.uniform(-0.020, 0.035)
+    to = rng.uniform(lo + 0.02, hi - 0.02)
+    to[k] = hi[k] - gap - (b - mid)[k] if high else lo[k] + gap + (mid - a)[k]
+    return to - mid if (to > lo + 0.006).all() and (to < hi - 0.006).all() else None
 
 
 def random_error(rng: np.random.Generator) -> np.ndarray:

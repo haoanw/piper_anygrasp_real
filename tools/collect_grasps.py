@@ -28,11 +28,38 @@ from anygrasp_real.kinematics import TIP_Z_M, PiperKinematics  # noqa: E402
 from anygrasp_real.sampler import Evaluated, GraspSampler, grasp_net  # noqa: E402
 
 KINDS, SHARE = ("heap", "crowded", "single"), (0.55, 0.2, 0.25)
+if os.environ.get("SHAPES") == "sloped":        # 补弱项：一半是斜面形状，再加上靠着木板边、有一截伸出画面的
+    KINDS, SHARE = ("heap", "crowded", "single", "rim"), (0.40, 0.15, 0.20, 0.25)
 OBJECTS, PER_OBJECT = 4, 12          # 每个场面最多抓几个物体、每个物体试几种抓法
+
+
+def on_the_rim(cfg, rng: np.random.Generator, pick) -> list[tuple[str, list, np.ndarray]]:
+    """一到三件东西，各自放在木板边上，互不碰着。"""
+    out, taken, want = [], [], int(rng.integers(1, 4))
+    for _ in range(6 * want):
+        if len(out) >= want:
+            break
+        name, parts = pick(rng)
+        T = K.settle(parts, rng, np.zeros(2), bool(rng.random() < 0.5)) if parts else None
+        if T is None:
+            continue
+        v = np.concatenate([p.vertices for p in parts]) @ T[:3, :3].T + T[:3, 3]
+        by = K.rim_spot(cfg, rng, v)
+        if by is None:
+            continue
+        lo, hi = v[:, :2].min(0) + by - 0.004, v[:, :2].max(0) + by + 0.004
+        if any((lo < b).all() and (a < hi).all() for a, b in taken):
+            continue
+        T[:2, 3] += by
+        taken.append((lo, hi))
+        out.append((name, parts, T))
+    return out
 
 
 def scene(cfg, rng: np.random.Generator, kind: str) -> list[tuple[str, list, np.ndarray]]:
     pick = lambda r: K.random_object(r, exam=os.environ.get("EXAM") == "1")          # noqa: E731
+    if kind == "rim":
+        return on_the_rim(cfg, rng, pick)
     if kind != "single":
         return (C.heap if kind == "heap" else C.crowd)(cfg, rng, int(rng.integers(3, 9)), pick=pick)
     name, parts = pick(rng)
@@ -84,6 +111,8 @@ def main() -> None:
         if trial is None:
             continue
         poses = trial.poses()
+        if not all(K.on_board(cfg, T[:2, 3]) and T[2, 3] > 0.0 for T in poses):          # 放在边上的，没放稳掉下去了
+            continue
         views, truth = K.render_views(cfg, bg, [(p, T) for (_, p, _), T in zip(items, poses)], base, rng)
         masks = misread(K.jitter_masks(truth, rng), rng)
         K.use_outlines(masks)
