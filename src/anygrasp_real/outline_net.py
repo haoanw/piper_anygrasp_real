@@ -1,7 +1,12 @@
 """从 SAM 的候选轮廓里挑出一个个物体：给每个轮廓打分（它是不是正好一个完整的物体），再挑出互不重叠、总分最高的一组。
 
 SAM 几乎总能给出对的轮廓，但同时也给出零件和挨在一起的一堆，难的是挑。打分网络用仿真照片训练（tools/train_outlines.py）：
-东西紧挨着、倒成一堆、互相压着，正确答案是知道的。权重在 outline_net.npz，只用 numpy，几毫秒算完。
+东西紧挨着、倒成一堆、互相压着，正确答案是知道的。
+
+两种网络一起投票：
+- OutlineNet：每个轮廓 48 个数字，各看各的。权重在 outline_net.npz，只用 numpy。
+- SceneNet：每个轮廓再加一张 48x48 的小图（形状、高度、颜色差），而且同一张照片里的候选互相参考（谁包含谁、重叠多少）。
+  权重在 scene_net.npz，用 torch 算；没有这个文件就只用前一种。用 tools/train_scene.py 训练。
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import cv2
 import numpy as np
 
 WEIGHTS = Path(__file__).with_name("outline_net.npz")
+SCENE_WEIGHTS = Path(__file__).with_name("scene_net.npz")
 POINT_PX = 121 / 4                  # 一个提示点管多大一块（隔一个像素取一个以后）
 
 
@@ -151,9 +157,153 @@ class OutlineNet:
         return 1.0 / (1.0 + np.exp(-total / len(self.nets)))
 
 
+    def logit(self, x: np.ndarray) -> np.ndarray:
+        p = np.clip(self(x), 1e-6, 1.0 - 1e-6)
+        return np.log(p / (1.0 - p))
+
+
 @functools.cache
 def outline_net() -> OutlineNet:
     return OutlineNet()
+
+
+PICTURE = 48                # 小图的边长
+
+
+def pictures(masks: np.ndarray, height: np.ndarray, known: np.ndarray, lab: np.ndarray) -> np.ndarray:
+    """每个候选轮廓周围的小图 (N, 7, 48, 48) int8：轮廓、高度、量没量到、和轮廓里平均颜色差多少（3 层）、颜色的边缘。"""
+    N = PICTURE
+    hh, kn = np.where(known, np.clip(np.nan_to_num(height), -0.02, 0.12), 0.0).astype(np.float32), known.astype(np.float32)
+    lab = lab.astype(np.float32)
+    calm = cv2.GaussianBlur(lab, (0, 0), 0.8)
+    edge = np.sqrt(sum(cv2.Sobel(calm[..., c], cv2.CV_32F, *d) ** 2 for c in range(3) for d in ((1, 0), (0, 1)))) / 4.0
+    pic = np.zeros((len(masks), 7, N, N), np.int8)
+    for i, m in enumerate(masks):
+        v, u = np.nonzero(m)
+        cy, cx = (v.min() + v.max()) / 2, (u.min() + u.max()) / 2
+        side = max(36.0, 1.4 * (max(np.ptp(v), np.ptp(u)) + 1))
+        g = (np.arange(N) + 0.5) / N * side - side / 2
+        k = max(1, int(side / N)) | 1
+        r = int(side / 2) + k + 2
+        y0, x0 = max(0, int(cy) - r), max(0, int(cx) - r)
+        cut = (slice(y0, int(cy) + r + 2), slice(x0, int(cx) + r + 2))
+        mx, my = np.meshgrid((cx + g).astype(np.float32) - x0, (cy + g).astype(np.float32) - y0)
+        small = lambda a: cv2.remap(cv2.blur(a[cut], (k, k)) if k > 1 else a[cut], mx, my, cv2.INTER_LINEAR, borderValue=0)          # noqa: E731, B023
+        shape, seen, mean = small(m.astype(np.float32)), small(kn), lab[m].mean(0)
+        color = [small(lab[..., c] - mean[c]) / 50.0 for c in range(3)]
+        pic[i] = np.clip(np.stack([shape, small(hh) / np.maximum(seen, 0.05) / 0.12, seen, *color, small(edge) / 40.0]), -1, 1) * 127
+    return pic
+
+
+def pairs(area: np.ndarray, inter: np.ndarray) -> np.ndarray:
+    """候选两两之间的关系 (N, N, 5)：我有多少在它里面、它有多少在我里面、重合度、它比我大多少、是不是自己。"""
+    a = np.maximum(area.astype(np.float32), 1.0)
+    return np.stack([inter / a[:, None], inter / a[None], inter / (a[:, None] + a[None] - inter), np.clip(np.log(a[None] / a[:, None]) / 3.0, -1.5, 1.5), np.eye(len(a))], -1).astype(np.float32)
+
+
+def scene_model(ch: int, d: int, rel: int, drop: float = 0.3):
+    """SceneNet 里的一个网络（torch）。小图过几层卷积，和 48 个数字拼起来，再过 rel 层"互相参考"，每个候选出一个分。"""
+    import torch
+    from torch import nn
+
+    class Block(nn.Module):
+        """注意力：往哪看、看多少由两个轮廓怎么套着来定。"""
+
+        def __init__(self, heads: int = 4) -> None:
+            super().__init__()
+            self.h = heads
+            self.n1, self.n2, self.qkv, self.o = nn.LayerNorm(d), nn.LayerNorm(d), nn.Linear(d, 3 * d), nn.Linear(d, d)
+            self.bias = nn.Sequential(nn.Linear(5, 24), nn.ReLU(), nn.Linear(24, 2 * heads))
+            self.ff = nn.Sequential(nn.Linear(d, 2 * d), nn.ReLU(), nn.Dropout(0.1), nn.Linear(2 * d, d))
+            self.drop = nn.Dropout(0.1)
+
+        def forward(self, t, pair, pad):
+            B, M, _ = t.shape
+            q, k, v = self.qkv(self.n1(t)).reshape(B, M, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+            add, gate = self.bias(pair).permute(0, 3, 1, 2).chunk(2, 1)
+            a = ((q @ k.transpose(-1, -2)) / (d // self.h) ** 0.5 + add).masked_fill(pad[:, None, None], -1e4).softmax(-1) * torch.sigmoid(gate)
+            t = t + self.drop(self.o((a @ v).transpose(1, 2).reshape(B, M, d)))
+            return t + self.drop(self.ff(self.n2(t)))
+
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            conv = lambda i, o: nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU())          # noqa: E731
+            self.cnn = nn.Sequential(conv(7, ch), nn.MaxPool2d(2), conv(ch, 2 * ch), nn.MaxPool2d(2), conv(2 * ch, 2 * ch), conv(2 * ch, 2 * ch), nn.MaxPool2d(2), conv(2 * ch, 3 * ch), nn.MaxPool2d(2))
+            self.join = nn.Sequential(nn.Dropout(drop), nn.Linear(27 * ch + 48, d), nn.ReLU(), nn.Dropout(drop))
+            self.first = nn.Linear(d, 1)
+            self.rel = nn.ModuleList([Block() for _ in range(rel)])
+            self.last = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
+
+        def forward(self, pic, x, pair, pad, at):
+            """pic (K, 7, 48, 48) 在 ±1；x (K, 48)；pair (B, M, M, 5)；pad (B, M)；at：K 个候选各在第几张照片的第几个。返回 (自己看自己的分, 互相参考以后的分)。"""
+            t = self.join(torch.cat([self.cnn(pic).flatten(1), x], 1))
+            alone = self.first(t)[:, 0]
+            g = t.new_zeros(*pad.shape, t.shape[1])
+            g[at] = t
+            for b in self.rel:
+                g = b(g, pair, pad)
+            return alone, alone + self.last(g[at])[:, 0]
+
+    return Model()
+
+
+class SceneNet:
+    """同一张照片里的候选一起打分。"""
+
+    def __init__(self, path: Path = SCENE_WEIGHTS) -> None:
+        import torch
+
+        z = np.load(path)
+        self.nets, self.on = [], "cpu"
+        for i in range(int(z["count"])):
+            ch, d, rel, color = (int(v) for v in z[f"{i}/size"])
+            net = scene_model(ch, d, rel)
+            net.load_state_dict({k.split("/", 2)[2]: torch.from_numpy(z[k]) for k in z.files if k.startswith(f"{i}/w/")})
+            self.nets.append((net.eval(), torch.from_numpy(z[f"{i}/mid"]), torch.from_numpy(z[f"{i}/scale"]), bool(color)))
+
+    def logit(self, pic: np.ndarray, x: np.ndarray, area: np.ndarray, inter: np.ndarray, device: str = "cpu") -> np.ndarray:
+        """每个候选的分数 (N,)。device: 在哪算；显卡没地方了就改用处理器。"""
+        import torch
+
+        try:
+            return self._logit(pic, x, area, inter, device)
+        except torch.cuda.OutOfMemoryError:
+            return self._logit(pic, x, area, inter, "cpu")
+
+    def _logit(self, pic: np.ndarray, x: np.ndarray, area: np.ndarray, inter: np.ndarray, device: str) -> np.ndarray:
+        import torch
+
+        if device != self.on:
+            self.nets, self.on = [(n.to(device), m.to(device), s.to(device), c) for n, m, s, c in self.nets], device
+        with torch.inference_mode():
+            p, f = torch.from_numpy(pic).to(device).float() / 127, torch.from_numpy(x.astype(np.float32)).to(device)
+            pair, pad = torch.from_numpy(pairs(area, inter)).to(device)[None], torch.zeros(1, len(x), dtype=torch.bool, device=device)
+            at = (torch.zeros(len(x), dtype=torch.long, device=device), torch.arange(len(x), device=device))
+            gray = torch.cat([p[:, :3], torch.zeros_like(p[:, 3:])], 1)
+            total = 0.0
+            for net, mid, scale, color in self.nets:
+                g, h = p if color else gray, ((f - mid) / scale).clamp(-4, 4)
+                total = total + sum(net(q, h, pair, pad, at)[1] for q in (g, g.flip(3))) / 2.0
+            return (total / len(self.nets)).float().cpu().numpy().astype(np.float64)
+
+
+@functools.cache
+def scene_net() -> SceneNet | None:
+    return SceneNet() if SCENE_WEIGHTS.exists() else None
+
+
+SCENE_SHARE = 2.0 / 3.0     # 两种网络一起投票时，SceneNet 占多少
+
+
+def whole(masks: np.ndarray, x: np.ndarray, height: np.ndarray, known: np.ndarray, lab: np.ndarray, device: str = "cpu") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """每个候选正好是一个完整物体的概率。返回 (概率, 面积, 两两重叠的面积)，后两个按隔一个像素取一个算。"""
+    flat = masks[:, ::2, ::2].reshape(len(masks), -1).astype(np.float32)
+    area, inter = np.maximum(flat.sum(1), 1.0), flat @ flat.T
+    z, scene = outline_net().logit(x), scene_net()
+    if scene is not None:
+        z = (1.0 - SCENE_SHARE) * z + SCENE_SHARE * scene.logit(pictures(masks, height, known, lab), x, area, inter, device)
+    return 1.0 / (1.0 + np.exp(-z)), area, inter
 
 
 LEAST = 0.25                # 比这还不像一个物体的不要

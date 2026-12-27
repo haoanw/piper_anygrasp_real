@@ -224,7 +224,32 @@ def made_up_object(rng: np.random.Generator, kinds: tuple[str, ...] = MADE_UP) -
     return f"made_{kind}", parts
 
 
-SLOPED = ("wedge", "wedge", "wedge", "ingot", "ingot", "cut", "cut", "cut", "dome", "dome", "pyramid", "cone", "gem", "banana", "mushroom", "carton", "wire", "wire", "frustum", "prism", "stone")
+SLOPED = ("combo", "combo", "combo", "wedge", "wedge", "wedge", "ingot", "ingot", "cut", "cut", "cut", "dome", "dome", "pyramid", "cone", "gem", "banana", "mushroom", "carton", "wire", "wire", "frustum", "prism", "stone")
+
+
+def combo_object(rng: np.random.Generator) -> list[trimesh.Trimesh]:
+    """两三截拼成的一件东西：刷子、锤子、勺子、带叶子的胡萝卜、棒棒糖。每一截粗细、形状都不一样。"""
+    u = lambda a, b: float(np.exp(rng.uniform(np.log(a), np.log(b))))       # noqa: E731
+    while True:
+        parts, end = [], 0.0
+        for i in range(int(rng.choice([2, 2, 3]))):
+            w, h, length, shape = u(0.007, 0.06), u(0.006, 0.045), u(0.012, 0.10), str(rng.choice(["box", "box", "tube", "ball", "cone"]))
+            if shape == "box":
+                m = _block([w, length, h])
+            elif shape == "ball":
+                m = trimesh.creation.icosphere(subdivisions=2)
+                m.apply_scale([w / 2, length / 2, h / 2])
+            else:
+                m = _tube(w / 2, w / 2 * (rng.uniform(0.15, 0.7) if shape == "cone" else 1.0), length, -length / 2)
+                m.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2 * rng.choice([-1, 1]), [1, 0, 0]))
+            m.apply_translation([rng.uniform(-0.004, 0.004), end + length / 2 - (0.003 if i else 0.0), rng.uniform(-0.004, 0.004)])
+            parts.append(m)
+            end = float(m.bounds[1][1])
+        if 0.035 < end < 0.19:
+            c = trimesh.util.concatenate(parts).bounds.mean(axis=0)
+            for m in parts:
+                m.apply_translation(-c)
+            return parts
 
 
 def sloped_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]:
@@ -237,6 +262,8 @@ def sloped_object(rng: np.random.Generator) -> tuple[str, list[trimesh.Trimesh]]
     if kind in ("frustum", "prism", "stone"):
         name, parts = made_up_object(rng, (kind,))
         return name, parts
+    if kind == "combo":
+        return f"made_{kind}", combo_object(rng)
     if kind == "wedge":             # 躺着的三棱柱：屋顶、楔子、巧克力盒
         b, length = u(0.018, 0.085), u(0.015, 0.14)
         h, a = (0.866 * b, 0.5) if rng.random() < 0.35 else (u(0.012, 0.065), float(rng.choice([0.0, 0.5, rng.random()])))
@@ -595,10 +622,11 @@ def _steep_edges(depth: np.ndarray, obj: np.ndarray, down: float, rng: np.random
     return fat, cv2.GaussianBlur(near, (0, 0), 1.5)
 
 
-def _paint(parts: list[trimesh.Trimesh], s: np.ndarray, look: int) -> np.ndarray:
+def _paint(parts: list[trimesh.Trimesh], s: np.ndarray, look: int, part: np.ndarray | None = None) -> np.ndarray:
     """表面每个点的颜色 (N, 3)（BGR）。同一个物体每张照片都一样；look 换一个，花色就换一种。
 
     三分之一是纯色，其余带色带、色块、标签或者印的字：真的东西大多是花的，认轮廓时不能一见颜色变了就当成两样东西。
+    part: 每个点属于第几个部件。两到五个部件的东西，多半一个部件一种颜色：刷子的柄和毛、蘑菇的帽和杆。
     """
     r = np.random.default_rng([look, sum(len(p.faces) for p in parts), int(1e6 * np.abs(parts[0].bounds).sum())])
     # 有的场景里大多是同一类颜色：纸箱和木头、金属和白色、黑色
@@ -612,6 +640,9 @@ def _paint(parts: list[trimesh.Trimesh], s: np.ndarray, look: int) -> np.ndarray
     t, base = (s - lo) / size, tone()
     out = np.tile(base, (len(s), 1))
     kind = r.random()
+    if part is not None and 2 <= len(parts) <= 5 and r.random() < 0.7:
+        out = np.stack([tone() for _ in parts])[part]
+        kind = 0.0 if kind < 0.7 else kind              # 有的上面再贴张标签
     if kind < 0.35:
         pass
     elif kind < 0.55:                                   # 沿一个方向一截一截的颜色
@@ -644,7 +675,8 @@ def _skin(parts: list[trimesh.Trimesh], seed: int | None, look: int = 0) -> tupl
     mesh = trimesh.util.concatenate(parts)
     s, fi = trimesh.sample.sample_surface(mesh, 200000, seed=len(mesh.faces) if seed is None else seed)
     s = np.asarray(s)
-    got = (parts, look, s, np.asarray(mesh.face_normals[fi]), _paint(parts, s, look))
+    part = np.repeat(np.arange(len(parts)), [len(p.faces) for p in parts])[fi]
+    got = (parts, look, s, np.asarray(mesh.face_normals[fi]), _paint(parts, s, look, part))
     if seed is None:
         if len(_skins) > 30:
             _skins.clear()

@@ -5,7 +5,7 @@
 ## 它是怎么抓的
 1. **拍照**：左臂在旁边的拍照位，俯视相机（`cam_high`、`cam_low`）拍彩色图和深度图。
 2. **找木板**：照着四个角的圆钉对准木板现在的位置（误差 2 毫米内），木板挪了一点、转了一点、掉了头都不用改设置。
-3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，一个小网络（`outline_net.py`）从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、从洞里看见的木板、木板边上的假深度、垂在木板上方的手臂线缆都不算东西。
+3. **找物体**：SAM 把每个地方都画上几十个大大小小的轮廓，两种小网络（`outline_net.py`）一起投票，从里面挑出正好是一样东西的那些，所以堆在一起、互相压着也分得开。再配合深度算出形状，深度图边缘不准，按真实照片量出来的规律修正。没有边界的影子、从洞里看见的木板、木板边上的假深度、垂在木板上方的手臂线缆都不算东西。
 4. **想抓法**：在物体的立体形状上枚举几百到几千种抓法（方向、倾角、位置、深浅），去掉放不下手指、手臂够不着的。
 5. **挑抓法**：打分网络看两指之间和周围的形状，预测每种抓法的成功率。它是在物理仿真里试抓几万次训练出来的。
 6. **规划**：没被压着的先抓，从成功率最高的开始，找一条全程不碰东西的路：伸下去、抬起、绕过提手、放进篮子。
@@ -155,7 +155,7 @@
 | `src/anygrasp_real/motion.py` | 把路径点变成不停顿的运动 |
 | `src/anygrasp_real/board.py` | 木板现在在哪 |
 | `src/anygrasp_real/perception.py`、`segment.py`、`lens.py` | 找物体、修正深度、镜头畸变 |
-| `src/anygrasp_real/outline_net.py` + `.npz` | 从 SAM 的轮廓里挑出正好是一样东西的，纯 numpy，不占显卡 |
+| `src/anygrasp_real/outline_net.py` + `.npz`、`scene_net.npz` | 从 SAM 的轮廓里挑出正好是一样东西的。两种网络一起投票：一种每个轮廓各看各的（纯 numpy），一种让同一张照片里的轮廓互相参考（torch，跟 SAM 用同一块显卡，几十毫秒） |
 | `src/anygrasp_real/sampler.py`、`grasp.py` | 枚举抓法、排序；可以掺入 Contact-GraspNet 提的抓法 |
 | `src/anygrasp_real/grasp_net.py` + `.npz` | 打分网络，纯 numpy，不占显卡 |
 | `src/anygrasp_real/planner.py`、`collision.py`、`kinematics.py` | 走法、避障、逆运动学 |
@@ -167,7 +167,7 @@
 | 命令 | 用途 |
 |---|---|
 | `tools/closed_loop_test.py` | 整套流程的仿真考试；`heap` 是堆成一堆，各种考法写在文件开头 |
-| `tools/train_outlines.py` | 训练挑轮廓的网络 |
+| `tools/train_outlines.py`、`train_scene.py` | 训练挑轮廓的两种网络 |
 | `tools/compare_graspers.py` | 同一批物体上比较几种选抓法的办法 |
 | `tools/collect_grasps.py`、`train_quality.py` | 仿真试抓攒数据、训练打分网络 |
 | `tools/graspnet_data.py`、`finetune_graspnet.py` | 仿真试抓攒数据、微调 Contact-GraspNet |
@@ -177,7 +177,7 @@
 | `tools/rehearsal.py 1 --auto 50 --asleep` | 彩排：全用真的代码，只把相机和 CAN 换成仿真，按真实时间从断电趴着抓到木板清空；`--stop 100` 试急停 |
 | `.venv/bin/python -m pytest -q tests` | 起身、回原位、急停、重试、记账、碰撞的单元测试，几秒钟 |
 
-重新训练打分网络（只用 CPU）：
+重新训练打分网络。采集只用 CPU；训练 CPU、显卡都行（`DEVICE=cuda`，8 GB 够用）。`SHAPES=sloped` 时一半是斜面、尖头、几块拼成的东西，还会堆在木板边上；不同几次采集的数据分别 `prep`，训练时用 `EXTRA="目录 目录"` 接在一起：
 ```bash
 for k in $(seq 0 21); do nice -n 19 .venv/bin/python tools/collect_grasps.py $k/22 runs/grasps/new_$k.pkl 1200 2 & done; wait
 .venv/bin/python tools/train_quality.py prep runs/grasps/new_*.pkl
@@ -193,6 +193,15 @@ for k in 0 1 2; do .venv/bin/python tools/train_quality.py fit $k & done; wait
 OUT=runs/net_1.npz .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*4"
 OUT=runs/net_2.npz GROWN=0.1 .venv/bin/python tools/train_outlines.py fit runs/seg_sim.npz "runs/seg_real.npz*10"
 .venv/bin/python tools/train_outlines.py join src/anygrasp_real/outline_net.npz runs/net_1.npz runs/net_2.npz
+```
+
+第二种（轮廓互相参考的）要用显卡，8 GB 就够，每个网络 5 分钟左右。照片还是上面那些：
+```bash
+for s in sim real; do .venv/bin/python tools/train_scene.py prep <照片的目录> runs/scene_$s.npz; done
+DEVICE=cuda COLOR=1 SEED=1 .venv/bin/python tools/train_scene.py fit runs/scene_color.npz runs/scene_sim.npz "runs/scene_real.npz*4"
+DEVICE=cuda COLOR=0 SEED=2 .venv/bin/python tools/train_scene.py fit runs/scene_plain.npz runs/scene_sim.npz "runs/scene_real.npz*4"
+.venv/bin/python tools/train_scene.py join src/anygrasp_real/scene_net.npz runs/scene_color.npz runs/scene_plain.npz
+.venv/bin/python tools/train_scene.py exam src/anygrasp_real/scene_net.npz <没训练过的照片算好的 npz>
 ```
 
 仿真用的物体（谷歌扫描的 1030 件日用品，约 160 MB）这样下载：

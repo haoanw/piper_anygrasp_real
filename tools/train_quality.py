@@ -70,6 +70,15 @@ def prepare(folder: Path, paths: list[str]) -> None:
 
 
 def load(folder: Path) -> dict[str, np.ndarray]:
+    """EXTRA="目录 目录" 时，把这些整理好的数据也接在后面一起用（分几次采集的）。"""
+    if os.environ.get("EXTRA"):
+        parts = [_load(Path(f)) for f in [folder, *os.environ["EXTRA"].split()]]
+        out = {k: np.concatenate([np.asarray(p[k]) for p in parts]) for k in parts[0] if k != "group"}
+        return {**out, "group": np.concatenate([p["group"] + 10**7 * i for i, p in enumerate(parts)])}
+    return _load(folder)
+
+
+def _load(folder: Path) -> dict[str, np.ndarray]:
     z = np.load(folder / "rest.npz")
     return {**{k: z[k] for k in z.files}, "patch": np.load(folder / "patch.npy", mmap_mode="r"), "view": np.load(folder / "view.npy", mmap_mode="r")}
 
@@ -114,7 +123,8 @@ def train(d: dict, idx: np.ndarray, *, epochs: int = 16, width: int = 24, seed: 
     f = d["feat"][idx]
     lo, mid, hi = np.quantile(f, [0.02, 0.5, 0.98], axis=0)
     norm = (mid, np.maximum((hi - lo) / 2.5, 1e-6))
-    P, V, S, Y = (torch.tensor(np.asarray(a)).to(dev) for a in (d["patch"][idx], d["view"][idx], _side(d, norm)[idx], d["y"][idx]))
+    S, Y = (torch.tensor(np.asarray(a)).to(dev) for a in (_side(d, norm)[idx], d["y"][idx]))
+    P, V = (torch.from_numpy(np.ascontiguousarray(d[k][idx])) for k in ("patch", "view"))          # 大的留在内存里，一批一批送过去：8 GB 的显卡也放得下
     known = ~torch.isnan(Y)
     Y = torch.nan_to_num(Y)
     weight = known.float() * torch.tensor([1.0, 0.5, 1.0], device=dev)
@@ -123,6 +133,7 @@ def train(d: dict, idx: np.ndarray, *, epochs: int = 16, width: int = 24, seed: 
     opt = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=2e-2)
     B, n = 512, len(idx)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=epochs * (n // B))
+    half, scaler = torch.autocast(dev, torch.float16, enabled=dev == "cuda"), torch.amp.GradScaler(dev, enabled=dev == "cuda")          # 显卡上用半精度，快一倍
     sx, sy = torch.ones(S.shape[1], device=dev), torch.ones(S.shape[1], device=dev)
     sx[FLIP_X], sy[FLIP_Y] = -1.0, -1.0
     for _ in range(epochs):
@@ -130,15 +141,19 @@ def train(d: dict, idx: np.ndarray, *, epochs: int = 16, width: int = 24, seed: 
         order = torch.randperm(n, device=dev)
         for i in range(n // B):
             b = order[i * B : (i + 1) * B]
-            p, v, s = P[b].float() / 127, V[b].float() / 127, S[b]
+            at = b.cpu()
+            p, v, s = P[at].to(dev).float() / 127, V[at].to(dev).float() / 127, S[b]
             fy, fx = torch.rand(B, device=dev) < 0.5, torch.rand(B, device=dev) < 0.5
             p, v, s = torch.where(fy[:, None, None, None], p.flip(2), p), torch.where(fy[:, None, None, None], v.flip(3), v), torch.where(fy[:, None], s * sy, s)
             p = torch.where(fx[:, None, None, None], p.reshape(B, 3, 7, 33, 20).flip(2).reshape(B, 21, 33, 20), p)
             v, s = torch.where(fx[:, None, None, None], v.flip(2), v), torch.where(fx[:, None], s * sx, s)
-            loss = (torch.nn.functional.binary_cross_entropy_with_logits(net(p, v, s), Y[b], reduction="none") * weight[b]).sum() / weight[b].sum().clamp(min=1)
+            with half:
+                z = net(p, v, s)
+            loss = (torch.nn.functional.binary_cross_entropy_with_logits(z.float(), Y[b], reduction="none") * weight[b]).sum() / weight[b].sum().clamp(min=1)
             opt.zero_grad()
-            loss.backward()
-            opt.step()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             sched.step()
     return net.eval().cpu(), norm
 
@@ -255,11 +270,12 @@ def main() -> None:
         np.save(folder / f"check_{k}.npy", predict(net, norm, d, np.arange(300)))
     elif job == "join":
         nets = [np.load(p) for p in sorted(folder.glob("net_*.npz"))]
-        np.savez_compressed(ROOT / "src/anygrasp_real/grasp_net.npz", count=len(nets), **{f"{i}/{k}": z[k] for i, z in enumerate(nets) for k in z.files})
+        to = Path(os.environ.get("OUT", ROOT / "src/anygrasp_real/grasp_net.npz"))
+        np.savez_compressed(to, count=len(nets), **{f"{i}/{k}": z[k] for i, z in enumerate(nets) for k in z.files})
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         from anygrasp_real.grasp_net import GraspNet
 
-        p = GraspNet()(np.asarray(d["patch"][:300]) / np.float32(127), np.asarray(d["view"][:300]) / np.float32(127), d["context"][:300], d["feat"][:300])
+        p = GraspNet(to)(np.asarray(d["patch"][:300]) / np.float32(127), np.asarray(d["view"][:300]) / np.float32(127), d["context"][:300], d["feat"][:300])
         want = 1.0 / (1.0 + np.exp(-np.mean([np.load(folder / f"check_{i}.npy") for i in range(len(nets))], axis=0)))
         print(f"{len(nets)} 个网络，numpy 和 torch 的结果最多差 {np.abs(p - want).max():.1e}")
 
