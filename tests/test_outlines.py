@@ -131,3 +131,25 @@ def test_trouble_on_the_graphics_card_falls_back_to_the_processor(small_net, mon
     monkeypatch.setattr(net, "_logit", full)
     z = net.logit(O.pictures(masks, height, known, lab), x, flat.sum(1), flat @ flat.T, "cuda")
     assert asked == ["cuda", "cpu"] and np.isfinite(z).all()
+
+
+def test_a_move_that_stops_half_way_does_not_leave_the_nets_in_two_places(small_net, monkeypatch):
+    """搬到显卡，搬到第二个网络时显存满了：第一个已经搬走，退回处理器时要把它也搬回来，不然每次认物体都会报错，直到重启。"""
+    torch = pytest.importorskip("torch")
+    masks, x, height, known, lab = scene()
+    flat = masks.reshape(len(masks), -1).astype(np.float32)
+    args = O.pictures(masks, height, known, lab), x, flat.sum(1), flat @ flat.T
+    net = O.SceneNet(small_net)
+    right, last, real = net.logit(*args, "cpu"), net.nets[-1][0], torch.Tensor.to
+
+    def move(module, device):               # 不需要显卡：用 float64 当作“在显卡上”，和 float32 混在一起算就会报错
+        if device == "cuda" and module is last:
+            raise torch.cuda.OutOfMemoryError("full")
+        return module.double() if device == "cuda" else module.float()
+
+    for module, *_ in net.nets:
+        monkeypatch.setattr(module, "to", lambda device, module=module: move(module, device))
+    monkeypatch.setattr(torch.Tensor, "to", lambda t, *a, **k: t if a and a[0] == "cuda" else real(t, *a, **k))
+    assert len(net.nets) > 1
+    assert np.allclose(net.logit(*args, "cuda"), right, atol=1e-5)
+    assert np.allclose(net.logit(*args, "cpu"), right, atol=1e-5)

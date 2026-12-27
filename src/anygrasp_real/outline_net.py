@@ -275,6 +275,7 @@ class SceneNet:
         import torch
 
         if device != self.on:
+            self.on = None                  # 网络是原地搬的。搬到一半显存满了，就两边都有，下次不管在哪算都要重新搬
             self.nets, self.on = [(n.to(device), m.to(device), s.to(device), c) for n, m, s, c in self.nets], device
         with torch.inference_mode():
             p, f = torch.from_numpy(pic).to(device).float() / 127, torch.from_numpy(x.astype(np.float32)).to(device)
