@@ -1,11 +1,15 @@
 """从 SAM 的候选轮廓里挑物体：两种网络一起投票。"""
 
 import dataclasses
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from anygrasp_real import outline_net as O
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from anygrasp_real import outline_net as O  # noqa: E402
 
 
 def scene(seed: int = 0) -> tuple:
@@ -110,7 +114,8 @@ def test_votes_are_shared_between_the_two_kinds(monkeypatch):
     assert np.allclose(np.log(p / (1.0 - p)), want, atol=1e-3)
 
 
-def test_a_full_graphics_card_falls_back_to_the_processor(small_net, monkeypatch):
+@pytest.mark.parametrize("trouble", ["full", "broken"])
+def test_trouble_on_the_graphics_card_falls_back_to_the_processor(small_net, monkeypatch, trouble):
     torch = pytest.importorskip("torch")
     masks, x, height, known, lab = scene()
     flat = masks.reshape(len(masks), -1).astype(np.float32)
@@ -120,7 +125,7 @@ def test_a_full_graphics_card_falls_back_to_the_processor(small_net, monkeypatch
     def full(pic, x, area, inter, device):
         asked.append(device)
         if device == "cuda":
-            raise torch.cuda.OutOfMemoryError("full")
+            raise torch.cuda.OutOfMemoryError("full") if trouble == "full" else RuntimeError("cuDNN error")
         return real(pic, x, area, inter, device)
 
     monkeypatch.setattr(net, "_logit", full)

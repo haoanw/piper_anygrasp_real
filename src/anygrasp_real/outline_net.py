@@ -263,12 +263,12 @@ class SceneNet:
             self.nets.append((net.eval(), torch.from_numpy(z[f"{i}/mid"]), torch.from_numpy(z[f"{i}/scale"]), bool(color)))
 
     def logit(self, pic: np.ndarray, x: np.ndarray, area: np.ndarray, inter: np.ndarray, device: str = "cpu") -> np.ndarray:
-        """每个候选的分数 (N,)。device: 在哪算；显卡没地方了就改用处理器。"""
-        import torch
-
+        """每个候选的分数 (N,)。device: 在哪算；显卡没地方了、出错了，就改用处理器（慢零点几秒，结果一样）。"""
         try:
             return self._logit(pic, x, area, inter, device)
-        except torch.cuda.OutOfMemoryError:
+        except RuntimeError:                # 显存不够也是一种 RuntimeError
+            if device == "cpu":
+                raise
             return self._logit(pic, x, area, inter, "cpu")
 
     def _logit(self, pic: np.ndarray, x: np.ndarray, area: np.ndarray, inter: np.ndarray, device: str) -> np.ndarray:
