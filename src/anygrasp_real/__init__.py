@@ -1,4 +1,4 @@
-"""PiPER 左臂真机任意物体抓取与投放系统（零真值 RGB-D + Contact-GraspNet / AnyGrasp）。"""
+"""PiPER 左臂真机任意物体抓取与投放系统。"""
 
 from pathlib import Path
 

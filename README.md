@@ -167,17 +167,13 @@ python3.12 -m venv .venv
 
 再测一次（左臂会动，先清场）：`curl -X POST -H 'Content-Type: application/json' -d '{"speed": 50, "count": 5}' http://127.0.0.1:8792/api/dry`，结果在网页的「记录」里。黑着灯也能跑。
 
-几种选抓法的办法在同一批 75 个物体上比，每个物体只选一种抓法，不重试：
+两种挑抓法的办法在同一批 75 个物体上比，每个物体只选一种抓法，不重试：
 
 | 办法 | 抓成 |
 |---|---|
-| Contact-GraspNet 原版 | 30 ± 5% |
-| Contact-GraspNet，用仿真试抓的结果微调了输出层 | 60 ± 5% |
 | 枚举抓法 + 手写公式 | 84 ± 4% |
 | 枚举抓法 + 打分网络（现在用的） | 90 ± 3% |
-| 枚举抓法和微调后的 GraspNet 合在一起 + 打分网络 | 87 ± 3% |
 
-- 原版 GraspNet 提的抓法约八成是这只手臂够不着的，微调主要改掉了这一点。只调了输出层（CPU）；整个网络一起调要用显卡，没有做。
 - 打分网络用 60、180、599 种物体训练，在没见过的物体上都是约 90%，**再加物体种类已经没有用**。剩下的失败主要是物体没拍全。
 - 2026-12-27 又加了 12 万次试抓，一半是斜面、尖头、拼起来的东西，还有靠着木板边的。斜面东西上，它说九成以上把握的，真抓住的从 87% 升到 95%，不会再对着一抬就滑的楔子反复试。只抓一次的成功率没有变化（同样 608 个物体各抓 5 遍，差 −0.5 ± 0.7 个百分点）：更大的网络、更久的训练、斜着手去贴斜面，都试过，没有用。
 - 伸手前看一眼夹爪，值得：标定误差加倍时，同样的摆法开和关对比，第一次就抓成的比例，普通物体 93% → 98%（97 个），薄片 79% → 90%（92 个）。误差只有平时的约 3 mm 时看不出差别。
@@ -196,14 +192,14 @@ python3.12 -m venv .venv
 | `src/anygrasp_real/board.py` | 木板现在在哪 |
 | `src/anygrasp_real/perception.py`、`segment.py`、`lens.py` | 找物体、修正深度、镜头畸变 |
 | `src/anygrasp_real/outline_net.py` + `.npz`、`scene_net.npz` | 从 SAM 的轮廓里挑出正好是一样东西的。两种网络一起投票：一种每个轮廓各看各的（纯 numpy），一种让同一张照片里的轮廓互相参考（torch，跟 SAM 用同一块显卡，几十毫秒） |
-| `src/anygrasp_real/sampler.py`、`grasp.py` | 枚举抓法、排序；可以掺入 Contact-GraspNet 提的抓法 |
+| `src/anygrasp_real/sampler.py`、`grasp.py` | 枚举抓法、排序 |
 | `src/anygrasp_real/grasp_net.py` + `.npz` | 打分网络，纯 numpy，不占显卡 |
 | `src/anygrasp_real/planner.py`、`collision.py`、`kinematics.py` | 走法、避障、逆运动学 |
 | `src/anygrasp_real/gripper_view.py` | 伸手前从照片里量夹爪的真实位置 |
 | `src/anygrasp_real/robot_left.py` | 手臂驱动和安全保护 |
 | `src/anygrasp_real/web/` | 网页控制台：页面、相机、读手臂状态 |
 | `config/`、`models/` | 相机、手臂、木板的标定；手臂的模型 |
-| `third_party/` | 手臂驱动和 Contact-GraspNet，见「许可证」 |
+| `third_party/` | 手臂驱动，见「许可证」 |
 | `tools/sim_base/` | 仿真的底图：一份真机照片，和拼出来的空木板 |
 
 ## 工具（都不碰相机和机械臂）
@@ -211,9 +207,8 @@ python3.12 -m venv .venv
 |---|---|
 | `tools/closed_loop_test.py` | 整套流程的仿真考试；`heap` 是堆成一堆，各种考法写在文件开头 |
 | `tools/train_outlines.py`、`train_scene.py` | 训练挑轮廓的两种网络 |
-| `tools/compare_graspers.py` | 同一批物体上比较几种选抓法的办法 |
+| `tools/compare_graspers.py` | 同一批物体上比较手写公式和打分网络挑的抓法 |
 | `tools/collect_grasps.py`、`train_quality.py` | 仿真试抓攒数据、训练打分网络 |
-| `tools/graspnet_data.py`、`finetune_graspnet.py` | 仿真试抓攒数据、微调 Contact-GraspNet |
 | `tools/check_snapshots.py` | 在真实照片上检查识别 |
 | `tools/calibrate_from_photos.py`、`handeye.py` | 用已有照片标定相机、手臂和木板 |
 | `tools/web_test.py` | 用仿真手臂把网页的每个按钮点一遍 |
@@ -258,6 +253,4 @@ git checkout main
 ## 许可证
 - `third_party/pyAgxArm`：松灵官方的手臂 SDK，LGPL-3.0，2026-09-04 的版本，没有改动。不要换成最新的，新版改了关节限位。
 - `third_party/robosyn`：RoboSynChallenge 的真机代码，Apache-2.0，来源见里面的 `SOURCE.md`。
-- `third_party/contact_graspnet_pytorch`：[PyTorch 版 Contact-GraspNet](https://github.com/elchun/contact_graspnet_pytorch)，改过 9 个文件（改动处标着 `[patch]`），去掉了自带的示例数据和用不到的权重。
 - 扫描物体：Google Scanned Objects，CC-BY 4.0，用的时候要署名；MuJoCo 版由 Kevin Zakka 整理（MIT）。
-- **Contact-GraspNet 只允许非商用**，微调出来的权重也一样。默认流程没有用到它。

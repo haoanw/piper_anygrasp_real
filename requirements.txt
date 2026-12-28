@@ -15,6 +15,4 @@ typing_extensions==4.15.0
 
 # 仿真、训练、测试
 mujoco==3.11.0
-PyYAML==6.0.3
-tqdm==4.67.3
 pytest==9.0.3
