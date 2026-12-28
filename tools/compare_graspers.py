@@ -35,7 +35,7 @@ def setup():
 
     cfg = load_bench_config()
     kin = PiperKinematics(cfg.left_arm)
-    base = K.load_board_views(cfg, K.LIVE / K.BASE_PHOTO)
+    base = K.load_board_views(cfg, K.BASE_PHOTO)
     return K, cfg, kin, CollisionChecker(cfg, kin), base, K.without_arm(cfg, K.build_background(cfg), base)
 
 

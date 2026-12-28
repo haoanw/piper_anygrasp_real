@@ -1,4 +1,5 @@
-runs/
+runs/*
+!runs/touch.json
 third_party
 __pycache__/
 *.pyc

@@ -29,7 +29,8 @@ from anygrasp_real.robot_left import HZ, STOPPED, Moves, OperatorStopped
 from anygrasp_real.segment import Outline, candidates, fit_board_plane, in_board
 
 LIVE = Path(os.environ.get("SIM_LIVE", "/home/phl/workspace/piper_anygrasp_real/runs"))          # 真实快照，只读；在别的机器上跑仿真时用环境变量指过去
-BASE_PHOTO = "web_20261223_025257/snapshot"
+BASE = Path(__file__).resolve().parent / "sim_base"      # 仿真的底图，跟代码放在一起：一份真机照片，和用很多份照片拼出来的空木板
+BASE_PHOTO = BASE / "snapshot"
 NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018_microphone 019_coaster 020_hammer 021_cup 023_tissue-box 024_scanner 030_drill
 032_screwdriver 033_fork 035_apple 039_mug 041_shoe 043_book 045_sand-clock 046_alarm-clock 047_mouse 048_stapler 049_shampoo 050_bell 052_dumbbell 055_small-speaker 057_toycar
 058_markpen 059_pencup 068_boxdrink 070_paymentsign 071_can 072_electronicscale 073_rubikscube 074_displaystand 075_bread 077_phone 078_phonestand 079_remotecontrol 080_pillbottle
@@ -38,7 +39,6 @@ NAMES = """001_bottle 002_bowl 004_fluted-block 005_french-fries 006_hamburg 018
 
 OBJ_DIR = Path(os.environ.get("SIM_OBJECTS", "/home/phl/workspace/RoboTwin/assets/objects"))
 GSO_DIR = Path(__file__).resolve().parents[1] / "assets_web/gso/models"      # 谷歌扫描的 1030 件日用品，下载方法见 README
-CACHE = Path(__file__).resolve().parents[1] / "runs" / "sim_cache"
 MIN_HELD_M = 0.0015         # 手指合到这么近还"夹着"的不算抓住：和真机判断夹空的门槛（robot_left.GRIP_LAG_M）一样
 GRIP_N = 6.0
 # 接触硬度：每 10 N 约陷进去 0.3 mm，像指尖的橡胶垫。MuJoCo 默认的软得多（陷进 2.5 mm），薄片会被挤飞，轻的东西也夹不牢
@@ -54,12 +54,11 @@ def load_board_views(cfg: BenchConfig, snapshot: Path) -> dict[str, CameraView]:
 
 
 def build_background(cfg: BenchConfig, live_runs: Path = LIVE) -> dict:
-    """用多张真实快照拼出没有物体的木板（每个像素取没被物体占据的那些快照）。"""
-    out = CACHE / "background_v2.npz"
+    """用多张真实快照拼出没有物体的木板（每个像素取没被物体占据的那些快照）。拼好的那份删掉，就用 live_runs 里的照片重新拼。"""
+    out = BASE / "background_v2.npz"
     if out.exists():
         z = np.load(out)
         return {k: z[k] for k in z.files}
-    CACHE.mkdir(parents=True, exist_ok=True)
     stacks: dict[str, list] = {"cam_high": [], "cam_low": []}
     for d in sorted(live_runs.glob("web_*/snapshot")):
         if d.parent.name[-6:] in ("024000", "024004"):   # 手臂伸在画面里

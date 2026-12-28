@@ -92,7 +92,7 @@ def main() -> None:
     cfg = load_bench_config()
     kin = PiperKinematics(cfg.left_arm)
     chk = CollisionChecker(cfg, kin)
-    base = K.load_board_views(cfg, K.LIVE / K.BASE_PHOTO)
+    base = K.load_board_views(cfg, K.BASE_PHOTO)
     bg = K.without_arm(cfg, K.build_background(cfg), base)
     gs = GraspSampler(cfg, kin)
     if grasp_net() is not None:

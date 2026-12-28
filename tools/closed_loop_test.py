@@ -223,7 +223,7 @@ class Bench:
 
     def __init__(self) -> None:
         self.cfg = load_bench_config()
-        self.base = K.load_board_views(self.cfg, K.LIVE / K.BASE_PHOTO)
+        self.base = K.load_board_views(self.cfg, K.BASE_PHOTO)
         self.basket = K.measure_basket(self.cfg, self.base)
         self.bg_arm = K.build_background(self.cfg)                      # 手臂停在停靠位，挡住木板一角
         self.bg_clear = K.without_arm(self.cfg, self.bg_arm, self.base) # 手臂转到拍照位，让开了

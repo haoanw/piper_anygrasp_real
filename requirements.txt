@@ -1,0 +1,20 @@
+# Python 3.12。版本照抄真机上正在用的
+numpy==2.2.6
+scipy==1.17.1
+opencv-python==4.13.0.92
+pillow==12.2.0
+torch==2.7.1
+torchvision==0.22.1
+transformers==5.5.4
+trimesh==5.2.6
+
+# 真机：相机、CAN、手臂驱动
+pyrealsense2==2.57.7.10387
+python-can==4.6.1
+typing_extensions==4.15.0
+
+# 仿真、训练、测试
+mujoco==3.11.0
+PyYAML==6.0.3
+tqdm==4.67.3
+pytest==9.0.3

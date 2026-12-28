@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import sys
 import time
@@ -25,7 +26,7 @@ from anygrasp_real.kinematics import PiperKinematics  # noqa: E402
 from anygrasp_real.perception import perceive_scene  # noqa: E402
 from anygrasp_real.segment import SensingError  # noqa: E402
 
-LIVE = Path("/home/phl/workspace/piper_anygrasp_real/runs")
+LIVE = Path(os.environ.get("SIM_LIVE", "/home/phl/workspace/piper_anygrasp_real/runs"))
 
 
 def start_pose(run: Path, park: np.ndarray) -> np.ndarray:

@@ -28,6 +28,20 @@
 | 堆在一起 | 可以。先抓没被压着的，拿走一个再认一遍露出来的。同样是黑的、又紧挨着的，有时会认成一个 |
 | 软的、会变形的 | 真机上抓过毛绒玩具、塑料蔬菜；软塌塌的薄东西最容易失败 |
 
+## 安装（换一台电脑时看）
+要有：Linux、Python 3.12、NVIDIA 显卡（认东西占约 3 GB 显存；没有也能跑，认一次要 20 秒左右）、两台 RealSense 相机、接在 CAN 口 `can_l_follower` 上的 PiPER 左臂。
+```bash
+git clone git@github.com:heliang-pu/piper_anygrasp_real.git && cd piper_anygrasp_real
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/hf download facebook/sam-vit-base config.json preprocessor_config.json model.safetensors      # 认东西用的 SAM，358 MB，GitHub 放不下
+.venv/bin/python -m pytest -q tests      # 全过就是装好了，不碰相机和手臂
+```
+
+- `config/` 里的标定只对现在这张桌子、这两台相机、这只左臂有效。换了任何一样，都要重新标定（`tools/calibrate_from_photos.py`）再上真机。
+- 命令行里用文字指定抓什么（`--prompt`）还要一个模型，约 600 MB：`.venv/bin/hf download google/owlv2-base-patch16-ensemble`。网页用不到。
+- 不在仓库里的：`runs/` 里的抓取记录和训练数据；仿真用的物体模型，下载方法见「工具」最后。
+
 ## 使用
 左臂底座左边留出约 35 cm 空地（拍照时手臂会往那边转开）。如果 `piper-coffee` 的网页后台占着相机，先停掉它：
 ```bash
@@ -84,7 +98,9 @@
 
 和 28ba6aa 的打分网络比，在这 74 次上没有更准，也没有更差（排对先后的本事 AUC 0.83 → 0.82，差别在误差里）。
 
-同样这些东西，现在的版本自己选的抓法平均 88 分。**补上高度以后真机还没有考过**，要重新统计。
+同样这些东西，现在的版本自己选的抓法平均 88 分。
+
+2026-12-27 晚上，现在的版本第一次上真机，用户自己放的东西，速度 100%：12 样东西抓了 13 次，成了 10 次（77%）。1 次夹空，换一种抓法就抓起来了；另有 2 样没抓成，之后在木板上也找不到了，多半是掉到了旁边（一样很小，29×13×9 mm；一样抬起时滑掉）。一次放两样的时候，平均 5.3 秒和 6.3 秒一个。次数还太少，说明不了比旧版好多少。
 
 ## 成绩（物理仿真，物体都没参与过训练）
 整套流程（拍照、选抓法、规划、抓、放、核对、重试），2026-12-23 用全新的随机摆法考的：
@@ -185,6 +201,9 @@
 | `src/anygrasp_real/gripper_view.py` | 伸手前从照片里量夹爪的真实位置 |
 | `src/anygrasp_real/robot_left.py` | 手臂驱动和安全保护 |
 | `src/anygrasp_real/web/` | 网页控制台：页面、相机、读手臂状态 |
+| `config/`、`models/` | 相机、手臂、木板的标定；手臂的模型 |
+| `third_party/` | 手臂驱动和 Contact-GraspNet，见「许可证」 |
+| `tools/sim_base/` | 仿真的底图：一份真机照片，和拼出来的空木板 |
 
 ## 工具（都不碰相机和机械臂）
 | 命令 | 用途 |
@@ -227,7 +246,7 @@ DEVICE=cuda COLOR=0 SEED=2 .venv/bin/python tools/train_scene.py fit runs/scene_
 .venv/bin/python tools/train_scene.py exam src/anygrasp_real/scene_net.npz <没训练过的照片算好的 npz>
 ```
 
-仿真用的物体（谷歌扫描的 1030 件日用品，约 160 MB）这样下载：
+仿真用的物体（谷歌扫描的 1030 件日用品，约 160 MB）这样下载。采集训练数据和 `OBJECTS=robotwin` 的考试还要 RoboTwin 的物体模型，用环境变量 `SIM_OBJECTS` 指到它的 `assets/objects`：
 ```bash
 mkdir -p assets_web && cd assets_web
 git clone --filter=blob:none --no-checkout --depth 1 https://github.com/kevinzakka/mujoco_scanned_objects.git gso && cd gso
@@ -236,5 +255,8 @@ git checkout main
 ```
 
 ## 许可证
+- `third_party/pyAgxArm`：松灵官方的手臂 SDK，LGPL-3.0，2026-09-04 的版本，没有改动。不要换成最新的，新版改了关节限位。
+- `third_party/robosyn`：RoboSynChallenge 的真机代码，Apache-2.0，来源见里面的 `SOURCE.md`。
+- `third_party/contact_graspnet_pytorch`：[PyTorch 版 Contact-GraspNet](https://github.com/elchun/contact_graspnet_pytorch)，改过 9 个文件（改动处标着 `[patch]`），去掉了自带的示例数据和用不到的权重。
 - 扫描物体：Google Scanned Objects，CC-BY 4.0，用的时候要署名；MuJoCo 版由 Kevin Zakka 整理（MIT）。
 - **Contact-GraspNet 只允许非商用**，微调出来的权重也一样。默认流程没有用到它。
