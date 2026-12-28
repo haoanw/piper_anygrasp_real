@@ -160,7 +160,7 @@ def join(out: str, paths: list[str]) -> None:
 
 def check(path: Path) -> tuple[list, int]:
     view, out, height, blocked, truth = load(path)
-    got = S.split_objects(view, load_bench_config(), out, height, blocked)
+    got, _ = S.split_objects(view, load_bench_config(), out, height, blocked)
     iou = overlap(truth, got)
     return [(int(t.sum()), float(iou[i].max()) if got else 0.0) for i, t in enumerate(truth)], sum(iou[:, j].max() <= 0.75 for j in range(len(got))) if truth else len(got)
 

@@ -373,15 +373,19 @@ def has_edge(mask: np.ndarray, lab: np.ndarray, height: np.ndarray, blocked: np.
     return not len(step) or max(np.percentile(np.linalg.norm(step[:, :3], axis=1), 80), np.percentile(step[:, 3], 80) * EDGE_M / rise) >= EDGE_COLOR
 
 
-def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> list[np.ndarray]:
-    """从 SAM 的轮廓里挑出一个个物体，返回 (H, W) 轮廓，从大到小。height: (H, W) 高出板面的高度（米），没有深度处为 NaN。"""
+SURE = 0.75    # 网络有这么大把握的，颜色和木板再像也算东西。没训练过的真机照片里，矮的假东西最高 0.62；反光的薄钢圈照出木头的颜色，是 0.89
+
+
+def split_objects(view: CameraView, cfg: BenchConfig, outlines: list[Outline], height: np.ndarray, blocked: np.ndarray) -> tuple[list[np.ndarray], list[bool]]:
+    """从 SAM 的轮廓里挑出一个个物体，从大到小。返回 ((H, W) 轮廓, 每个是不是很有把握)。height: (H, W) 高出板面的高度（米），没有深度处为 NaN。"""
     c = candidates(view, cfg, outlines, height, blocked)
     if not c.outlines:
-        return []
+        return [], []
     masks = np.stack([o.mask for o in c.outlines])
     x = describe(masks, *(np.array([getattr(o, f) for o in c.outlines], dtype=np.float32) for f in ("score", "stable", "votes")), height, c.lab, blocked, c.board, c.wood)
     p, area, inter = whole(masks, x, height, np.isfinite(height) & ~blocked, c.lab, "cuda" if "cuda" in _sam_loaded else "cpu")
-    return [masks[i] for i in choose(p, area, inter) if has_edge(masks[i], c.lab, height, blocked)]
+    keep = [i for i in choose(p, area, inter) if has_edge(masks[i], c.lab, height, blocked)]
+    return [masks[i] for i in keep], [bool(p[i] >= SURE) for i in keep]
 
 
 def contrast(view: CameraView, mask: np.ndarray, exclude: np.ndarray) -> float:

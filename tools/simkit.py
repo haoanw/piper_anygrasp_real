@@ -410,7 +410,12 @@ def use_outlines(masks) -> None:
     """
     now = masks if callable(masks) else lambda: masks
     P.sam_outlines = lambda *_, **__: [Outline(m, 1.0, 1.0, (0, 1, 0)) for m in now() if m.sum() >= 50]
-    P.split_objects = lambda view, cfg, found, height, blocked: sorted((o.mask for o in candidates(view, cfg, found, height, blocked).outlines), key=lambda m: -m.sum())
+
+    def pick(view, cfg, found, height, blocked):
+        got = sorted((o.mask for o in candidates(view, cfg, found, height, blocked).outlines), key=lambda m: -m.sum())
+        return got, [False] * len(got)
+
+    P.split_objects = pick
 
 
 def _stl(m: trimesh.Trimesh) -> bytes:

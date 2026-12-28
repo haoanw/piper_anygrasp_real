@@ -9,7 +9,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import test_glance as G  # noqa: E402
+
 from anygrasp_real import outline_net as O  # noqa: E402
+from anygrasp_real import perception as P  # noqa: E402
+from anygrasp_real import segment as S  # noqa: E402
 
 
 def scene(seed: int = 0) -> tuple:
@@ -153,3 +157,32 @@ def test_a_move_that_stops_half_way_does_not_leave_the_nets_in_two_places(small_
     assert len(net.nets) > 1
     assert np.allclose(net.logit(*args, "cuda"), right, atol=1e-5)
     assert np.allclose(net.logit(*args, "cpu"), right, atol=1e-5)
+
+
+@pytest.mark.parametrize("sure, darker, kept", [(True, 6, True), (False, 6, False), (False, 40, True)])
+def test_a_low_thing_that_looks_like_the_board_needs_a_sure_network(monkeypatch, sure, darker, kept):
+    """反光的薄钢圈照出木头的颜色（真机 2026-12-27）：网络很有把握就留下；没把握，颜色又和木板差不多，才当成木纹。"""
+    view, m = G.photo(), G.place((G.CU - 23, G.CV - 6, 46, 12))
+    down = G.RAYS @ G.CFG.T_left_board[:3, :3].T            # 每个像素的视线，木板坐标系
+    depth = (np.where(m, 0.0065, 0.0) - view.T_left_cam[2, 3]) / down[..., 2]              # 空木板上一条 6.5 毫米高的东西
+    gray = 170 - darker * m + np.random.default_rng(0).normal(0, 2, m.shape)
+    view = dataclasses.replace(view, rgb_bgr=np.repeat(gray.astype(np.uint8)[..., None], 3, 2), depth_m=depth.astype(np.float32))
+    pts, uv = view.unproject(z_min=0.14, z_max=1.50, in_left_base=True)
+    monkeypatch.setattr(P, "sam_outlines", lambda *_: [])
+    monkeypatch.setattr(P, "split_objects", lambda *_: ([m], [sure]))
+    got = P._find_objects(G.CFG, view, P._height_map(view, G.FLAT), pts, uv, np.zeros((0, 3)), G.NOBODY, True, G.FLAT)
+    assert [o.sure for o in got if (o.mask_high & m).any()] == ([sure] if kept else [])
+
+
+def test_only_likely_outlines_are_called_sure(monkeypatch):
+    masks, x, height, known, lab = scene()
+    odds = np.linspace(0.95, 0.5, len(masks))
+    outlines = [S.Outline(m, 0.9, 0.9, (0, 1, 0)) for m in masks]
+    monkeypatch.setattr(S, "candidates", lambda *_: S.Candidates(outlines, lab, known, np.zeros(3)))
+    monkeypatch.setattr(S, "describe", lambda *_: x)
+    monkeypatch.setattr(S, "has_edge", lambda *_, **__: True)
+    monkeypatch.setattr(S, "whole", lambda *_: (odds, np.ones(len(masks)), np.eye(len(masks))))
+    got, sure = S.split_objects(None, None, outlines, height, ~known)
+    assert len(got) == len(sure) == len(masks)
+    for m, s in zip(got, sure):
+        assert s == (odds[next(i for i, q in enumerate(masks) if (q == m).all())] >= S.SURE)

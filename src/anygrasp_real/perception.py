@@ -60,6 +60,7 @@ class DetectedObject:
     T_left_board: np.ndarray
     graspable: bool = True
     reason: str = ""               # 不可抓时的原因（太薄、没有可靠深度）
+    sure: bool = False             # 认轮廓的网络很有把握，这确实是一个东西
     surface: np.ndarray | None = None  # (K, 3) 还原边缘模糊后的表面，抓取生成用；None 时用 points
     hidden: np.ndarray | None = None   # (M, 3) 被手臂挡住、假设物体还在延伸的部分：不能夹、也不能碰
 
@@ -371,10 +372,12 @@ def _find_objects(
     H, W = height.shape
     z_max = float(cfg.board["z_max_m"])
     groups: list[np.ndarray] = []
+    sure: list[bool] = []
     if use_sam:
         try:
             outlines = sam_outlines(v_high, cfg, blocked)
-            groups = grow_to_full_height(split_objects(v_high, cfg, outlines, height, blocked), height, blocked)
+            masks, sure = split_objects(v_high, cfg, outlines, height, blocked)
+            groups = grow_to_full_height(masks, height, blocked)
         except Exception as exc:   # SAM 加载失败（显存不足等）时只用深度，结果会漏掉很薄的部分
             print(f"[感知] SAM 分割不可用，仅用深度找物体：{exc}", flush=True)
 
@@ -426,7 +429,7 @@ def _find_objects(
                 org = v_high.T_left_cam[:3, 3]
                 p = org - rays * (org[2] / rays[:, 2])[:, None]
                 if in_board(p, cfg).mean() > 0.7:
-                    objects.append(_make_object(cfg, p, m, valid_ratio=ratio))
+                    objects.append(dataclasses.replace(_make_object(cfg, p, m, valid_ratio=ratio), sure=sure[k]))
             continue
         # 轮廓高度取平滑后的 90 分位：薄物体单点噪声和厚度差不多大
         top = np.nanpercentile(height[m & ~blocked], 90)
@@ -440,15 +443,15 @@ def _find_objects(
             p = _drop_isolated(np.vstack([p, side]), 0.008, 4)
         if len(p) < 30:
             continue
-        obj = _make_object(cfg, p, m, valid_ratio=ratio)
+        obj = dataclasses.replace(_make_object(cfg, p, m, valid_ratio=ratio), sure=sure[k])
         free = m & ~blocked & ~(near_arm & (height > 1.3 * clean_top[k]))
         obj.surface = surface_points(v_high, fit_h, height, free, ground, holes=blocked)
         obj.hidden = hidden_continuation(v_high, fit_h, height, free, blocked | (m & ~free), v_low, fit_l)
         objects.append(obj)
 
-    # 没有高度的轮廓必须和周围木板颜色明显不同，否则只是木纹
+    # 没有高度的轮廓必须和周围木板颜色明显不同，否则只是木纹。网络很有把握的不用：反光的薄东西照出木头的颜色，看着就和木板差不多
     silhouettes = np.logical_or.reduce(groups) if groups else np.zeros((H, W), dtype=bool)
-    objects = [o for o in objects if o.graspable and o.height_m > 0.008 or contrast(v_high, o.mask_high, blocked | silhouettes) > 4.0]
+    objects = [o for o in objects if o.sure or o.graspable and o.height_m > 0.008 or contrast(v_high, o.mask_high, blocked | silhouettes) > 4.0]
 
     # SAM 没覆盖到、但深度明显高出板面的东西。物体轮廓外 25 像素（约 29mm）内的高点是 D435 的边缘拖影，
     # 不算新物体（但仍留在避障点云里）；贴着画面边缘的深度也不可靠。
