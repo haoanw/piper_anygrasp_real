@@ -14,6 +14,9 @@ if [ -f runs/web.pid ]; then
   fi
 fi
 
+# 上一次的日志留着：真机抓过什么都记在里面
+if [ -s runs/web.log ]; then mv runs/web.log "runs/web_$(date -r runs/web.log +%m%d_%H%M%S).log"; fi
+
 PYTHONPATH="$PWD/third_party:$PWD/src" setsid nohup .venv/bin/python -u -m anygrasp_real.web.server --port "$PORT" > runs/web.log 2>&1 < /dev/null &
 echo $! > runs/web.pid
 
